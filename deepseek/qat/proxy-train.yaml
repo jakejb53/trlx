@@ -43,6 +43,15 @@ model:
 # Trainable set: FP8 attention and shared-expert projections and the FP4 routed
 # experts. Everything else (embeddings, head, norms, gates, hyper-connections,
 # compressor, indexer) stays frozen; the indexer is also frozen by NeMo itself.
+# Expert selection policy (deepseek.qat.launch): the launcher scores the training
+# rows at the run's rank count, caches the selection, and adds the split-storage
+# block (model.expert_split) pointing at it. The raw torchrun arms run single-stack
+# because this recipe has no model.expert_split block of its own.
+expert_selection:
+  per_rank: 10
+  hash_per_rank: 10
+  score_function: token
+
 freeze_config:
   freeze_modules:
     - glob: "model"

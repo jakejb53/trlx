@@ -130,7 +130,10 @@ holdout is the last N rows in file order.
 - Expert selection: `deepseek/qat/route_scores.py` scores every routed expert by
   the frozen base model's routing over the training rows (`token_scores`, share
   of routed top-k slots; `gate_scores`, summed gate weight) and selects per
-  layer in descending score until cumulative `top_p`. The optimizer restricts
+  layer in descending score until cumulative `top_p`, or, for split storage,
+  the `per_rank` highest within each rank's range (`hash_per_rank` on the
+  hash-routing layers). A recipe states the policy as its `expert_selection`
+  block; the launcher derives the selection from it (§9). The optimizer restricts
   each expert parameter to views of its selected local rows before the first
   step, so unselected rows get no update and no optimizer state; unselected
   rows of each expert gradient are zeroed before the norm.
@@ -159,13 +162,22 @@ is taken, so a killed run keeps its measurements.
 `deepseek/runs/YYYYMMDD-N--<recipe>--<dataset>/` as §2.3 of the trlx spec does
 (date and counter shared by every recipe and dataset, labels lowercased), writes
 the recipe with every option and override applied as `config.yaml`, the exact
-command as `command.txt`, and launches `proxy_step --run-dir` under it. The run
-reads `config.yaml`, never the source recipe. Contents:
+commands as `command.txt`, derives the expert selection, and launches
+`proxy_step --run-dir` under it. The run reads `config.yaml`, never the source
+recipe. Expert selection is never an input: the recipe's `expert_selection`
+policy (§8) applied to the training rows at the run's rank count, computed by
+`route_scores` on first use and cached in `deepseek/selections/` keyed by the
+training file's digest, split, rank count, layer count, snapshot, and policy.
+The terminal shows the launcher's phases, every line the run prints to
+`progress.txt`, a waiting notice when nothing has printed for a minute, and on
+failure the last traceback from the log; all child output goes to `log.txt`.
+Contents:
 
 ```
 <run>/
   config.yaml           resolved recipe; the run's snapshot
-  command.txt           the torchrun command and environment
+  expert-selection.json the routed experts that train (model.expert_split.scores)
+  command.txt           the scoring and training commands and their environment
   log.txt               all ranks' stdout and stderr
   progress.jsonl        every live record
   progress.txt          the live table and eval lines as printed

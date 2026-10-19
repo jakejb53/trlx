@@ -52,6 +52,15 @@ model:
 # Trainable set: FP8 attention and shared-expert projections and the FP4 routed
 # experts. Everything else (embeddings, head, norms, gates, hyper-connections,
 # compressor, indexer) stays frozen; the indexer is also frozen by NeMo itself.
+# Expert selection policy (deepseek.qat.launch): which routed experts train is
+# computed from the training rows at the run's rank count by route_scores,
+# cached by dataset digest, rank count, and this policy, and written to the
+# run directory; model.expert_split.scores then names that file.
+expert_selection:
+  per_rank: 8
+  hash_per_rank: 32
+  score_function: token
+
 freeze_config:
   freeze_modules:
     - glob: "model"

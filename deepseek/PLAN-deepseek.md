@@ -30,8 +30,12 @@ the per-GPU requirement and makes 4x B200 or 8x RTX PRO 6000 viable hosts, is
 complete: a split-module run trains the selected experts at the ESFT arm's
 rates, exports a verified checkpoint that reloads bit-identically, and peaks at
 44.4 GiB against 53.4. The container image and host procedure are in place
-(Environment, Training host); the first rented host is released. Stage 7 ran
-there: the full-model
+(Environment, Training host); the first rented host is released. The launcher,
+publish tool, and `ood` evaluation (Pending items 2 to 4) are built and
+smoke-tested locally on the proxy through the full path
+(`deepseek/runs/20261018-1--proxy-train--engineering`, published and verified);
+the next host run goes through them, starting with the experts-only control.
+Stage 7 ran there: the full-model
 recipe (`deepseek/qat/full-train.yaml`: `ep_size` 8, resharding on, split
 storage), routing scores over the training data at 8 ranks, and the first
 full-model runs at 8 per rank on scored layers plus every hash-layer expert
@@ -57,9 +61,11 @@ drift and sign consistency per class and per tensor, and an export at every
 validation (`DIR/step-N`, `DIR/latest`). Handoff 6 item 4, the dataset, is
 sized for LoRA (136 rows) and is being replaced by the operator. Every command runs from the repository root
 `/home/$USER/trl/trlx` (on the training host a symlink to `/workspace/trl/trlx`).
-Launch GPU runs from a plain terminal with `nohup`: the
-post-training report phase drives host memory low enough that an agent
-session's background-process reaper has killed a run. Kill a run with
+Launch GPU runs from a plain terminal, in the foreground as trlx runs
+(`log.txt` holds the output); over SSH, `nohup ... > /dev/null &` lets a run
+outlive the session. Never launch from an agent session: the post-training
+report phase drives host memory low enough that its background-process reaper
+has killed a run. Kill a run with
 `pkill -9 -f "deepseek[.]qat[.]proxy_step"`: the bracket keeps the pattern from
 matching the pkill shell itself, which a plain `pkill -f` kills instead of the job.
 Rank 0 prints the full report to stdout, so a log redirect is a second copy of `--out`.
@@ -571,9 +577,10 @@ deepseek/
                       replaced list per step beside --out; --run-dir DIR [--export-steps]
                       [--run-name] puts all of it in a run directory (SPEC §9); a
                       validation_dataset_ood set is reported as `ood`
-    launch.py         run launcher: named options to recipe overrides, run-directory
-                      allocation (trlx §2.3 rule), config.yaml snapshot, command.txt,
-                      log.txt; --ood PATH; --dry-run
+    launch.py         run launcher (trlx-style options): recipe overrides, run-directory
+                      allocation (trlx §2.3 rule), config.yaml snapshot, expert selection
+                      scored and cached (deepseek/selections/), command.txt, log.txt,
+                      terminal presentation with waiting notices; --dry-run
     publish.py        verify_export + reload probe + staged publication of a run's export;
                       <run>/verify.json
     flips.py          per-step flip accounting on the device: baselines in pinned host
@@ -1367,6 +1374,16 @@ Completed on the training host (8x RTX PRO 6000, 755 GB RAM), in order:
    tensor's updates point the same way through the first epoch, so this
    statistic does not separate tensors that generalize from tensors that
    memorize; it is not the selection criterion.
+10. Local smoke of the tools (development host, both GPUs, 4-layer proxy,
+    `deepseek/runs/20261018-1--proxy-train--engineering`): the launcher scored
+    and cached the expert selection (64 s, 80 experts), trained 3 steps at
+    1e-4 with `--dense-start-step 2`, `--dataset-ood` (the training file as a
+    format check) and an export at every validation with retention 1; the
+    table carried the `ood` columns from the first validation, dense drift
+    stayed zero until step 2 and held-out moved only after it (16.18 to
+    14.97), integrity checks clean, 375 s. `publish --latest` passed
+    `verify_export` (304 tensors) and the reload probe and published
+    `deepseek/exports/smoke-publish` (348 s). Both artifacts are regenerable.
 
 Pending, in order (each a separate decision):
 
@@ -1428,15 +1445,25 @@ Pending, in order (each a separate decision):
    `--dataset-eval`, `--dataset-ood`, `--holdout`; `--learning-rate`,
    `--expert-learning-rate` (as `lr_mult`), `--max-steps`, `--eval-steps`,
    `--warmup-steps`, `--per-device-batch-size` (the global batch is derived
-   from the ranks); `--expert-selection FILE` (creates the split block when
-   absent), `--experts-only`, `--dense-start-step`, `--dense-every`;
+   from the ranks); `--experts-only`, `--dense-start-step`, `--dense-every`;
    `--export`/`--no-export`, `--keep-exports`, `--run-name`; `--gpus`, `--set`,
    `--unset`, `--dry-run`; `--help` states types, defaults, constraints, and
-   examples. A run directory `deepseek/runs/YYYYMMDD-N--<recipe>--<dataset>/`
-   with the resolved `config.yaml` the run reads, `command.txt`, `log.txt`,
-   `progress.jsonl`, `progress.txt`, `report.json`, `step-N` exports;
-   `TQDM_DISABLE` and the allocator setting built in. Run under `nohup` as
-   before. Ablation flags (`--dense-tensors`, `--trainable-subset`,
+   examples. Expert selection is derived, never typed: the recipes carry an
+   `expert_selection` policy block (`per_rank`, `hash_per_rank`,
+   `score_function`); the launcher keys a cache (`deepseek/selections/<key>.json`)
+   on the training file's digest, split, rank count, layer count, snapshot, and
+   policy, runs `route_scores` with an all-packed bootstrap on a miss, and
+   points the run's `config.yaml` at its copy `expert-selection.json`
+   (`proxy-train.yaml` has no `model.expert_split` block, so the launcher adds
+   it; the raw torchrun proxy arms stay single-stack). A run directory
+   `deepseek/runs/YYYYMMDD-N--<recipe>--<dataset>/` with the resolved
+   `config.yaml` the run reads, `expert-selection.json`, `command.txt`,
+   `log.txt`, `progress.jsonl`, `progress.txt`, `report.json`, `step-N` exports;
+   `TQDM_DISABLE` and the allocator setting built in. Terminal: the launcher's
+   phases, every `progress.txt` line (setup, baselines, table, eval lines,
+   exports, outcome), a waiting notice after 60 s of silence naming the phase
+   and its elapsed time, the last traceback on failure; everything else in
+   `log.txt`. Ablation flags (`--dense-tensors`, `--trainable-subset`,
    `--per-class-clip`) stay on the raw `proxy_step` line.
 4. Publish (built: `deepseek/qat/publish.py`; SPEC §10): `<run> --step N |
    --latest --out DIR [--force] [--skip-probe]`: `verify_export` with the
@@ -1446,8 +1473,9 @@ Pending, in order (each a separate decision):
 5. Export format for several kept checkpoints: replaced tensors only, assembled
    into a complete tree on publish.
 
-Commands (training host, from the repository root, `nohup` from a plain terminal;
-a clean progress file for watching comes from `tee` and a filter, see run 6):
+Commands (training host, from the repository root, from a plain terminal; for the
+raw torchrun forms a clean progress file comes from `tee` and a filter, see run 6;
+the launcher writes `progress.txt` itself):
 
 ```sh
 deepseek/venv/bin/torchrun --nproc-per-node 8 -m deepseek.container.verify
@@ -1468,8 +1496,8 @@ PYTORCH_ALLOC_CONF=expandable_segments:True deepseek/venv/bin/torchrun --nproc-p
     | tee deepseek/exports/logs/full-stage7-lr1e-5.log \
     | stdbuf -oL tr '\r' '\n' | grep --line-buffered -oE "(step [0-9]+ \| .*|\[val\] .*|Traceback.*|.*out of memory.*)" \
     > deepseek/exports/logs/full-stage7-lr1e-5.progress
-# Pending item 1 (a): experts-only control, through the launcher (nohup; the run
-# directory is printed first; add --ood PATH when an ood file exists)
+# Pending item 1 (a): experts-only control, through the launcher (the run
+# directory is printed first; add --dataset-ood PATH when an ood file exists)
 deepseek/venv/bin/python -m deepseek.qat.launch --experts-only --learning-rate 1e-4 \
     --max-steps 100 --eval-steps 5 --warmup-steps 10 --run-name experts-only
 # Pending item 1 (b): delayed dense at 1e-6 with experts at 1e-4; S from (a)'s expert onset

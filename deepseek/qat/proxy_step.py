@@ -523,6 +523,8 @@ def main(argv=None) -> int:
     report["overrides"] = overrides
     report["run_dir"] = run_dir
     report["run_name"] = args.run_name
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    progress.say(f"setup complete in {report['setup_seconds']} s: {len(state.targets)} target modules per rank, {world} ranks")
 
     # Update-in-backward: the stepper takes over clipping and stepping. The
     # recipe's own step is wrapped so the exact global norm replaces the zero
@@ -827,10 +829,13 @@ def main(argv=None) -> int:
     if stepper is None:
         inner.step = measured_step
 
+    progress.say(f"training {int(cfg.step_scheduler.max_steps)} steps, validation every {int(cfg.step_scheduler.val_every_steps)}"
+                 + (f", exports to {export_root}" if export_root is not None else ""))
     t1 = time.monotonic()
     recipe.run_train_validation_loop()
     report["grad_stats"] = grad_stats
     report["train_seconds"] = round(time.monotonic() - t1, 1)
+    progress.say(f"training finished in {report['train_seconds']} s; computing the report (flip and integrity checks)")
     # Whole-run peak including setup and validation; the per-step peaks are in steps.
     report["peak_memory_gb"] = round(meter.peak() / GB, 2)
     step_keys = ("step", "loss", "grad_norm", "lr", "clip_coef_next", "drift_dense", "drift_expert", "consistency_dense", "consistency_expert", "step_seconds", "grad_norm_dense", "grad_norm_expert", "clip_coef_next_dense", "clip_coef_next_expert",
@@ -988,6 +993,15 @@ def main(argv=None) -> int:
         report["export"] = exports[-1] if exports else None
     report["ok"] = ok
     report["elapsed_seconds"] = round(time.monotonic() - t0, 1)
+    failures = [k for k in ("frozen_changed", "indexer_changed", "unselected_experts_changed", "trainable_not_target", "target_not_trainable") if report[k]]
+    if not finite:
+        failures.append("non-finite loss or gradient norm")
+    if total_value_changes == 0:
+        failures.append("no value changed in any trained target")
+    if report.get("export_error"):
+        failures.append(f"export: {report['export_error']}")
+    progress.say(f"run {'ok' if ok else 'FAILED: ' + ', '.join(failures)} in {report['elapsed_seconds']} s"
+                 + (f"; report {out_path}" if out_path else ""))
     if rank == 0:
         print(json.dumps(report, indent=1), flush=True)
         if out_path:
