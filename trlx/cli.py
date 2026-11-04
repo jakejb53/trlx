@@ -3,6 +3,7 @@
 import argparse
 import sys
 
+from dataset.cli_parser import ArgumentParser
 from dataset.env import load as load_env
 from dataset.io import DatasetError
 from dataset.progress import Progress, stage
@@ -84,10 +85,19 @@ def _training_examples(method):
         extra = " \\\n    --teacher TEACHER"
     elif method in ("grpo", "rloo"):
         extra = " \\\n    --reward json_valid --vllm-server-base-url http://localhost:8000"
+    reward_example = ""
+    if method in ("grpo", "rloo"):
+        reward_example = (
+            "  # Score the extracted answer against the row's answer column; penalize hedging.\n"
+            f"  trlx {method} --model MODEL --dataset DATA --vllm-server-base-url http://localhost:8000 \\\n"
+            "    --reward '{name=\"regex\",args={pattern=\"<answer>(.*?)</answer>\",group=1,column=\"answer\"}}' \\\n"
+            "    --reward '{name=\"phrases\",args={forbidden=[\"as an ai\",\"it depends\"]}}' --reward-weights '[1.0,-0.5]'\n"
+        )
     return (
         f"Examples:\n  trlx {method} --model MODEL --dataset DATA{extra}\n"
         f"  trlx {method} --model MODEL --dataset DATA{extra} \\\n"
-        "    --learning-rate 1e-5 --output-dir runs/experiment\n\n"
+        "    --learning-rate 1e-5 --output-dir runs/experiment\n"
+        f"{reward_example}\n"
         "Precedence: CLI > [methods." + method + "] > shared config; CLI values never rewrite run.toml.\n"
         "Before loading models or datasets, review the settings printed to stdout.\n"
         "Press Enter to continue or q to quit, including with --tui and when resuming.\n"
@@ -114,13 +124,25 @@ def _run_options(parser, training):
 
 
 # Only the selected method's metadata is loaded; root and utility help stay light.
+# Subcommands inherit the parser class, so an argument error anywhere shows that command's full help.
 def build_parser(method=None):
-    parser = argparse.ArgumentParser(
+    parser = ArgumentParser(
         prog="trlx", formatter_class=HelpFormatter,
-        description="Train with TRL using environment defaults and ordinary CLI options.",
+        description="Fine-tune language models with TRL from the command line: choose a method, name a model and a "
+                    "dataset, and trlx handles configuration, multi-GPU launch, evaluation, live metrics, "
+                    "checkpoints, and verification.\n\n"
+                    "Workflow: trlx init, once per machine, writes run.toml with hardware-informed defaults for "
+                    "every method. Each training command then takes the model, dataset, and any overrides on the "
+                    "command line; nothing run-specific needs editing into run.toml. Every run gets its own "
+                    "directory under runs/METHOD holding the resolved config, metrics.jsonl, log.txt, and "
+                    "checkpoints, so a run is reproducible from its own files.\n\n"
+                    "Choosing a method: sft teaches from example answers. dpo and kto teach from preferences, "
+                    "pairs or single answers labelled good or bad. reward trains the scorer those preferences "
+                    "imply. grpo and rloo improve a model against reward functions you choose, needing no example "
+                    "answers. distillation trains a student to match a teacher model's token distribution.",
         epilog="Start here:\n  trlx init\n  trlx sft --model MODEL --dataset DATA\n\n"
                "Settings: CLI overrides > selected method section > shared run.toml settings.\n"
-               "CLI overrides apply to one run; edit run.toml for persistent changes.\n"
+               "CLI overrides apply to one run; edit run.toml for settings every future run should share.\n"
                "Progress goes to stderr; training also records it in log.txt.\n"
                "During loading and verification, training commands show waiting notices after 30 seconds\n"
                "without substantive feedback. Notices stay in log.txt while workers are training.\n"
@@ -130,12 +152,18 @@ def build_parser(method=None):
     )
     sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
 
-    p = sub.add_parser("init", help="inspect the environment and write defaults for all methods",
+    p = sub.add_parser("init", help="inspect this machine and write run.toml plus prompt templates; run once",
                        formatter_class=HelpFormatter,
-                       description="Write shared hardware-informed defaults, all method sections, and prompt files "
-                                   "in prompts/ beside --out. llm-judge.prompt.example is guidance only; "
-                                   "create your own rubric before enabling llm_judge. "
-                                   "No model, dataset, training method, or calibration run is needed.",
+                       description="Inspect this machine and write run.toml: shared defaults, a [methods.X] section for "
+                                   "each training method, and prompt templates in prompts/ beside it.\n\n"
+                                   "Defaults come from the visible GPUs (dtype, batching, checkpointing) and are "
+                                   "conservative starting points, not a guarantee that a given model fits. LoRA is "
+                                   "enabled and 10% of data is held out for evaluation. No model, dataset, or reward "
+                                   "objective is written: those belong on the training command line. Edit run.toml "
+                                   "only for settings that should apply to every future run on this host.\n\n"
+                                   "prompts/ holds the templates read by dataset chat, dataset eval-build, synthetic "
+                                   "evaluation, and quality checks. llm-judge.prompt.example is guidance only; author "
+                                   "your own rubric before using the llm_judge reward.",
                        epilog="Examples:\n  trlx init\n  trlx init --force\n  trlx init --out experiment.toml\n\n"
                               "Existing files require --force, which resets config and named prompt files, "
                               "including edited prompts, to fresh defaults. "
@@ -148,22 +176,81 @@ def build_parser(method=None):
                    help="write directly; failure can leave incomplete config and prompt outputs")
     p.set_defaults(func=_cmd_init)
 
-    # One subparser per method; all share the run flag set.
+    # One subparser per method; all share the run flag set. The one-liner names the
+    # objective and its data; the description says when to choose the method and
+    # what it needs, before the mechanics every method shares.
     purposes = {
-        "sft": "supervised fine-tuning: messages, text, or prompt/completion",
-        "dpo": "preference training: chosen/rejected answers",
-        "kto": "preference training: prompt/completion with a boolean label",
-        "reward": "train a reward model on preference pairs",
-        "grpo": "policy training with reward functions and a generation server",
-        "rloo": "leave-one-out policy training with rewards and a generation server",
-        "distillation": "train from a teacher model on prompts",
+        "sft": "teach from example answers: messages, text, or prompt/completion rows",
+        "dpo": "teach from preference pairs: chosen and rejected answers per prompt",
+        "kto": "teach from single answers labelled desirable or not",
+        "reward": "train a reward model that scores answers, from preference pairs",
+        "grpo": "improve a model against reward functions, sampling groups of answers per prompt",
+        "rloo": "improve a model against reward functions, leave-one-out baseline",
+        "distillation": "train a student to match a teacher model's token distribution on prompts",
+    }
+    descriptions = {
+        "sft": "Supervised fine-tuning: teach the model to produce the answers in the dataset.\n\n"
+               "Data: messages rows (a conversation ending with the assistant turn), text rows (continued "
+               "pretraining on raw text, see dataset cpt), or prompt + completion rows. Every target token "
+               "carries gradient, so a few hundred good rows over a few epochs can change behavior "
+               "substantially. Choose SFT when you have the answers you want. Choose dpo or kto when you only "
+               "know which answers are better, and grpo or rloo when you can score answers but not write "
+               "them.\n\n"
+               "--include-reasoning trains on a separate reasoning column alongside the answer; "
+               "--reasoning-only-loss supervises only the reasoning. --replay-dataset mixes in the base "
+               "model's own answers to preserve behavior you want kept (see trlx replay-build).",
+        "dpo": "Direct Preference Optimization: teach the model to prefer chosen over rejected answers.\n\n"
+               "Data: prompt, chosen, and rejected per row; dataset pairs builds this from two messages "
+               "datasets. The model learns from the contrast between the two answers relative to a frozen "
+               "reference copy of itself, so no reward model is needed. It works best when both answers are "
+               "plausible and close to what the model already produces; preflight warns when the data is far "
+               "off-policy (low log-probability under the starting model). Use reward to train a scorer from "
+               "the same data, and kto when you have single answers labelled good or bad instead of pairs.",
+        "kto": "Kahneman-Tversky Optimization: learn from single answers labelled desirable or undesirable.\n\n"
+               "Data: prompt, completion, and a boolean label per row (dataset fields --add can set the "
+               "label). No pairing is required, so thumbs-up/thumbs-down feedback on individual answers is "
+               "enough. Like dpo it trains against a frozen reference copy, and preflight warns when "
+               "completions are off-policy. Choose dpo when you have genuine pairs for the same prompt.",
+        "reward": "Train a reward model: a scorer that rates how good an answer to a prompt is.\n\n"
+                  "Data: the same prompt, chosen, rejected pairs as dpo. The model's sequence-classification "
+                  "head is trained so chosen scores above rejected; the base checkpoint must provide that "
+                  "class. Pass the resulting path to grpo or rloo --reward to use it as a learned reward, or "
+                  "use it to rank generated answers.",
+        "grpo": "Group Relative Policy Optimization: improve the model against reward functions, with no "
+                "example answers.\n\n"
+                "Data: prompt rows plus whatever columns your rewards read, such as a reference answer "
+                "column. For each prompt the model samples several completions (--num-generations), every "
+                "reward function scores each one, and completions scoring above their group's average are "
+                "reinforced. Only differences within a group matter: a reward that scores every completion "
+                "alike teaches nothing, and a prompt the model always gets right or always gets wrong "
+                "contributes no gradient. Expect many more optimizer steps than SFT; watch reward, "
+                "reward_std, and kl.\n\n"
+                "Requires --reward (repeatable; a built-in factory, trl.rewards name, reward-model path, or "
+                "module:function) and a running TRL vLLM server for generation: start trl vllm-serve --model "
+                "MODEL on GPUs not used for training and pass --vllm-server-base-url. Negative entries in "
+                "--reward-weights turn a reward into a penalty.",
+        "rloo": "REINFORCE Leave-One-Out: improve the model against reward functions, with no example "
+                "answers.\n\n"
+                "Same data, rewards, and vLLM server requirement as grpo. The difference is the baseline: "
+                "each completion is compared with the mean of the other completions for the same prompt, "
+                "rather than a normalized group mean. Both methods need within-group reward variance to "
+                "learn; choose between them empirically.",
+        "distillation": "On-policy distillation: train the model to match a teacher model's next-token "
+                        "distribution.\n\n"
+                        "Data: prompt rows (dataset pairs with one input cuts messages down to prompts). The "
+                        "student generates completions to its own prompts and is trained toward the "
+                        "teacher's token probabilities at every position, which carries far more signal per "
+                        "token than imitating one sampled answer. Requires --teacher, a path or HF id loaded "
+                        "with the same settings as [model]; the teacher must fit in memory alongside the "
+                        "student.",
     }
     for name in METHODS:
         p = sub.add_parser(name, help=purposes[name], formatter_class=HelpFormatter,
                            usage=f"trlx {name} [--config FILE] [--model MODEL] [--dataset DATA] [options]",
-                           description=f"{purposes[name]}. Fresh runs use run.toml unless --config is given. "
-                                       "Resume uses the run's saved config. Model/data may be saved in the config. "
-                                       "All options override one run only.",
+                           description=f"{descriptions[name]}\n\n"
+                                       "Fresh runs use run.toml unless --config is given. Resume uses the run's saved "
+                                       "config. Model and data may also be saved in the config. All options override "
+                                       "one run only.",
                            epilog=_training_examples(name))
         _run_options(p, training=True)
         # Internal: set by the supervisor when spawning worker processes (PLAN.md multi-GPU design).
@@ -173,8 +260,15 @@ def build_parser(method=None):
             add_training_options(p, name)
         p.set_defaults(func=_cmd_train)
 
-    p = sub.add_parser("show", help="inspect saved metrics, checkpoints, and reports", formatter_class=HelpFormatter,
-                       description="Read a run directory without loading a model. Values include changes and range markers.",
+    p = sub.add_parser("show", help="display a run's metrics and reports from its saved files",
+                       formatter_class=HelpFormatter,
+                       description="Display a finished or running run's metrics from its saved files, without loading "
+                                   "a model.\n\n"
+                                   "Reads metrics.jsonl, the only metric source, and prints the same tables as live "
+                                   "training: step, epoch, each [ranges] metric with its change from the previous row "
+                                   "and its difference from the baseline, with out-of-range values marked. --tui adds "
+                                   "checkpoints, the log tail, and preflight and verify results. Use it to compare runs "
+                                   "after the fact or to watch a run from another terminal.",
                        epilog="Examples:\n  trlx show RUN_DIR\n  trlx show RUN_DIR --tui\n\n"
                               "RUN_DIR is the generated directory printed at training startup. "
                               "Line mode prints once. The TUI refreshes until q and includes logs/reports.")
@@ -183,10 +277,18 @@ def build_parser(method=None):
     p.add_argument("--force", action="store_true", help="accepted for consistency; show only reads files")
     p.set_defaults(func=_cmd_show)
 
-    p = sub.add_parser("check", help="check a training setup without training", formatter_class=HelpFormatter,
+    p = sub.add_parser("check", help="validate a training setup without training", formatter_class=HelpFormatter,
                        usage="trlx check METHOD [--config FILE] --model MODEL --dataset DATA [options]",
-                       description="Run preflight on the first selected GPU; the model must fit that GPU. "
-                                   "Training performs its own preflight for larger sharded models.",
+                       description="Validate a training setup without training: the full preflight on one GPU.\n\n"
+                                   "Resolves config and CLI exactly as the training command would, loads the model, "
+                                   "inspects every dataset row, and runs the same checks training would: LoRA targets "
+                                   "resolve and trainable parameters exist, rows cut by max_length, label masks, pad "
+                                   "and EOS tokens, off-policy data for dpo/kto, and vLLM server reachability for "
+                                   "grpo/rloo. Prints the settings review and assessment without prompting, and "
+                                   "writes nothing to a run directory. Use it before a long run, or to see the "
+                                   "effective settings a command line produces.\n\n"
+                                   "The model must fit the first selected GPU; a larger sharded model gets its "
+                                   "preflight inside the training run instead.",
                        epilog="Examples:\n  trlx check sft --model MODEL --dataset DATA\n"
                               "  trlx check dpo --config preferences.toml --model MODEL --dataset DATA\n\n"
                               "Use trlx check METHOD --help for that method's full override reference.")
@@ -196,9 +298,17 @@ def build_parser(method=None):
         add_training_options(p, method)
     p.set_defaults(func=_cmd_check)
 
-    p = sub.add_parser("verify", help="verify a saved checkpoint against its base", formatter_class=HelpFormatter,
-                       description="Check checkpoint loading, adapter integrity, and chat-template equality. "
-                                   "Writes verify.json; returns nonzero when a check fails.",
+    p = sub.add_parser("verify", help="check that a saved checkpoint loads and its adapter is intact",
+                       formatter_class=HelpFormatter,
+                       description="Check that a saved checkpoint is usable: it loads, its adapter is intact, and its "
+                                   "chat template matches the base model's.\n\n"
+                                   "Training runs this on the final checkpoint automatically; the command re-checks a "
+                                   "checkpoint, or checks one trained elsewhere. For LoRA checkpoints it compares the "
+                                   "lora_B tensors in adapter_model.safetensors with those in the loaded PeftModel: a "
+                                   "mismatch means the adapter keys did not attach to this model class, which is how a "
+                                   "silently empty adapter is caught before you merge or serve it. Full checkpoints "
+                                   "must load. Writes verify.json in the run directory, or beside a checkpoint outside "
+                                   "a run, and exits nonzero when a check fails.",
                        epilog="Examples:\n  trlx verify CHECKPOINT --base BASE\n\n"
                               "For checkpoints inside a run, --base must match its saved model path. "
                               "All visible GPUs may be used.")
@@ -209,8 +319,15 @@ def build_parser(method=None):
     p.add_argument("--no-staging", action="store_true", help="write the report directly; failure can discard the old report")
     p.set_defaults(func=_cmd_verify)
 
-    p = sub.add_parser("merge", help="merge a LoRA adapter into its base model", formatter_class=HelpFormatter,
-                       description="Validate adapter loading, then save merged model and processor. Existing output requires --force.",
+    p = sub.add_parser("merge", help="fold a LoRA adapter into its base model as a standalone model",
+                       formatter_class=HelpFormatter,
+                       description="Fold a LoRA adapter into its base model, producing a standalone model directory.\n\n"
+                                   "Loads the base with the class named in its own config, attaches the adapter, "
+                                   "confirms it attached (the same lora_B check as verify), merges the weights, and "
+                                   "saves model plus tokenizer/processor to --out. Use the result anywhere a plain "
+                                   "model is expected: serving, evaluation, or further training without PEFT. "
+                                   "Existing output requires --force; replacing the base or adapter in place also "
+                                   "requires disk staging, so --no-staging is rejected there.",
                        epilog="Example:\n  trlx merge --base BASE --adapter ADAPTER --out merged-model")
     p.add_argument("--base", required=True, help="base model path")
     p.add_argument("--adapter", required=True, help="adapter directory")
@@ -223,20 +340,38 @@ def build_parser(method=None):
     # --model is always the model identifier: a path or HF id locally, the
     # served name at an endpoint. --endpoint selects the endpoint path and
     # brings the connection flags dataset chat uses (SPEC 2.1, 2.10).
-    p = sub.add_parser("replay-build", help="generate a messages dataset for replay", formatter_class=HelpFormatter,
-                       description="Generate one completion per prompt. Output format follows its extension; "
-                                   "existing outputs or inputs require --force. Local generation uses the model's dtype.",
+    # Description paragraphs are single lines: HelpFormatter wraps them and keeps two-space-indented example lines.
+    p = sub.add_parser("replay-build", help="sample a model's current answers to preserve them during SFT (replay)",
+                       formatter_class=HelpFormatter,
+                       description="Record how a model currently answers a set of prompts, as a messages dataset.\n\n"
+                                   "Fine-tuning changes behavior everywhere, not only on the training data. Sample the "
+                                   "base model on representative prompts before training and pass the result to "
+                                   "trlx sft --replay-dataset; the trainer then holds the fine-tuned model to those "
+                                   "earlier answers on a share of each batch (--replay-fraction), optionally with a "
+                                   "KL penalty (--replay-kl-coef). Replay rows must have the same columns as the "
+                                   "training data, so build them from the same kind of prompts.\n\n"
+                                   "The output is also an ordinary dataset. Use it to see what a model does on a prompt "
+                                   "set before writing a GRPO reward, or as the first half of dataset pairs.\n\n"
+                                   "One greedy completion per prompt, so output is reproducible. Each row is the prompt's "
+                                   "turns plus the model's assistant reply; the input messages column is cut after its "
+                                   "last user turn. --max-tokens caps the reply. Local generation loads the model at its "
+                                   "own dtype on available GPUs; --endpoint uses an OpenAI-compatible server instead.\n\n"
+                                   "Required: --model, --prompts, --out, --max-tokens.",
                        epilog="Examples:\n"
+                              "  # Capture the base model before fine-tuning it.\n"
                               "  trlx replay-build --model MODEL --prompts prompts.jsonl --out replay.jsonl --max-tokens 256\n"
-                              "  trlx replay-build --model MODEL --endpoint URL --prompts prompts.jsonl --out replay.jsonl \\\n"
-                              "    --max-tokens 256 --timeout 120 --retries 2 --concurrency 4 --api-key API_KEY\n\n"
+                              "  # Then preserve that behavior during SFT.\n"
+                              "  trlx sft --model MODEL --dataset DATA --replay-dataset replay.jsonl --replay-fraction 0.2\n"
+                              "  # Same capture, through a served model.\n"
+                              "  trlx replay-build --model served-name --endpoint http://localhost:8000/v1 \\\n"
+                              "    --prompts prompts.jsonl --out replay.jsonl --max-tokens 256 --timeout 120 --retries 2 --concurrency 4\n\n"
                               "The endpoint is an OpenAI-compatible API base (including /v1 when required). "
-                              "Endpoint options are rejected without --endpoint. API_KEY names a variable "
-                              "from the environment or working-directory .env.")
+                              "Endpoint options are rejected without --endpoint. --api-key names a variable "
+                              "from the environment or working-directory .env, never the key itself.")
     p.add_argument("--model", required=True, help="model path or HF id; with --endpoint, the served model name")
     p.add_argument("--endpoint", metavar="URL", help="OpenAI-compatible API base; absent means local generation")
     p.add_argument("--prompts", required=True, help="prompts dataset (prompt or messages column)")
-    p.add_argument("--out", required=True, help="output dataset path")
+    p.add_argument("--out", required=True, help="output dataset path; format follows its extension")
     p.add_argument("--max-tokens", type=int, required=True, help="positive completion token limit per prompt")
     p.add_argument("--timeout", type=float, metavar="SECONDS", help="positive seconds per request; required with --endpoint")
     p.add_argument("--retries", type=int, help="nonnegative retry count after first attempt for transient failures "

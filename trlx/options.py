@@ -26,9 +26,11 @@ class HelpFormatter(argparse.RawDescriptionHelpFormatter):
         super().__init__(prog, max_help_position=34, width=100)
 
     # Preserve example indentation while wrapping prose paragraphs for terminals.
+    # Hyphens never break: prose names options like --replay-fraction, which must stay copyable.
     def _fill_text(self, text, width, indent):
         return "\n".join(indent + line if line.startswith("  ") else
-                         textwrap.fill(line, width, initial_indent=indent, subsequent_indent=indent)
+                         textwrap.fill(line, width, initial_indent=indent, subsequent_indent=indent,
+                                       break_on_hyphens=False)
                          for line in text.splitlines())
 
 

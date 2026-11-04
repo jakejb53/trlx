@@ -47,6 +47,7 @@ of TRL, so its preparation tools are useful outside a trlx training run.
 ## Guide
 
 - [Start here](#start-here) and [installing updates](#installing-updates)
+- [Concepts](#concepts): [choosing a method](#choosing-a-method), [RL with rewards](#reinforcement-learning-with-rewards), [preserving behavior](#preserving-behavior-replay), [what evaluation measures](#evaluation-what-each-option-measures), [the run lifecycle](#the-run-lifecycle)
 - [Start the web UI and author datasets interactively](#interactive-dataset-authoring)
 - [Author through the CLI](#stateless-cli-authoring) and [author datasets with an agent](#agent-assisted-dataset-authoring)
 - [Prepare datasets](#dataset-cheat-sheet) and [generate data through endpoints](#tutorial-endpoint-generation-and-credentials)
@@ -105,7 +106,177 @@ dataset --help
 ```
 
 Help lists commands, options, defaults, constraints, and examples; it needs no
-config, model, dataset, or GPU. The sections below are reference and optional tuning.
+config, model, dataset, or GPU. The next section explains what the methods and tools
+do; the sections after it are reference and optional tuning.
+
+## Concepts
+
+### Choosing a method
+
+| Method | Learns from | Row columns | Producing the data |
+| --- | --- | --- | --- |
+| `sft` | Example answers | `messages`; or `text`; or `prompt` + `completion` | `dataset chat` from documents, `dataset cpt` from raw text, the authoring UI or agent, `dataset convert` from existing data |
+| `dpo` | Which of two answers to a prompt is better | `prompt`, `chosen`, `rejected` | `dataset pairs` from two `messages` datasets, for example `trlx replay-build` from two models |
+| `kto` | Whether a single answer is acceptable | `prompt`, `completion`, boolean `label` | `dataset fields --add 'label=True'` on existing rows |
+| `reward` | Same preferences as `dpo` | `prompt`, `chosen`, `rejected` | Same as `dpo` |
+| `grpo`, `rloo` | A score for each answer the model generates | `prompt`, plus any column a reward reads (e.g. `answer`) | Prompts only; `dataset sample` from a larger set, or `dataset pairs` on one input and keep the prompt |
+| `distillation` | A teacher model's token probabilities | `prompt` | Any prompt dataset, plus `--teacher` |
+
+**SFT** teaches the model to reproduce the answers in the dataset. Every token of
+the target carries gradient, which makes it the most data-efficient method: a few
+hundred good rows over three to five epochs with LoRA is often enough to change
+behavior visibly. Choose it when you have the answers you want. Its cost is that
+the model moves everywhere, not only on the trained behavior; see
+[preserving behavior](#preserving-behavior-replay). Watch `loss`, `eval_loss`, and
+`mean_token_accuracy`.
+
+**DPO and KTO** teach from judgments instead of answers. DPO needs pairs for the same
+prompt and learns from the contrast between them; KTO needs single answers labelled
+desirable or not and needs no pairing. Both compare the training model against a frozen
+reference copy of itself (with LoRA, the same model with adapters disabled), so no
+reward model is involved. They work best when the answers are close to what the model
+already produces: preflight warns when the mean per-token log-probability of the data
+under the starting model is below `[preflight].offpolicy_logp_per_token`, which means
+the model is being asked to prefer text it would not have written. Watch
+`rewards/accuracies` (how often chosen beats rejected) and `rewards/margins`.
+
+**Reward** trains a scorer, not a chatbot: the model's sequence-classification head
+learns to give `chosen` a higher score than `rejected`. The checkpoint must provide
+that class. Use the result as a learned reward for `grpo`/`rloo` by passing its path to
+`--reward`, or to rank candidate answers.
+
+**GRPO and RLOO** improve the model against reward functions you choose, with no
+example answers. They are the only methods that need a generation server. The next
+section explains how they work and what makes them succeed or stall.
+
+**Distillation** is on-policy: the student generates completions to the prompts, and
+at every position is trained toward the teacher's next-token distribution rather than
+toward one sampled answer. That carries much more signal per token than SFT on
+teacher outputs. The teacher is loaded alongside the student with the `[teacher]`
+settings and must fit in memory with it.
+
+### Reinforcement learning with rewards
+
+One GRPO or RLOO step:
+
+1. For each prompt in the batch, the model samples `num_generations` completions
+   through the TRL vLLM server. The trainer pushes its updated weights to the server
+   after every optimizer step, so sampling is always from the current policy. That
+   per-step weight sync is why stock vLLM cannot be used.
+2. Every function in `[rewards].funcs` scores every completion. Scores are combined
+   with `reward_weights` (equal weights unless set) into one reward per completion.
+   Each function is also logged separately as `rewards/<name>`.
+3. Rewards become advantages within each prompt's group. GRPO subtracts the group mean
+   and divides by the group standard deviation; RLOO subtracts the mean of the other
+   completions. There is no separate value network.
+4. A clipped policy-gradient loss reinforces completions with positive advantage and
+   suppresses those with negative advantage. `beta` adds a KL penalty toward the
+   starting model (`0` for GRPO and `0.05` for RLOO in TRL's defaults).
+
+What follows from step 3 is the thing to design around: **only differences within a
+group train the model.** A prompt whose completions all score the same, because the
+task is too easy, too hard, or the reward cannot distinguish them, contributes zero
+gradient regardless of how many steps you run. Consequences:
+
+- A reward only needs to rank the completions of one prompt consistently. Its scale
+  does not matter in GRPO, and absolute values never enter the loss.
+- Build the prompt set from prompts near the model's current ability. Sample the base
+  model with `trlx replay-build`, run your scoring offline, and keep prompts with
+  mixed outcomes. For this purpose a hundred diverse prompts beats a thousand from one
+  domain: prompts are revisited across epochs with fresh samples, so repetition is not
+  the memorization risk it is in SFT, but prompts that never trigger the behavior you
+  are shaping contribute nothing.
+- A negative entry in `--reward-weights` turns a match into a penalty. Because a
+  constant reward across a group is inert, a single penalty reward is surgical: it
+  pushes only on prompts where the behavior appears and leaves everything else to the
+  KL and clipping constraints. The model learns to avoid the pattern as written, so
+  expect paraphrases and broaden the pattern between runs.
+
+  ```sh
+  trlx grpo --model MODEL --dataset prompts.jsonl --vllm-server-base-url http://localhost:8000 \
+    --reward '{name="regex",args={pattern="(?i)\\b(as an ai|it depends|great question)\\b"}}' \
+    --reward-weights '[-1.0]'
+  ```
+
+- Expect roughly an order of magnitude more optimizer steps than an SFT run with a
+  similar goal, because each step carries one scalar per completion instead of a full
+  target sequence, and each step generates `num_generations` × batch completions, so
+  generation dominates wall time. Narrow format and style objectives usually show
+  within 50 to 300 steps; accuracy on verifiable tasks takes hundreds to thousands.
+- The model optimizes the literal function. If a reward can be satisfied by a shortcut
+  (empty answers for a length window, keyword stuffing for `phrases`), the model will
+  find it. Combine a quality reward with the constraint reward so groups keep variance
+  after the constraint is met.
+
+Watch `reward` (rising), `reward_std` (nonzero: the signal is present),
+`kl` (bounded: the policy has not run away), `completions/mean_length` (not collapsing),
+and the per-function `rewards/<name>` series to see which objective is moving.
+The available reward functions and their arguments are in [Tutorial: rewards](#tutorial-rewards).
+
+### Preserving behavior (replay)
+
+A fine-tune changes the weights, and the weights serve every prompt. Training on a
+narrow dataset therefore shifts answers to prompts that were never in it. Replay
+counters this with the model's own earlier answers:
+
+1. `trlx replay-build` samples the base model, greedily, on prompts representative of
+   the behavior you want kept, and writes them as a `messages` dataset.
+2. `trlx sft --replay-dataset replay.jsonl --replay-fraction 0.2` mixes those rows into
+   training so that the given share of each epoch is the model being trained toward
+   what it already said. Replay rows must have the same columns as the training data
+   and never enter evaluation.
+3. `--replay-kl-coef` above zero adds an exact KL term on replay batches between the
+   training model and the original (the same PeftModel with adapters disabled, or a
+   frozen second copy for full fine-tunes), logged as `replay_kl`. This is a stronger
+   anchor than the SFT loss on replay rows, at the cost of requiring `loss_type = nll`
+   and disabling `use_liger_kernel`, `packing`, and `padding_free`.
+
+In `grpo`/`rloo`, `beta` plays the same role toward the starting model; there is no
+separate replay mechanism because RL already samples from the policy itself.
+
+### Evaluation: what each option measures
+
+| Option | Measures | Use when |
+| --- | --- | --- |
+| Held-out split (`eval_fraction`, default 10%) | Loss on rows of the same distribution the model did not train on | Default; you have one dataset and want to see generalization and over-fitting |
+| Separate file (`--dataset-eval`, built with `dataset split`) | Same, with a fixed file reused across runs and comparable between them | Comparing runs, or grouping by `--key` so near-duplicates do not leak |
+| `dataset eval-build` summaries | Loss on model-written summaries of the training chunks: whether the facts were absorbed, not whether unseen text is predictable | Continued pretraining (`text` rows), where holding out chunks hides the facts you want learned |
+| Synthetic evaluation (`--synthetic-dataset-eval`) | The same as `eval-build`, generated by the model being trained at run start and saved in the run directory | CPT without a separate endpoint step; costs generation time inside the run |
+| Independent quality checks (`[assessment]`) | Task scores on a separate benchmark: QA accuracy, classification, multiple choice, JSON validity, judged instruction following or writing | You need to know whether the model got better at a task, not only whether loss fell |
+| Checkpoint verification (`trlx verify`) | Artifact integrity: loads, adapter attached, chat template unchanged | Always; it is automatic after training |
+
+Every fresh run with evaluation enabled evaluates at step zero before any update, so
+every later number has a baseline. The line display shows each loss with its change
+from the previous row and from that baseline. Loss tells you training is working;
+quality checks tell you whether the model improved at the task; neither replaces
+trying the model on your own prompts, which is what `trlx replay-build` against the
+merged model is for.
+
+### The run lifecycle
+
+`trlx init` runs once per host. It inspects the GPUs and writes `run.toml` with
+dtype, batching, LoRA, and evaluation defaults for every method, and `prompts/` with
+the templates other commands read. It writes no model, dataset, or reward objective.
+Edit `run.toml` only for settings every future run on this host should share.
+
+A training command takes everything run-specific on the command line: model, dataset,
+rewards, teacher, and any trainer override. Before loading weights it inspects the
+model metadata and every dataset row, prints the effective tuning settings and an
+assessment, and waits for Enter. It then allocates `runs/METHOD/YYYYMMDD-N--model--dataset/`
+and writes `config.toml`, the fully resolved snapshot including the chosen GPUs and
+strategy, plus copies of the active prompt files. Workers read that snapshot, never
+your `run.toml`, so the run directory alone reproduces the run.
+
+During training, rank zero appends one record per log step to `metrics.jsonl`, the
+only metric source; `log.txt` holds every diagnostic with its source rank; checkpoints
+follow the evaluation schedule. `trlx show RUN_DIR` renders the same tables from those
+files at any time, from any terminal.
+
+Resume with `--resume-from-checkpoint RUN_DIR/checkpoint-N`. It loads the saved
+snapshot, applies any explicit CLI overrides, and rewinds metrics, later checkpoints,
+and quality rounds past that step, so the history stays consistent. After training,
+verification runs on the final checkpoint; `trlx merge` folds a LoRA adapter into
+the base when you need a standalone model.
 
 ## Installing updates
 
@@ -483,6 +654,10 @@ Quality checks add inference/scoring work; `--no-quality-checks` disables them f
 
 ## Tutorial: temporary and persistent settings
 
+`trlx init` writes host-wide defaults once; everything specific to a run goes on the
+command line and is snapshotted into the run directory
+([The run lifecycle](#the-run-lifecycle)). This section shows how the two combine.
+
 Settings resolve in this order: **CLI > selected method section > shared config**.
 For example, `[methods.sft]` applies to SFT only; shared settings apply across methods.
 Training saves its resolved settings with the run and never rewrites `run.toml`.
@@ -540,6 +715,11 @@ intervals. DPO/KTO `preflight` sections control off-policy warnings. Distillatio
 consistency. Prompt comparison is removed; delete `[verify].prompts`, `--verify-prompts`, or `verify --prompts` if present.
 
 ## Tutorial: evaluation and data sources
+
+Evaluation measures the model on rows it does not train on, so it is the first sign that
+training is improving the model or over-fitting it.
+[Evaluation: what each option measures](#evaluation-what-each-option-measures) compares the
+options; this section configures the held-out split and separate evaluation files.
 
 The generated `eval_fraction = 0.1` reserves the final 10% of rows for evaluation.
 The count is rounded up when loading the actual data; both partitions must remain
@@ -659,6 +839,10 @@ recover-gpu
 
 ## Tutorial: checkpoints, resume, and results
 
+Every run saves checkpoints you can resume from, verify, and merge into a standalone model
+to serve or sample with `trlx replay-build`; the run directory layout is in
+[The run lifecycle](#the-run-lifecycle). This section covers the schedule and the commands.
+
 The defaults evaluate and save at each epoch's end, retain two checkpoints, and log
 every optimizer update. Generated configs omit explicit save strategy/interval settings:
 saving follows the evaluation schedule, or saves only at completion when evaluation
@@ -724,6 +908,12 @@ in `log.txt` and stop presentation without abandoning supervision.
 
 ## Tutorial: rewards
 
+A reward function scores each completion the model generates; `grpo` and `rloo` reinforce
+completions that score above the others sampled for the same prompt. How scores become a
+training signal, and why within-group variance decides whether anything is learned, is in
+[Reinforcement learning with rewards](#reinforcement-learning-with-rewards). This section
+covers the syntax.
+
 GRPO/RLOO require a reward objective and a TRL-compatible vLLM weight-transfer server.
 Install vLLM separately and run `trl vllm-serve --model MODEL` on dedicated GPUs.
 Use `CUDA_VISIBLE_DEVICES` to select the server GPUs and exclude them from training.
@@ -770,8 +960,9 @@ funcs = [{name = "reference_match", args = {column = "answer", mode = "equals"}}
 
 ## Tutorial: SFT replay
 
-Replay mixes examples of the original behavior into training to help retain it.
-Generate `replay.jsonl` with `replay-build`, then supply:
+Replay mixes the base model's own answers into training so a narrow fine-tune does not
+shift behavior you want kept; [Preserving behavior](#preserving-behavior-replay) explains
+why that works. Generate `replay.jsonl` with `replay-build` on representative prompts, then supply:
 
 ```sh
 trlx sft --model MODEL --dataset DATA \

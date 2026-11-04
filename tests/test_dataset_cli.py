@@ -88,8 +88,8 @@ class DatasetHelp(unittest.TestCase):
     def test_chat_explains_endpoint_and_reasoning_contract(self):
         help_text = " ".join(_commands(cli.build_parser())["chat"].format_help().split())
         for contract in (
-            "completion length is controlled by the server",
-            "Provide both answers endpoint/model flags, or neither",
+            "Completion length is controlled by the server",
+            "Omit the answers flags to reuse the questions endpoint for both passes",
             "separate reasoning column",
             "unclosed blocks always fail",
             "exported value takes precedence",

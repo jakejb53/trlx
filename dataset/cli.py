@@ -12,6 +12,7 @@ import os
 import sys
 
 from dataset import chat, context_builder, convert, cpt, env, eval_build, fields, heal, pairs, rows, stats
+from dataset.cli_parser import ArgumentParser
 from dataset.endpoint import Endpoint
 from dataset.failures import capture, render
 from dataset.io import DatasetError, read_rows, validate_rows_output, validate_rows_outputs, write_many_rows, write_rows
@@ -419,13 +420,19 @@ def _cmd_ui(args):
 
 
 # Builds the full parser. Kept separate from main so tests can inspect the tree
-# without invoking anything.
+# without invoking anything. Subcommands inherit the parser class, so an
+# argument error anywhere shows that command's full help.
 def build_parser():
-    parser = argparse.ArgumentParser(
+    parser = ArgumentParser(
         prog="dataset",
         description=(
-            "Prepare training data without Python: convert, inspect, split, edit,\n"
-            "or generate rows. No training config or GPU is needed for preparation.\n\n"
+            "Prepare, inspect, and generate training data for trlx without writing Python.\n"
+            "Every command reads one or more files and writes a new file; nothing is edited\n"
+            "in place, and no training config or GPU is needed.\n\n"
+            "Typical flow: cpt or chat create rows from source text; convert, fields, and\n"
+            "filter shape them to what a trainer expects; split or eval-build produce\n"
+            "evaluation data; stats checks lengths before training. ui, generate, save,\n"
+            "and context support authoring examples by hand or by an agent.\n\n"
             "Files: .jsonl (one object per line), .json (array of objects),\n"
             ".csv (header row; cells read as strings), or .parquet.\n"
             "cpt/chat read plain text; heal accepts JSON/JSONL only.\n"
@@ -475,27 +482,40 @@ def build_parser():
         p.set_defaults(func=func)
         return p
 
-    p = add("convert", "change file format or messages/prompt-completion shape", _cmd_convert,
-            "Change file format using the output extension; optionally reshape rows.\n"
-            "messages holds {role, content} objects and must end with an assistant.\n"
-            "prompt and completion must both be strings or both be message lists.\n"
-            "Other columns are preserved. CSV output cannot contain lists or objects.",
+    p = add("convert", "change file format, or reshape messages/prompt-completion", _cmd_convert,
+            "Change a dataset's file format, or its row shape between messages and prompt/completion.\n\n"
+            "Format follows the output extension; rows are otherwise untouched. --to reshapes\n"
+            "between the two conversational layouts trainers accept: messages (one list of\n"
+            "{role, content} turns ending with the assistant) and prompt + completion (the final\n"
+            "assistant turn split off). Use it to move SFT data into the shape a prompt-based\n"
+            "trainer wants, or to pack a large CSV into Parquet.\n\n"
+            "messages must end with an assistant turn. prompt and completion must both be\n"
+            "strings or both be message lists. Other columns are preserved. CSV output cannot\n"
+            "contain lists or objects.",
             "  dataset convert data.json --out data.jsonl\n"
             "  dataset convert chat.jsonl --to prompt-completion --out prompts.jsonl\n"
             "  dataset convert prompts.jsonl --to messages --out chat.parquet")
     p.add_argument("--to", choices=convert.TARGETS,
                    help="target row shape; default: preserve columns; source must be the opposite shape")
 
-    p = add("shuffle", "reorder all rows reproducibly", _cmd_shuffle,
-            "Reorder all rows using an explicit random seed. Columns are unchanged.",
+    p = add("shuffle", "reorder rows randomly with a fixed seed", _cmd_shuffle,
+            "Reorder rows randomly with a fixed seed, so the order is reproducible.\n\n"
+            "Shuffle before split when a file is ordered by source or topic, so both sides get\n"
+            "the same mix, and after mix so training does not see one source then the next.\n"
+            "Columns are unchanged.",
             "  dataset shuffle data.jsonl --seed 42 --out shuffled.jsonl")
     p.add_argument("--seed", type=int, required=True, help="integer random seed; same input and seed reproduce order")
 
-    p = add("split", "divide rows into two files, optionally keeping groups together", _cmd_split,
-            "Give exactly one of --n or --fraction. Takes rows in input order;\n"
-            "shuffle first for a random split. The remainder goes to --rest.\n"
-            "With --key, whole groups are kept together in first-occurrence order;\n"
-            "the first output may exceed the requested count.",
+    p = add("split", "divide rows into two files, e.g. training and evaluation", _cmd_split,
+            "Divide one dataset into two files: a first part and the remainder, for example\n"
+            "training and evaluation sets.\n\n"
+            "Give exactly one of --n or --fraction. Rows are taken in input order, so shuffle\n"
+            "first for a random split; the remainder goes to --rest. --key keeps rows with equal\n"
+            "values in a column together on one side, which stops near-duplicates (same source\n"
+            "document, same question) leaking into evaluation; groups land in first-occurrence\n"
+            "order and the first output may exceed the requested count.\n\n"
+            "trlx holds out a fraction automatically (eval_fraction), so split is for when you\n"
+            "want the evaluation file on disk, reused across runs, or grouped by key.",
             "  dataset split data.jsonl --fraction 0.9 --out train.jsonl --rest eval.jsonl\n"
             "  dataset split data.jsonl --n 100 --key source --out first.jsonl --rest rest.jsonl")
     p.add_argument("--n", type=int, metavar="ROWS", help="integer rows to --out, from 0 to input count; excludes --fraction")
@@ -506,11 +526,15 @@ def build_parser():
     p.add_argument("--key", metavar="COLUMN",
                    help="group by equal scalar column values; default: split individual rows")
 
-    p = add("mix", "sample a fraction of each input and concatenate", _cmd_mix,
-            "Fractions select a share of EACH input, not a share of the final mix.\n"
-            "Each count is round(source rows * fraction); fractions need not sum to 1.\n"
-            "Samples preserve source order and are concatenated in input order.\n"
-            "Run shuffle afterward if the final mix should be randomized.",
+    p = add("mix", "combine several datasets, taking a chosen share of each", _cmd_mix,
+            "Combine several datasets into one, taking a chosen share of each.\n\n"
+            "Fractions select a share of EACH input, not a share of the final mix: each count\n"
+            "is round(source rows * fraction), and fractions need not sum to 1. Samples keep\n"
+            "source order and are concatenated input by input; shuffle afterward if training\n"
+            "should interleave them.\n\n"
+            "Typical uses: all of a new dataset plus a slice of general data to limit\n"
+            "forgetting, or balancing sources of different sizes. For SFT replay specifically,\n"
+            "trlx sft --replay-dataset mixes at training time instead.",
             "  dataset mix primary.jsonl replay.jsonl --fractions 1,0.2 --seed 42 --out mixed.jsonl",
             inputs="+")
     p.add_argument("--fractions", required=True, metavar="F1,F2,...",
@@ -523,9 +547,13 @@ def build_parser():
         "in the shell to preserve Python strings and operators."
     )
     p = add("fields", "add, remove, rename, or swap columns", _cmd_fields,
-            "Operations run in this order: add, remove, rename, swap. Each flag may\n"
-            "be repeated. With no operations, rows are copied unchanged.\n"
-            "Add and rename may replace existing columns; missing sources are errors.\n\n" + expressions,
+            "Add, remove, rename, or swap columns, with per-row Python expressions for new values.\n\n"
+            "Use it to make a dataset fit a trainer's column names (answer to completion), add\n"
+            "the boolean label kto needs, derive a column such as a length, or swap chosen and\n"
+            "rejected to invert a preference set.\n\n"
+            "Operations run in this order: add, remove, rename, swap. Each flag may be\n"
+            "repeated. With no operations, rows are copied unchanged. Add and rename may\n"
+            "replace existing columns; missing sources are errors.\n\n" + expressions,
             "  dataset fields data.jsonl --add 'label=True' --out labeled.jsonl\n"
             "  dataset fields data.jsonl --add 'size=len(text)' --remove id --out sized.jsonl\n"
             "  dataset fields data.jsonl --rename answer=completion --out renamed.jsonl\n"
@@ -539,10 +567,13 @@ def build_parser():
     p.add_argument("--swap", action="append", default=[], metavar="A=B",
                    help="exchange two existing column values; repeatable; default: none")
 
-    p = add("filter", "keep rows matching all length limits and expressions", _cmd_filter,
-            "Keep a row only when ALL supplied conditions pass. With no conditions,\n"
-            "all rows are retained. Length limits count characters or list items,\n"
-            "not tokens.\n\n" + expressions,
+    p = add("filter", "keep only rows that pass length limits and expressions", _cmd_filter,
+            "Keep only rows that pass every condition: a length limit per column or a Python\n"
+            "expression.\n\n"
+            "Use it to drop rows that would be cut at max_length, keep one label, or remove\n"
+            "rows with empty fields. With no conditions, all rows are retained. Length limits\n"
+            "count characters for strings and items for lists, not tokens; dataset stats\n"
+            "shows the token distribution to pick a limit from.\n\n" + expressions,
             "  dataset filter data.jsonl --max-length text=8000 --out short.jsonl\n"
             "  dataset filter data.jsonl --where 'label == True' --out positive.jsonl")
     p.add_argument("--where", action="append", default=[], metavar="EXPR",
@@ -550,59 +581,84 @@ def build_parser():
     p.add_argument("--max-length", action="append", default=[], metavar="COLUMN=N",
                    help="inclusive integer limit: string characters or list items; repeatable; default: none")
 
-    p = add("sample", "take a random sample or the first N rows", _cmd_sample,
-            "Give exactly one of --seed or --head. Random sampling is without\n"
-            "replacement and preserves input order among the selected rows.",
+    p = add("sample", "take N rows: a seeded random sample or the first N", _cmd_sample,
+            "Take N rows: a random sample with a seed, or the first N.\n\n"
+            "Give exactly one of --seed or --head. Random sampling is without replacement and\n"
+            "keeps the selected rows in input order. Use --head for a quick preview or a\n"
+            "smoke-test dataset, --seed for a representative subset such as a prompt set for\n"
+            "trlx replay-build or a short run to validate settings.",
             "  dataset sample data.jsonl --n 100 --seed 42 --out sample.jsonl\n"
             "  dataset sample data.jsonl --n 10 --head --out preview.jsonl")
     p.add_argument("--n", type=int, required=True, metavar="ROWS", help="integer rows to take, from 0 to input count")
     p.add_argument("--seed", type=int, help="integer random seed; required unless --head is used")
     p.add_argument("--head", action="store_true", help="take first N rows instead of sampling; excludes --seed")
 
-    p = add("cpt", "chunk plain text into a text-column training dataset", _cmd_cpt,
-            "Prepare continued-pretraining data: each row holds one text chunk.\n"
-            "Keeps paragraphs together when possible; splits oversized text at\n"
-            "sentences, then characters. Token limits are estimates, not tokenizer counts.",
+    p = add("cpt", "chunk plain text into rows for continued pretraining", _cmd_cpt,
+            "Chunk a plain-text file into rows for continued pretraining: trlx sft on a text column.\n\n"
+            "Each row holds one chunk of at most --max-tokens, estimated from characters without\n"
+            "loading a tokenizer. Paragraphs stay whole when they fit; oversized text is split at\n"
+            "sentences, then characters. Pair the output with dataset eval-build, which writes a\n"
+            "summary per chunk so evaluation loss measures the content the model trained on.",
             "  dataset cpt corpus.txt --max-tokens 2048 --out chunks.jsonl",
             input_help="UTF-8 plain text file")
     p.add_argument("--max-tokens", type=int, required=True, metavar="TOKENS",
                    help=f"positive integer chunk limit ({cpt.ESTIMATE_LABEL}); no tokenizer is loaded")
 
-    p = add("pairs", "make preference pairs or prompt/completion rows", _cmd_pairs,
-            "One input: split messages into prompt and final assistant completion.\n"
-            "Two inputs: chosen first, rejected second; output prompt/chosen/rejected.\n"
-            "Both inputs need messages lists of {role, content}, ending in assistant.\n"
-            "Pairs match all user-turn contents, ignoring system turns; duplicate\n"
-            "keys pair in order. Unmatched rows are reported and omitted by default.",
+    p = add("pairs", "build dpo/reward preference pairs, or prompt/completion rows", _cmd_pairs,
+            "Build preference pairs for dpo and reward, or prompt/completion rows, from messages\n"
+            "datasets.\n\n"
+            "Two inputs (chosen first, rejected second): conversations are matched by their\n"
+            "user-turn contents, system turns ignored, and written as prompt/chosen/rejected.\n"
+            "Generate both sides with the same prompts, for example trlx replay-build from two\n"
+            "models or dataset chat with two answer endpoints. Unmatched rows are reported and\n"
+            "dropped; --strict makes them fatal. Duplicate keys pair in order.\n\n"
+            "One input: each conversation is split into prompt (everything before the last\n"
+            "assistant turn) and completion. Inputs must be messages lists ending with an\n"
+            "assistant turn.",
             "  dataset pairs answers.jsonl --out prompts.jsonl\n"
             "  dataset pairs chosen.jsonl rejected.jsonl --strict --out preference.jsonl",
             inputs="+")
     p.add_argument("--strict", action="store_true",
                    help="two-input mode: fail before writing if any row is unmatched; default: omit unmatched rows")
 
-    add("heal", "repair common JSON/JSONL syntax errors", _cmd_heal,
-        "Repair single quotes, Python literals, unquoted keys, trailing commas,\n"
-        "unclosed brackets, and concatenated objects. A truncated final JSONL\n"
-        "record may be dropped. Every repair is reported. Unrepairable text is\n"
-        "preserved in the output and reported with exit status 1. Review the report.",
+    add("heal", "repair common JSON/JSONL syntax damage, reporting every change", _cmd_heal,
+        "Repair common syntax damage in JSON and JSONL files, deterministically, reporting\n"
+        "every change.\n\n"
+        "Handles single quotes, Python literals, unquoted keys, trailing commas, unclosed\n"
+        "final brackets, concatenated objects, and a truncated final JSONL record (dropped).\n"
+        "Ambiguous damage is left as it is and reported with line and column, exit status 1.\n"
+        "Use it on model-generated or hand-edited files before other commands reject them,\n"
+        "and review the report before trusting the result.",
         "  dataset heal damaged.jsonl --out repaired.jsonl",
         input_help=".json or .jsonl file; output must use the same extension")
 
+    # RawDescriptionHelpFormatter keeps line breaks, so this prose is hand-wrapped.
     p = add("chat", "generate question/answer messages from text via an endpoint", _cmd_chat,
-            "Chunk text, generate questions, then answer them using their source chunk.\n"
-            "Exact duplicate questions are always removed across chunks after list-marker\n"
-            "and surrounding-whitespace cleanup, before answering. First occurrence wins;\n"
-            "each removal is reported. Case, internal whitespace, and punctuation matter.\n"
-            "Outputs messages plus a separate reasoning column unless --exclude-reasoning is set. Empty replies are\n"
-            "reported and skipped. Uses an OpenAI-compatible /chat/completions API.\n"
-            "Provide both answers endpoint/model flags, or neither to reuse questions.\n"
-            "--max-tokens limits source chunks; completion length is controlled by\n"
-            "the server. Configure its reasoning parser to keep reasoning separate.\n"
-            "Credentials: --api-key names a variable from the environment or .env\n"
-            "in the working directory; an exported value takes precedence.",
+            "Turn a plain-text document into question-and-answer training data for SFT.\n\n"
+            f"The text is split into chunks of up to --max-tokens ({cpt.ESTIMATE_LABEL}). For\n"
+            "each chunk a model is asked for --n questions, then each question is answered by a\n"
+            "model with the chunk in its prompt, so answers come from the source rather than the\n"
+            "answering model's memory. Output is a messages dataset ready for trlx sft.\n\n"
+            "Each pass has its own endpoint and model. Use the model you will train for the\n"
+            "answers so the data is in its own voice; a different model may write the questions.\n"
+            "Omit the answers flags to reuse the questions endpoint for both passes. Duplicate\n"
+            "questions across chunks are dropped, first occurrence kept; empty answers are\n"
+            "reported and skipped. --eval-n sends the last N questions of each chunk to --eval-out\n"
+            "for held-out evaluation with the same distribution as the training rows.\n\n"
+            "Reasoning the endpoint returns separately is kept in a reasoning column, which\n"
+            "trlx sft --include-reasoning can train on. Reasoning inline in the answer text is an\n"
+            "error unless --strip-reasoning-tags removes it. Completion length is controlled by\n"
+            "the server, not by this command. Templates come from ./prompts/, written by trlx init.\n\n"
+            "Required: input, --out, --questions-endpoint, --questions-model, --n, --max-tokens.",
+            "  # Three questions per chunk; answers from the same endpoint.\n"
             "  dataset chat notes.txt --out chat.jsonl \\\n"
             "    --questions-endpoint http://localhost:8000/v1 --questions-model my-model \\\n"
-            "    --n 3 --max-tokens 2048 --concurrency 4 --timeout 120 --retries 2\n"
+            "    --n 3 --max-tokens 2048\n"
+            "  # Questions from one model, answers from the model you will train; hold out one per chunk.\n"
+            "  dataset chat notes.txt --out train.jsonl --eval-n 1 --eval-out eval.jsonl \\\n"
+            "    --questions-endpoint http://judge:8000/v1 --questions-model big-model \\\n"
+            "    --answers-endpoint http://localhost:8000/v1 --answers-model my-model \\\n"
+            "    --n 4 --max-tokens 2048\n"
             "  # Add --api-key API_KEY for authentication; pass the variable name, not its value.",
             input_help="UTF-8 plain text file")
     questions = p.add_argument_group("question generation")
@@ -645,30 +701,31 @@ def build_parser():
                    help=f"integer retries after initial request, >= 0; transient failures and malformed responses; "
                         f"exponential backoff; successful requests are retained; default: {ENDPOINT_RETRIES}")
     requests.add_argument("--api-key", metavar="ENVVAR",
-                   help="name of variable holding the key, shared by both endpoints; default: no Authorization header")
+                   help="name of variable holding the key, shared by both endpoints; read from the environment or "
+                        ".env in the working directory, an exported value takes precedence; "
+                        "default: no Authorization header")
     requests.add_argument("--strip-reasoning-tags", action="store_true",
-                   help="discard a leading inline reasoning block; default: fail; unclosed blocks always fail")
+                   help="discard a leading inline reasoning block; default: fail; unclosed blocks always fail; "
+                        "prefer configuring the server's reasoning parser so reasoning arrives separately")
     requests.add_argument("--exclude-reasoning", action="store_true",
                    help="omit the separate reasoning column from output; default: retain it; "
                         "does not strip inline tags or disable model reasoning; use --strip-reasoning-tags independently")
 
-    p = add("eval-build", "generate factual summaries for CPT evaluation", _cmd_eval_build,
-            "Summarize every input text chunk through an OpenAI-compatible endpoint.\n"
-            "Each input row must contain nonempty string text. Output contains one\n"
-            '{"text": "generated summary"} row per input, in the same order.\n'
-            "Instructions come from --summary-prompt, sent as the system message;\n"
-            "each source text is sent separately as the user message.\n\n"
-            "No sampling or re-chunking. Inputs and destination are validated before\n"
-            "requests. Empty, malformed, or incomplete responses fail with the source\n"
-            "row number; generation failures do not publish an incomplete dataset.\n"
-            'The endpoint must report finish_reason="stop" for every summary.\n'
-            "Separate endpoint reasoning is excluded from summaries.\n\n"
-            "For best results, generate summaries using the same model you'll use this data set to train.\n\n"
-            "Generate once and reuse for ordinary next-token-loss evaluation, including\n"
-            "the step-zero baseline. Train on all original chunks and use these summaries\n"
-            "as --dataset-eval. Progress and final outcome go to stderr.\n"
-            "Credentials: --api-key names an environment variable, also loaded from\n"
-            ".env in the working directory; exported values take precedence.",
+    p = add("eval-build", "write CPT evaluation data: one summary per training chunk", _cmd_eval_build,
+            "Write an evaluation set for continued pretraining: one factual summary per training\n"
+            "chunk, generated by a model.\n\n"
+            "Evaluation loss on held-out raw chunks measures how well the model predicts unseen\n"
+            "text. Loss on summaries of the chunks it trained on measures whether it absorbed\n"
+            "those facts, which is usually what CPT is for. Each input row's text is sent as the\n"
+            "user message with --summary-prompt as the system message; output is one\n"
+            '{"text": summary} row per input, in the same order, with no sampling or re-chunking.\n'
+            "Train on all original chunks and pass this file as --dataset-eval with --no-split,\n"
+            "so the step-zero baseline and every later evaluation use it.\n\n"
+            "Generate with the model you are about to train, so summaries are in its own style\n"
+            'and the baseline reflects it. Every response must finish with finish_reason="stop";\n'
+            "empty, malformed, or truncated summaries fail with the source row number and no\n"
+            "incomplete dataset is published. Separate endpoint reasoning is excluded; inline\n"
+            "reasoning follows --strip-reasoning-tags.",
             "  dataset eval-build train.jsonl --out eval.jsonl \\\n"
             "    --endpoint http://localhost:8000/v1 --model my-model --max-tokens 1024\n"
             "  dataset eval-build train.parquet --out eval.parquet \\\n"
@@ -695,17 +752,22 @@ def build_parser():
                    help=f"integer retries after initial request, >= 0; transient failures and malformed responses; "
                         f"exponential backoff; successful requests are retained; default: {ENDPOINT_RETRIES}")
     p.add_argument("--api-key", metavar="ENVVAR",
-                   help="environment variable holding the API key; default: no Authorization header")
+                   help="environment variable holding the API key; read from the environment or .env in the "
+                        "working directory, an exported value takes precedence; default: no Authorization header")
     p.add_argument("--strip-reasoning-tags", action="store_true",
                    help="discard a complete leading inline reasoning block; default: fail; unclosed blocks always fail")
 
-    p = add("stats", "inspect token lengths; optionally score responses with a model", _cmd_stats,
-            "Print count/min/mean/median/p90/max per column; no output file.\n"
-            f"Without --model, lengths are estimates ({cpt.ESTIMATE_LABEL}).\n"
-            "With --model, load weights on CUDA if available, otherwise CPU; report\n"
-            "exact tokenizer counts and mean response log-probabilities in nats.\n"
-            "Scores completion/chosen/rejected conditioned on prompt, and the final\n"
-            "assistant turn in messages. --columns selects length columns only.",
+    p = add("stats", "report length distributions; score responses with --model", _cmd_stats,
+            "Report the length distribution of each column, and optionally how likely a model\n"
+            "finds each response.\n\n"
+            "Without --model: count, min, mean, median, p90, and max per text or message column,\n"
+            f"as estimated tokens ({cpt.ESTIMATE_LABEL}). Use it to choose max_length and filter\n"
+            "limits before training. With --model: exact tokenizer counts, plus the mean\n"
+            "per-token log-probability (nats) of completion, chosen, and rejected conditioned on\n"
+            "prompt, and of the final assistant turn in messages. Low log-probability means the\n"
+            "responses are far from what the model would say itself (off-policy), which predicts\n"
+            "weaker dpo/kto results and larger SFT drift. Weights load on CUDA if available,\n"
+            "otherwise CPU. --columns selects length columns only. No output file.",
             "  dataset stats data.jsonl\n"
             "  dataset stats pairs.jsonl --columns chosen,rejected --model /models/base",
             out=False)
@@ -714,10 +776,14 @@ def build_parser():
     p.add_argument("--model", metavar="MODEL",
                    help="local model path or Hub ID for exact counts and response scoring; default: estimates only")
 
-    p = sub.add_parser("ui", help="author datasets interactively in a web browser",
-        description="Compare editable endpoint responses and save selected examples to JSONL.\n"
-                    "Prompts, endpoint settings, credentials, and pending examples persist in browser localStorage.\n"
-                    "Save appends unique examples to a path on the server; existing rows are preserved.",
+    p = sub.add_parser("ui", help="author examples by hand in a web browser",
+        description="Start the web UI for authoring a dataset by hand: send a prompt to one or more\n"
+                    "endpoints, compare and edit the answers and their reasoning, and save the examples\n"
+                    "you choose to a JSONL dataset.\n\n"
+                    "Prompts, endpoint settings, credentials, and pending examples live in the browser's\n"
+                    "localStorage; the server only generates and appends. Saves add unique examples to the\n"
+                    "named path and never remove existing rows. dataset generate and dataset save expose\n"
+                    "the same two operations for scripts and agents.",
         epilog="Examples:\n  dataset ui --host 127.0.0.1 --port 8000",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--host", required=True, help="listen address chosen by the operator; no default")
@@ -725,12 +791,17 @@ def build_parser():
     p.add_argument("--force", action="store_true", help="accepted for consistency; UI saves preserve existing rows")
     p.set_defaults(func=_cmd_ui)
 
-    p = sub.add_parser("context", help="create and edit reusable generation Context arrays",
+    p = sub.add_parser("context", help="build and edit a Context prepended to generate's prompts",
         description=(
-            "Edit the exact JSON messages array consumed by dataset generate --context-file.\n"
-            "Content may come from --text, --content-file, or stdin independently of\n"
-            "whether it is represented as an ordinary message or fabricated tool result.\n"
-            "Mutations validate and stage the complete replacement; serialize writers to one file."
+            "Build and edit a Context: the exact JSON messages array that dataset generate\n"
+            "--context-file prepends to a prompt.\n\n"
+            "A Context supplies source material the model should answer from, so generated\n"
+            "examples are grounded rather than recalled. It holds ordinary system, user, and\n"
+            "assistant messages, or a fabricated tool call plus the result you supply (the tool\n"
+            "action), which produces examples of answering from retrieved content. Content comes\n"
+            "from --text, --content-file, or stdin, independent of how it is represented.\n\n"
+            "Every edit validates the whole array and replaces the file atomically; serialize\n"
+            "writers to one file. outline and show inspect it without printing everything."
         ),
         epilog="Run dataset context ACTION --help for action-specific examples.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -809,9 +880,13 @@ def build_parser():
     p.add_argument("path", help="existing Context JSON array")
     p.set_defaults(func=_cmd_context_validate)
 
-    p = sub.add_parser("generate", help="generate one editable answer and reasoning from stdin JSON",
+    p = sub.add_parser("generate", help="generate one answer and reasoning from stdin JSON",
         description=(
-            "Read one JSON object from stdin; return {answer, reasoning} JSON on stdout.\n"
+            "Generate one answer, and the reasoning if the model returns it, for a single prompt\n"
+            "described by a JSON request on stdin.\n\n"
+            "The scripting counterpart of the web UI: pipe a request in, get {answer, reasoning}\n"
+            "JSON out, edit it, then pass it to dataset save. Messages sent to the endpoint are\n"
+            "system, the --context-file Context unchanged, then user. Writes no dataset.\n\n"
             "Required: endpoint (HTTP(S) API base), model and user (nonblank strings),\n"
             "sampling (object), timeout (finite positive seconds), retries (integer >= 0).\n"
             "Optional: system (string, default empty), api_key (environment-variable name;\n"
@@ -819,8 +894,7 @@ def build_parser():
             "sampling accepts temperature >= 0, top_p in [0,1], integer top_k >= -1,\n"
             "positive integer max_tokens, finite presence_penalty, repetition_penalty > 0.\n"
             "Omitted/null controls are not sent; {} sends no sampling overrides.\n"
-            "Context comes only from optional --context-file, never stdin. Messages are\n"
-            "system, Context entries unchanged, then user. Generate writes no dataset.\n"
+            "Context comes only from optional --context-file, never stdin.\n"
             "Progress/errors go to stderr; failures exit nonzero. No web server is needed."
         ),
         epilog=('Examples:\n  dataset generate --context-file context.json\n'
@@ -833,9 +907,14 @@ def build_parser():
     p.add_argument("--force", action="store_true", help="accepted for consistency; generation writes no dataset")
     p.set_defaults(func=_cmd_generate)
 
-    p = sub.add_parser("save", help="append selected examples from stdin JSON to a dataset",
+    p = sub.add_parser("save", help="append chosen examples to a JSONL dataset from stdin JSON",
         description=(
-            "Read {path, examples} from stdin; return {added, duplicates} JSON on stdout.\n"
+            "Append chosen examples to a JSONL dataset from a JSON request on stdin; returns\n"
+            "{added, duplicates} JSON on stdout.\n\n"
+            "The scripting counterpart of the web UI's save, and the last step after dataset\n"
+            "generate: each example is one user turn and one assistant turn with optional\n"
+            "reasoning. Exact duplicates are skipped and existing rows are never changed, so it\n"
+            "is safe to call repeatedly against a growing dataset.\n\n"
             "path: nonempty .jsonl filename, relative to working directory or absolute;\n"
             "parent must exist; no directories or final symlinks. examples: nonempty array.\n"
             "Each example has messages: exactly one user then one assistant, with string\n"

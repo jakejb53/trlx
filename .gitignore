@@ -6,6 +6,7 @@ trlx.egg-info/
 IN-PROG.md
 ONBOARD.md
 ONBOARD-dataset.md
+INTERACTIVE.md
 run.toml
 build/
 prompts/
