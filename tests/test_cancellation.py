@@ -207,7 +207,9 @@ class AuxiliaryBoundaries(unittest.TestCase):
 
         trainer = SimpleNamespace(model=model, processing_class=Tokenizer(),
                                   accelerator=SimpleNamespace(unwrap_model=lambda value: value))
-        callback = synthetic_eval.callback_class()(Rows([{"text": "Source"}]), "unused-run")
+        # The summary prompt is required by the callback; _prompt is patched, so its text is not rendered here.
+        callback = synthetic_eval.callback_class()(Rows([{"text": "Source"}]), "unused-run",
+                                                   template="Summarize {text}")
         callback.bind(trainer)
         with patch.object(model, "generate", side_effect=generate), \
                 patch.object(synthetic_eval, "_prompt", return_value=[10]), \

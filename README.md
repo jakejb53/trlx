@@ -164,7 +164,7 @@ One GRPO or RLOO step:
    after every optimizer step, so sampling is always from the current policy. That
    per-step weight sync is why stock vLLM cannot be used.
 2. Every function in `[rewards].funcs` scores every completion. Scores are combined
-   with `reward_weights` (equal weights unless set) into one reward per completion.
+   with each entry's weight (`--reward-weight`, 1.0 unless set) into one reward per completion.
    Each function is also logged separately as `rewards/<name>`.
 3. Rewards become advantages within each prompt's group. GRPO subtracts the group mean
    and divides by the group standard deviation; RLOO subtracts the mean of the other
@@ -186,7 +186,7 @@ gradient regardless of how many steps you run. Consequences:
   domain: prompts are revisited across epochs with fresh samples, so repetition is not
   the memorization risk it is in SFT, but prompts that never trigger the behavior you
   are shaping contribute nothing.
-- A negative entry in `--reward-weights` turns a match into a penalty. Because a
+- A negative `--reward-weight` turns a match into a penalty. Because a
   constant reward across a group is inert, a single penalty reward is surgical: it
   pushes only on prompts where the behavior appears and leaves everything else to the
   KL and clipping constraints. The model learns to avoid the pattern as written, so
@@ -194,8 +194,7 @@ gradient regardless of how many steps you run. Consequences:
 
   ```sh
   trlx grpo --model MODEL --dataset prompts.jsonl --vllm-server-base-url http://localhost:8000 \
-    --reward '{name="regex",args={pattern="(?i)\\b(as an ai|it depends|great question)\\b"}}' \
-    --reward-weights '[-1.0]'
+    --reward-regex '(?i)\b(as an ai|it depends|great question)\b' --reward-weight -1.0
   ```
 
 - Expect roughly an order of magnitude more optimizer steps than an SFT run with a
@@ -671,9 +670,11 @@ trlx sft --model MODEL --dataset DATA \
 trlx init --out NEW_DIR/experiment.toml
 trlx sft --config NEW_DIR/experiment.toml --model MODEL --dataset DATA
 
-# Booleans have positive/negative forms; lists and tables use shell-quoted TOML.
+# Booleans have positive/negative forms; lists repeat the flag, one value per occurrence;
+# tables take KEY VALUE per occurrence and merge over the configured table.
 trlx sft --model MODEL --dataset DATA --no-verify
-trlx sft --model MODEL --dataset DATA --lora-target-modules '["MODULE_A","MODULE_B"]'
+trlx sft --model MODEL --dataset DATA --lora-target-modules MODULE_A --lora-target-modules MODULE_B
+trlx sft --model MODEL --dataset DATA --gradient-checkpointing-kwargs use_reentrant false
 
 # Nullable booleans also accept None to clear a configured true/false value.
 trlx sft --model MODEL --dataset DATA --tf32 None
@@ -926,36 +927,44 @@ trlx rloo --model MODEL --dataset DATA --reward json_valid \
   --vllm-server-base-url http://localhost:8000
 ```
 
-Choose a reward suited to your task. Repeat `--reward` to combine rewards; doing so
-replaces the configured list. Factories accept a shell-quoted TOML table:
+Choose a reward suited to your task. Each built-in factory has its own flag, and a modifier
+flag applies to the nearest preceding reward flag. Give several reward flags to combine
+rewards; any reward flag on the CLI replaces the configured list:
 
 ```sh
 trlx grpo --model MODEL --dataset DATA \
-  --reward '{name="reference_match",args={column="answer",mode="equals"}}' \
+  --reward-match answer --reward-mode equals \
   --vllm-server-base-url http://localhost:8000
 ```
 
-| Built-in reward | Arguments                                                                       |
-| --------------- | ------------------------------------------------------------------------------- |
-| reference_match | column, mode: equals / contains / fuzzy; fuzzy also needs threshold (0..1)      |
-| regex           | pattern; optional group and column together                                     |
-| phrases         | required and/or forbidden: lists of phrases                                     |
-| json_valid      | Optional keys: list of required JSON keys                                       |
-| length_window   | unit: words / tokens, low, high; tokens also needs tokenizer                    |
-| llm_judge       | url, model, rubric_file, timeout, retries, concurrency; optional api_key, max_tokens |
+| Built-in reward | Flag and modifiers                                                                                                                                                                                       |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| reference_match | `--reward-match COL`; `--reward-mode equals` / `contains` / `fuzzy`; fuzzy also needs `--reward-threshold T` (0..1)                                                                                      |
+| regex           | `--reward-regex PATTERN`; optional `--reward-group N` and `--reward-column COL` together                                                                                                                 |
+| phrases         | `--reward-phrases`; `--reward-required PHRASE` and/or `--reward-forbidden PHRASE`, each repeatable                                                                                                       |
+| json_valid      | `--reward-json`; optional `--reward-key KEY`, repeatable                                                                                                                                                 |
+| length_window   | `--reward-length LOW HIGH`; `--reward-unit words` / `tokens`; tokens also needs `--reward-tokenizer PATH`                                                                                                |
+| llm_judge       | `--reward-judge RUBRIC_FILE`; `--reward-judge-url`, `--reward-judge-model`, `--reward-judge-timeout`, `--reward-judge-retries`, `--reward-judge-concurrency`; optional `--reward-judge-api-key ENVVAR`, `--reward-judge-max-tokens N` |
+
+In config, the same values are `args` keys named after the modifier without its prefix
+(`--reward-mode` is `mode`, `--reward-judge-url` is `url`); the declaring flag's value is
+`column` (reference_match), `pattern` (regex), `low` and `high` (length_window), or
+`rubric_file` (llm_judge), and the repeatable modifiers are arrays (`required`, `forbidden`;
+`--reward-key` is `keys`).
 
 `llm_judge` requires your own `.prompt` file. `prompts/llm-judge.prompt.example`
 contains authoring guidance and example rubrics; it is never loaded automatically.
-Set `rubric_file` to your authored file, relative to the config directory (absolute
-paths also work). The former inline `rubric` argument is rejected.
+Give `--reward-judge RUBRIC_FILE` (config: `rubric_file`) your authored file, relative to
+the config directory (absolute paths also work). The former inline `rubric` argument is rejected.
 
-Rewards may also name a `trl.rewards` function, reward model, or
-`module:function` / `path.py:function`. `--reward-weights '[1.0,0.5]'` weights two entries
-in order. Persist factories under the selected method:
+`--reward NAME` names a `trl.rewards` function, reward model, or
+`module:function` / `path.py:function`; `trl.rewards` factories that take arguments are
+config-only. `--reward-weight W` after any reward flag weights that reward (1.0 when
+omitted). Persist factories under the selected method; the `weight` key is optional:
 
 ```toml
 [methods.grpo.rewards]
-funcs = [{name = "reference_match", args = {column = "answer", mode = "equals"}}]
+funcs = [{name = "reference_match", args = {column = "answer", mode = "equals"}, weight = 1.0}]
 ```
 
 ## Tutorial: SFT replay

@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import pathlib
 import signal
 import subprocess
@@ -13,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from dataset.progress import Progress
-from trlx import TrlxError, cli, init_cmd, launch, processes, render_tui, run_dirs, train
+from trlx import TrlxError, cli, init_cmd, launch, processes, render_tui, run_dirs, train, worker_control
 
 
 # A process that finishes after several polls, so the real Job exercises its
@@ -154,9 +155,15 @@ class Supervisor(unittest.TestCase):
         self.assertEqual(mode, "rb")
         return io.BytesIO(self.log.getvalue() + b"worker log\n")
 
-    # Display failure must retain ownership through verification and reaping.
+    # Display failure must retain ownership through verification and reaping. A worker or
+    # verify exit failure leaves run as a TrlxError carrying the status that cli.main returns.
     def _assert_completed(self, expected=0):
-        self.assertEqual(train.run(self.args), expected)
+        if expected == 0:
+            self.assertEqual(train.run(self.args), 0)
+        else:
+            with self.assertRaises(TrlxError) as caught:
+                train.run(self.args)
+            self.assertEqual(caught.exception.exit_code, expected)
         self.assess.assert_called_once_with(self.cfg, 1, progress=getattr(self.args, "progress", None))
         self.assertIs(self.confirm.call_args.kwargs["assessment"], self.assessment_report)
         self.publish.assert_called_once()
@@ -275,7 +282,7 @@ class Supervisor(unittest.TestCase):
         self.assertIn("display stopped: BrokenPipeError", log)
         self.assertIn("starting training workers", log)
         self.assertIn("starting post-training verification", log)
-        self.assertIn("failed: verify exited with code 7", log)
+        self.assertIn("verify exited with code 7", log)
         self.assertFalse(progress._thread.is_alive())
 
     # Slow steps retain one table heading; raw waits stay logged and the final eval is drained.
@@ -283,6 +290,8 @@ class Supervisor(unittest.TestCase):
         clock = Mock(return_value=0.0)
         view_class = train.feedback.View
         self._patch("trlx.train.feedback.View", side_effect=lambda emit: view_class(emit, clock=clock))
+        # A wide terminal keeps every column in one group; wrapped groups repeat their headings per row.
+        self._patch("trlx.train.shutil.get_terminal_size", return_value=os.terminal_size((200, 50)))
         collector = train.feedback.Collector(self.log, pathlib.Path("memory-run/log.txt"))
         fields = {"label": "trainer running", "unit": "steps", "completed": 0, "total": 19, "visible": True}
         collector.accept("rank 0", {"kind": "start", "message": "trainer running", **fields})
@@ -503,25 +512,35 @@ class Supervisor(unittest.TestCase):
         self.assertEqual(self.worker.signals, [signal.SIGINT])
         self.spawn_verify.assert_not_called()
 
-    # A failure while printing the final verdict must not replace its exit code.
+    # A failure while printing the final verdict must not replace its exit code. The verdict
+    # is cli.main's failure report, printed after run raised the verify status.
     def test_final_stderr_failure_preserves_verify_status(self):
         self.verify.code = 7
         original_write = self.stderr.write
 
         # Leave startup and streaming output usable, then break the final notice.
         def write(text):
-            if text.startswith("verify exited"):
+            if "verify exited with code 7" in text:
                 raise BrokenPipeError("verdict pipe closed")
             return original_write(text)
 
         self.enterContext(patch.object(self.stderr, "write", side_effect=write))
-        self._assert_completed(7)
-        self.assertIn(b"verdict pipe closed", self.log.getvalue())
+        self._patch("trlx.cli.open", create=True, side_effect=self._open)
+        self._patch("trlx.cli.load_env")
+        self.assertEqual(cli.main(["sft", "--config", "memory.toml"]), 7)
+        self.assertIsNone(sys.stderr)
+        self.spawn_verify.assert_called_once()
+        self.assertEqual(self.worker.signals, [])
+        log = self.log.getvalue()
+        self.assertIn(b"verify exited with code 7", log)
+        self.assertIn(b"display stopped: BrokenPipeError: verdict pipe closed", log)
 
     # Ordinary worker failure still stops peers and suppresses verification.
     def test_worker_failure_keeps_existing_handling(self):
         self.worker.code = 3
-        self.assertEqual(train.run(self.args), 3)
+        with self.assertRaises(TrlxError) as caught:
+            train.run(self.args)
+        self.assertEqual(caught.exception.exit_code, 3)
         self.spawn_verify.assert_not_called()
         self.assertGreater(self.worker.waits, 0)
         self.assertNotIn(b"display stopped", self.log.getvalue())
@@ -542,7 +561,8 @@ class Supervisor(unittest.TestCase):
         self.spawn.assert_not_called()
         self.assertEqual(self.log.getvalue(), b"")
 
-    # Reinspection under the directory lock still precedes destructive cleanup.
+    # Reinspection under the directory lock still precedes destructive cleanup; the log
+    # keeps its history and only gains the supervisor's record of the failure.
     def test_checkpoint_reinspection_failure_preserves_history(self):
         self.cfg.args.resume_from_checkpoint = "memory-run/checkpoint-20"
         self.log.write(b"old history\n")
@@ -554,7 +574,10 @@ class Supervisor(unittest.TestCase):
         self.snapshot.assert_not_called()
         self.publish.assert_not_called()
         self.spawn.assert_not_called()
-        self.assertEqual(self.log.getvalue(), b"old history\n")
+        log = self.log.getvalue()
+        self.assertTrue(log.startswith(b"old history\n"), log)
+        self.assertIn(b"[supervisor] checkpoint disappeared", log)
+        self.assertEqual(log.count(b"old history"), 1)
 
     # Reviewed evidence is published only after consent, rewind, and snapshot replacement.
     def test_resume_consent_and_cleanup_precede_assessment_publication_and_workers(self):
@@ -605,65 +628,94 @@ class Supervisor(unittest.TestCase):
 
 
 class WorkerCleanup(unittest.TestCase):
-    # Mock the distributed boundary: these lifecycle checks require neither CUDA nor a group.
+    # _worker owns the process-group lifetime through worker_control.Control over a real
+    # control pipe. The distributed registry is mocked: no CUDA or process group is needed.
     def setUp(self):
-        self.args = types.SimpleNamespace(_rank=0)
+        self.events = []
+        self.event_error = None
+        self.args = types.SimpleNamespace(_rank=0, progress=types.SimpleNamespace(events=self._event))
         self.work = self.enterContext(patch("trlx.train._train_worker", return_value=0))
-        self.available = self.enterContext(patch("torch.distributed.is_available", return_value=True))
-        self.initialized = self.enterContext(patch("torch.distributed.is_initialized", return_value=True))
-        self.destroy = self.enterContext(patch("torch.distributed.destroy_process_group"))
-        self.logger = Mock()
-        self.enterContext(patch("trlx.train.logging.getLogger", return_value=self.logger))
+        self.initialized = self.enterContext(
+            patch("torch.distributed.distributed_c10d.is_initialized", return_value=True))
+        self.destroy = self.enterContext(patch("torch.distributed.distributed_c10d.destroy_process_group"))
+        self.abort = self.enterContext(patch("torch.distributed.distributed_c10d._abort_process_group"))
 
-    # Successful training releases its initialized process group before returning.
+    # Mirror the supervisor: a finished worker is granted shutdown once it reports completion.
+    # Reporting failures are injected here, as a lost feedback pipe would cause them.
+    def _event(self, event):
+        self.events.append(event)
+        if self.event_error is not None:
+            raise self.event_error
+        if event["kind"] == "worker_finished":
+            os.write(self.write_fd, worker_control.SHUTDOWN)
+
+    # Each call owns one control pipe, as one spawned rank does; Control closes the read end.
+    def _worker(self):
+        read_fd, self.write_fd = os.pipe()
+        try:
+            with patch.dict(os.environ, {worker_control.PIPE_ENV: str(read_fd)}):
+                return train._worker(self.args)
+        finally:
+            os.close(self.write_fd)
+
+    # Successful training reports completion, then releases its group on the shutdown command.
     def test_success_destroys_group(self):
-        self.assertEqual(train._worker(self.args), 0)
+        self.assertEqual(self._worker(), 0)
         self.work.assert_called_once_with(self.args)
+        self.assertIsInstance(self.args.worker_control, worker_control.Control)
+        self.assertEqual([event["kind"] for event in self.events], ["worker_finished"])
         self.destroy.assert_called_once_with()
+        self.abort.assert_not_called()
 
     # A worker that never joined a group must not attempt distributed teardown.
     def test_uninitialized_group_needs_no_cleanup(self):
         self.initialized.return_value = False
-        self.assertEqual(train._worker(self.args), 0)
+        self.assertEqual(self._worker(), 0)
         self.destroy.assert_not_called()
+        self.abort.assert_not_called()
 
-    # Distributed support can be absent even though ordinary training is available.
-    def test_unavailable_distributed_needs_no_cleanup(self):
-        self.available.return_value = False
-        self.assertEqual(train._worker(self.args), 0)
-        self.initialized.assert_not_called()
-        self.destroy.assert_not_called()
-
-    # Teardown also owns construction failures and user cancellation, without an extra barrier.
-    def test_training_failure_and_interrupt_still_destroy_group(self):
-        for error in (ValueError("training failed"), KeyboardInterrupt()):
+    # A training failure aborts communicators without a rendezvous; cancellation waits for the
+    # shutdown command and destroys the group normally. The original exception survives both.
+    def test_training_failure_aborts_and_interrupt_destroys_group(self):
+        cases = ((ValueError("training failed"), self.abort, ["worker_failure", "note"]),
+                 (KeyboardInterrupt(), self.destroy, ["worker_finished"]))
+        for error, teardown, kinds in cases:
             with self.subTest(error=type(error).__name__):
                 self.destroy.reset_mock()
+                self.abort.reset_mock()
+                self.events.clear()
                 self.work.side_effect = error
                 with self.assertRaises(type(error)) as caught:
-                    train._worker(self.args)
+                    self._worker()
                 self.assertIs(caught.exception, error)
-                self.destroy.assert_called_once_with()
+                teardown.assert_called_once_with()
+                self.assertEqual([event["kind"] for event in self.events], kinds)
 
-    # Cleanup failure must remain actionable when it is the only failure.
+    # Cleanup failure must remain actionable when it is the only failure, and still aborts.
     def test_cleanup_failure_after_success_is_error(self):
         self.destroy.side_effect = RuntimeError("NCCL cleanup failed")
-        with self.assertRaisesRegex(TrlxError, "cannot shut down distributed training: NCCL cleanup failed"):
-            train._worker(self.args)
+        with self.assertRaisesRegex(TrlxError, "distributed cleanup failed: NCCL cleanup failed"):
+            self._worker()
+        self.abort.assert_called_once_with()
 
-    # Secondary teardown and logging errors cannot replace the original training failure.
+    # Secondary teardown and reporting errors cannot replace the original training failure;
+    # they travel as notes on it.
     def test_original_failure_survives_cleanup_and_reporting_failures(self):
-        original = ValueError("original training failure")
-        self.work.side_effect = original
-        self.destroy.side_effect = RuntimeError("NCCL cleanup failed")
+        self.abort.side_effect = RuntimeError("NCCL cleanup failed")
         for reporting_error in (None, OSError("log unavailable")):
             with self.subTest(reporting_error=reporting_error):
-                self.logger.error.reset_mock()
-                self.logger.error.side_effect = reporting_error
+                original = ValueError("original training failure")
+                self.work.side_effect = original
+                self.event_error = reporting_error
                 with self.assertRaises(ValueError) as caught:
-                    train._worker(self.args)
+                    self._worker()
                 self.assertIs(caught.exception, original)
-                self.logger.error.assert_called_once()
+                notes = getattr(original, "__notes__", [])
+                self.assertTrue(any("distributed communicator abort failed: NCCL cleanup failed" in note
+                                    for note in notes), notes)
+                expected_reporting = ["cannot report worker failure: log unavailable",
+                                      "cannot report abort failure: log unavailable"] if reporting_error else []
+                self.assertEqual([note for note in notes if note.startswith("cannot report")], expected_reporting)
 
 
 class Shutdown(unittest.TestCase):

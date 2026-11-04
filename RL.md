@@ -113,62 +113,84 @@ under RLOO and GRPO with `scale_rewards = "none"` the scale sets the step size.
 
 ### Supplying rewards
 
-`--reward` is repeatable. Every repetition is one entry of `[rewards].funcs`; the
-list given on the command line replaces any configured list rather than extending
-it. Two forms:
+Rewards are a flag family. A declaring flag starts one entry of `[rewards].funcs`;
+the modifier flags that follow it, up to the next declaring flag, belong to that
+entry. Adjacency is the only grouping: a modifier before any declaring flag, or one
+the preceding reward does not accept, is an error naming both flags and the
+accepted modifiers, and a missing required modifier is an error at parse time. Any
+reward flag on the command line replaces the configured list rather than extending
+it. Every value is literal; the shell is the only quoting layer, so a regex is
+written once, as it is, inside shell quotes.
 
-**Bare string.** Resolved in this order:
+| Declaring flag | Entry | Modifiers |
+| --- | --- | --- |
+| `--reward NAME` | `NAME` (resolved below) | `--reward-weight` only |
+| `--reward-regex PATTERN` | `regex` | `--reward-group N` and `--reward-column COL`, both or neither |
+| `--reward-match COL` | `reference_match` | `--reward-mode equals\|contains\|fuzzy` (required); `--reward-threshold T` with `fuzzy` |
+| `--reward-phrases` | `phrases` | `--reward-required PHRASE`, `--reward-forbidden PHRASE`, each repeatable; at least one |
+| `--reward-json` | `json_valid` | `--reward-key KEY`, repeatable |
+| `--reward-length LOW HIGH` | `length_window` | `--reward-unit words\|tokens` (required); `--reward-tokenizer PATH` with `tokens` |
+| `--reward-judge RUBRIC_FILE` | `llm_judge` | `--reward-judge-url`, `--reward-judge-model`, `--reward-judge-timeout`, `--reward-judge-retries`, `--reward-judge-concurrency` (all required); `--reward-judge-api-key ENVVAR`, `--reward-judge-max-tokens N` |
+
+`--reward-weight W` applies to any of them (next subsection).
+
+```sh
+--reward-match answer --reward-mode equals
+--reward-regex '<answer>(.*?)</answer>' --reward-group 1 --reward-column answer
+--reward-phrases --reward-required therefore --reward-forbidden 'as an ai'
+--reward-json --reward-key id --reward-key score
+--reward-length 20 200 --reward-unit words
+--reward-judge prompts/judge.prompt --reward-judge-url http://judge:8000/v1 \
+  --reward-judge-model judge --reward-judge-timeout 60 --reward-judge-retries 2 \
+  --reward-judge-concurrency 4 --reward-judge-api-key JUDGE_KEY --reward-judge-max-tokens 64
+```
+
+**`--reward NAME`** is resolved in this order:
 
 | Form | Resolution |
 | --- | --- |
-| trlx built-in name (`json_valid`, `phrases`) | Factory with empty `args`; the other four built-ins require arguments and need the table form |
+| trlx built-in name | Factory with no arguments; only `json_valid` is usable this way, the others are declared by their own flag above |
 | Name in `trl.rewards` | Used directly |
 | `module:function` | Imported through `sys.path` |
 | `path/to/file.py:function` | Loaded from the file |
 | Anything else | Passed to TRL as a reward-model path or HF id; the model's sequence-classification head scores prompt plus completion |
 
-**TOML inline table**, when the string starts with `{`. Exactly two keys, `name` and
-`args`. Shell-quote the whole value in single quotes; TOML strings inside use double
-quotes, and a regex backslash is doubled because TOML basic strings process escapes.
-
-```sh
---reward '{name="reference_match",args={column="answer",mode="equals"}}'
---reward '{name="regex",args={pattern="<answer>(.*?)</answer>",group=1,column="answer"}}'
---reward '{name="phrases",args={required=["therefore"],forbidden=["as an ai"]}}'
---reward '{name="json_valid",args={keys=["id","score"]}}'
---reward '{name="length_window",args={unit="words",low=20,high=200}}'
---reward '{name="llm_judge",args={url="http://judge:8000/v1",model="judge",rubric_file="prompts/judge.prompt",timeout=60,retries=2,concurrency=4,api_key="JUDGE_KEY",max_tokens=64}}'
-```
-
-`args` is accepted only for trlx built-ins and `trl.rewards` factories. Argument
-names are checked at startup, so a typo fails before the first generation.
+In a config file the same entries are written as `[rewards].funcs = ["NAME",
+{name = "regex", args = {pattern = "..."}, weight = -1.0}]`; `args` and `weight`
+are optional. A `trl.rewards` factory that takes arguments has only this form.
+Argument names are checked at startup, so a typo in a config entry fails before the
+first generation.
 
 ### Built-in factories
 
 All return 0 or 1 unless stated. `column` always names a dataset column; the
 completion is the implicit thing being scored.
 
-| Name | Arguments | Scores 1 when |
+| Name | Flags | Scores 1 when |
 | --- | --- | --- |
-| `reference_match` | `column`, `mode` = equals / contains / fuzzy, `threshold` (fuzzy only, 0..1) | The normalized completion equals, contains, or is at least `threshold` similar to the normalized column value. Normalization lowercases, strips punctuation, collapses whitespace |
-| `regex` | `pattern`; `group` and `column` together or neither | `pattern` is found in the completion (`re.search`, DOTALL). With `group`, that capture must equal the column value after normalization, so the model may reason freely and only the extracted field is judged |
-| `phrases` | `required` and/or `forbidden`, lists | Fraction of required phrases present minus fraction of forbidden present, case-insensitive; range [−1, 1] |
-| `json_valid` | optional `keys` | The whole stripped completion parses as JSON and, with `keys`, is an object holding every key. No extraction from prose; use `regex` for that |
-| `length_window` | `unit` = words / tokens, integer `low` < `high`, `tokenizer` (tokens only) | Length inside [low, high]; outside, linear falloff reaching 0 one window-width away |
-| `llm_judge` | `url`, `model`, `rubric_file`, `timeout`, `retries`, `concurrency`; optional `api_key` (env var name), `max_tokens` | The first number in the judge's reply, unclamped. Rubric file is the system message; prompt and completion are the user message. A reply with no number scores 0 and is logged. Inline `rubric` is rejected |
+| `reference_match` | `--reward-match COL --reward-mode equals\|contains\|fuzzy`, `--reward-threshold T` (fuzzy only, 0..1) | The normalized completion equals, contains, or is at least `T` similar to the normalized column value. Normalization lowercases, strips punctuation, collapses whitespace |
+| `regex` | `--reward-regex PATTERN`; `--reward-group N` and `--reward-column COL` together or neither | `PATTERN` is found in the completion (`re.search`, DOTALL). With a group, that capture must equal the column value after normalization, so the model may reason freely and only the extracted field is judged |
+| `phrases` | `--reward-phrases` with `--reward-required PHRASE` and/or `--reward-forbidden PHRASE`, repeatable | Fraction of required phrases present minus fraction of forbidden present, case-insensitive; range [−1, 1] |
+| `json_valid` | `--reward-json`; optional `--reward-key KEY`, repeatable | The whole stripped completion parses as JSON and, with keys, is an object holding every key. No extraction from prose; use `regex` for that |
+| `length_window` | `--reward-length LOW HIGH --reward-unit words\|tokens`, integers LOW < HIGH; `--reward-tokenizer PATH` (tokens only) | Length inside [LOW, HIGH]; outside, linear falloff reaching 0 one window-width away |
+| `llm_judge` | `--reward-judge RUBRIC_FILE` with `--reward-judge-url`, `--reward-judge-model`, `--reward-judge-timeout`, `--reward-judge-retries`, `--reward-judge-concurrency`; optional `--reward-judge-api-key ENVVAR`, `--reward-judge-max-tokens N` | The first number in the judge's reply, unclamped. Rubric file is the system message; prompt and completion are the user message. A reply with no number scores 0 and is logged. Inline `rubric` is rejected |
 
 For a conversational completion, every built-in scores the content of the last
 assistant message.
 
 ### Weights and penalties
 
-`--reward-weights '[w1, w2, ...]'` must match the number of rewards, in order.
-Rewards are summed as `Σ wᵢ rᵢ` before the group baseline. Two uses:
+`--reward-weight W` follows the reward it weights; a reward without one weighs 1.0.
+Rewards are summed as `Σ wᵢ rᵢ` before the group baseline. TRL's `reward_weights`
+is derived from these per-reward weights and is rejected if set directly; in a
+config file the weight is the entry's `weight` key. Two uses:
 
-- **Priority.** `[1.0, 0.2]` keeps a format constraint from outweighing correctness.
-- **Penalty.** A negative weight turns a match into a cost. `regex` with weight −1
-  gives −1 to completions containing the pattern and 0 to the rest. Within a group,
-  the matching completions now have negative advantage relative to their siblings.
+- **Priority.** `--reward-match answer --reward-mode equals --reward-json
+  --reward-weight 0.2` keeps a format constraint from outweighing correctness.
+- **Penalty.** A negative weight turns a match into a cost. `--reward-regex PATTERN
+  --reward-weight -1` gives −1 to completions containing the pattern and 0 to the
+  rest. Within a group, the matching completions now have negative advantage
+  relative to their siblings.
 
 Because a reward that is constant across a group is inert, a single penalty reward
 is surgical: prompts where the pattern never appears produce no gradient at all, and
@@ -184,8 +206,8 @@ import re
 
 _HEDGE = re.compile(r"(?i)\b(as an ai|i cannot|i can't|i'm sorry|it depends|great question)\b")
 
-# One float per completion. Return the *cost* as a negative number so the
-# weight can stay at its default of 1.0 and the display shows the penalty directly.
+# One float per completion. Return the *cost* as a negative number so --reward-weight
+# can stay at its default of 1.0 and the display shows the penalty directly.
 def no_hedge(prompts, completions, **kwargs):
     out = []
     for c in completions:
@@ -295,24 +317,30 @@ run-specific goes on the command line and lands in the run directory's
 
 ```sh
 trlx grpo --model MODEL --dataset prompts.jsonl \
-  --reward '{name="regex",args={pattern="(?i)\\b(as an ai|i cannot|i can'"'"'t|i'"'"'m sorry|it depends|great question)\\b"}}' \
-  --reward-weights '[-1.0]' \
+  --reward-regex "(?i)\b(as an ai|i cannot|i can't|i'm sorry|it depends|great question)\b" \
+  --reward-weight -1 \
   --vllm-server-base-url http://localhost:8000 \
   --gpus 0 --num-generations 8 --beta 0.02 \
-  --ranges '{reward=[-1,0],reward_std=[0,1],frac_reward_zero_std=[0,1],kl=[0,0.5],"completions/mean_length"=[0,512],grad_norm=[0,10]}' \
+  --ranges reward -1 0 --ranges reward_std 0 1 --ranges frac_reward_zero_std 0 1 \
+  --ranges kl 0 0.5 --ranges completions/mean_length 0 512 --ranges grad_norm 0 10 \
   --output-dir runs/no-hedge
 ```
 
 Notes on that command:
 
-- The `'"'"'` sequence puts a literal apostrophe inside a single-quoted shell
-  argument. `\\b` is a TOML-escaped `\b`.
+- The pattern is written once, exactly as `re` reads it. The shell is the only
+  quoting layer: double quotes here because the pattern contains apostrophes, and
+  bash leaves `\b` alone inside double quotes.
+- `--reward-weight -1` applies to the preceding `--reward-regex`; it is the only
+  reward, so `reward` is −1 for a hedging completion and 0 otherwise.
 - `--beta 0.02` turns the KL on. GRPO's default is 0, which means no reference
   forward pass and no anchor; for a run whose only reward is a penalty, the KL is the
   only force saying "and otherwise stay where you were." The reference costs one
   extra forward per completion, not a second model, under LoRA.
-- `--ranges` chooses the display columns. `init` wrote `reward`, `reward_std`, `kl`,
-  `completions/mean_length`, `grad_norm`; `frac_reward_zero_std` is added here
+- `--ranges METRIC LOW HIGH` chooses the display columns, one metric per flag, merged
+  by metric over the `[ranges]` table `init` wrote (`reward`, `reward_std`, `kl`,
+  `completions/mean_length`, `grad_norm`, with wide intervals). The five are
+  repeated here to tighten them for a penalty run; `frac_reward_zero_std` is added
   because for a penalty run it is the primary health signal (section 7). Under
   GRPO's default `beta = 0` the `kl` column stays blank because the metric is only
   logged when the KL is computed.
@@ -465,8 +493,11 @@ on this host should share. `vllm_server_base_url` belongs here only if the serve
 address is a fixed property of the host.
 
 **Run settings (command line, recorded in the run's `config.toml`):** `--model`,
-`--dataset`, `--reward` (repeatable, replaces the list), `--reward-weights`,
-`--vllm-server-base-url`, and any trainer field by its hyphenated name.
+`--dataset`, the reward flags (`--reward NAME`, `--reward-regex`, `--reward-match`,
+`--reward-phrases`, `--reward-json`, `--reward-length`, `--reward-judge`, each
+followed by its modifiers and optional `--reward-weight`; any reward flag replaces
+the configured list), `--vllm-server-base-url`, and any trainer field by its
+hyphenated name.
 
 Installed TRL 1.13.0 defaults for the fields this document discusses:
 

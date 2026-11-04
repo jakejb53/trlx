@@ -3,20 +3,32 @@
 import argparse
 import dataclasses
 import enum
-import functools
+import re
 import textwrap
-import tomllib
 import types
 import typing
 
+from dataset.cli_parser import ArgumentParser
 
-# Parser and startup review share override names, types, and descriptions.
+
+# Parser and startup review share override names, types, descriptions, and the
+# CLI shape (see shape()) so the review can render a value back as a valid fragment.
 @dataclasses.dataclass(frozen=True)
 class Setting:
     flag: str
     key: str
     hint: object
     description: str
+    shape: str = "scalar"
+
+
+# Transformers fields holding nested structures that natively accept a JSON
+# file path: the CLI carries that path; the table form stays available in run.toml.
+PATH_FIELDS = frozenset({"deepspeed", "fsdp_config", "accelerator_config"})
+
+# Integer and float literals as typed on the command line; any other token is text.
+_INT = re.compile(r"[+-]?\d+\Z")
+_FLOAT = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\Z")
 
 
 # Preserve paragraphs/examples while bounding help to a normal terminal width.
@@ -34,47 +46,468 @@ class HelpFormatter(argparse.RawDescriptionHelpFormatter):
                          for line in text.splitlines())
 
 
-# The type's alternatives decide whether an unquoted value is literal text.
+# argparse checks an option's token count before its action runs, so a fixed-form
+# option (KEY VALUE, METRIC LOW HIGH, LOW HIGH) given an old TOML table or array as
+# its only token, or any other wrong count, would get the generic "expected N
+# arguments". Actions defining form() get that form named instead. Subparsers
+# inherit this class through add_subparsers, like the shared help-on-error parser.
+class Parser(ArgumentParser):
+    def _match_argument(self, action, arg_strings_pattern):
+        try:
+            return super()._match_argument(action, arg_strings_pattern)
+        except argparse.ArgumentError:
+            form = getattr(action, "form", None)
+            if form is None:
+                raise
+            # The pattern marks the remaining tokens A (value-like) or O (option-like); a
+            # fixed-count option may take either, so both count as given, up to a "--".
+            given = len(re.match("[AO]*", arg_strings_pattern).group())
+            raise argparse.ArgumentError(action, f"{form()}; got {given}") from None
+
+
+# The type's alternatives decide how a token is typed and how the option is shaped.
 def _alternatives(hint):
     if typing.get_origin(hint) in (typing.Union, types.UnionType):
         return typing.get_args(hint)
     return (hint,)
 
 
-# Parse scalar strings naturally and structured values with TOML, not eval.
+# Alternatives other than None: the input to the shape decision.
+def _non_null(hint):
+    return [item for item in _alternatives(hint) if item is not type(None)]
+
+
+# Alternatives whose tokens are taken literally: str, enums (the library maps
+# names to members), Literal choices, and untyped Any.
+def _literal(item):
+    return (item is str or item is typing.Any or typing.get_origin(item) is typing.Literal
+            or isinstance(item, type) and issubclass(item, enum.Enum))
+
+
+# One token typed by a field's alternatives. The shell is the only quoting
+# layer: a string alternative takes the token literally, including a leading
+# double quote. Bool, int, and float alternatives are tried first so a union
+# such as int | str still yields the number the config loader would produce.
 # "None" retains the config loader's explicit spelling for nullable fields.
-def parse_value(raw, hint):
-    alternatives = _alternatives(hint)
+def _typed(raw, alternatives, label):
     if raw == "None" and type(None) in alternatives:
         return raw
-    for item in alternatives:
-        if typing.get_origin(item) is typing.Literal and raw in typing.get_args(item):
-            return raw
-    scalar_string = all(
-        item is str or item is type(None) or isinstance(item, type) and issubclass(item, enum.Enum)
-        for item in alternatives
-    )
-    if scalar_string:
-        if raw.startswith('"'):
-            try:
-                return tomllib.loads("value = " + raw)["value"]
-            except tomllib.TOMLDecodeError as error:
-                raise argparse.ArgumentTypeError(
-                    f"invalid quoted string: {error}; pass plain text using shell quotes, "
-                    "for example 'text with spaces', without embedding unmatched double quotes"
-                ) from error
+    if bool in alternatives and raw.lower() in ("true", "false"):
+        return raw.lower() == "true"
+    if int in alternatives and _INT.match(raw):
+        return int(raw)
+    if float in alternatives and _FLOAT.match(raw):
+        return float(raw)
+    if any(_literal(item) for item in alternatives):
         return raw
+    raise argparse.ArgumentTypeError(f"expected {label}, got {raw!r}")
+
+
+# Scalar option type: the token typed by the whole field hint.
+def parse_value(raw, hint):
+    return _typed(raw, _alternatives(hint), type_label(hint))
+
+
+# A table's value types are not declared, so a KEY VALUE value is typed from its
+# spelling alone: true/false, integer and float literals, None (delete KEY), else text.
+def table_value(raw):
+    if raw == "None":
+        return None
+    if raw.lower() in ("true", "false"):
+        return raw.lower() == "true"
+    if _INT.match(raw):
+        return int(raw)
+    if _FLOAT.match(raw):
+        return float(raw)
+    return raw
+
+
+# A number token for --ranges bounds; text is an error naming the flag's form.
+def _number(action, raw):
+    if _INT.match(raw):
+        return int(raw)
+    if _FLOAT.match(raw):
+        return float(raw)
+    raise argparse.ArgumentError(action, f"LOW and HIGH must be numbers, got {raw!r}; form: --ranges METRIC LOW HIGH")
+
+
+# How the CLI carries a field, decided by its type hint. "bool": --flag/--no-flag;
+# "scalar": one typed token; "list": repeatable, one element per occurrence;
+# "pairs": repeatable fixed tuples; "tuple": fixed positional tokens on one flag;
+# "table": KEY VALUE, repeatable. A table alternative wins over a list one
+# (trainable_token_indices), as the approved help contract lists that field as
+# a table. PATH_FIELDS carry a JSON path, so they are scalar strings.
+def shape(name, hint):
+    if name in PATH_FIELDS:
+        return "scalar"
+    items = _non_null(hint)
+    if items == [bool]:
+        return "bool"
+    if any((typing.get_origin(item) or item) is dict for item in items):
+        return "table"
+    if any(typing.get_origin(item) is tuple and Ellipsis not in typing.get_args(item) for item in items):
+        return "tuple"
+    for item in items:
+        origin = typing.get_origin(item)
+        if origin is list or origin is tuple:
+            element = typing.get_args(item)[0]
+            return "pairs" if typing.get_origin(element) is tuple else "list"
+    return "scalar"
+
+
+# The hint the option actually carries: PATH_FIELDS drop their table alternative.
+def cli_hint(name, hint):
+    if name in PATH_FIELDS:
+        return str | None if type(None) in _alternatives(hint) else str
+    return hint
+
+
+# Element hint of the first list/variadic-tuple alternative.
+def _element(hint):
+    for item in _non_null(hint):
+        if typing.get_origin(item) in (list, tuple):
+            return typing.get_args(item)[0]
+    raise TypeError(f"{hint!r} has no list alternative")
+
+
+# Fixed tuple alternative's element hints, for "tuple" and "pairs" shapes.
+def _tuple_elements(hint):
+    for item in _non_null(hint):
+        if typing.get_origin(item) is tuple:
+            return typing.get_args(item)
+        if typing.get_origin(item) is list and typing.get_origin(typing.get_args(item)[0]) is tuple:
+            return typing.get_args(typing.get_args(item)[0])
+    raise TypeError(f"{hint!r} has no fixed tuple alternative")
+
+
+# Scalar alternatives of a list union (the str of str | list[str]); a lone
+# occurrence collapses to one of these when any exist.
+def _scalars(hint):
+    return [item for item in _non_null(hint) if typing.get_origin(item) not in (list, tuple)]
+
+
+# Repeatable element option: one typed element per occurrence, replacing the
+# configured list. The first occurrence on a union with a scalar alternative
+# (str | list[str], int | list[int]) is that scalar, so --lora-target-modules
+# all-linear stays a string; a second occurrence turns it into a list. "None"
+# alone resets a nullable field. A TOML array is refused, naming the flat form.
+class _ListAction(argparse.Action):
+    def __init__(self, option_strings, dest, hint, **kwargs):
+        super().__init__(option_strings, dest, **kwargs)
+        self.hint = hint
+        self.element = _alternatives(_element(hint))
+        scalars = _scalars(hint)
+        # A lone occurrence is typed by the scalar alternatives when the union has
+        # any, else as one element; None stays admissible for nullable fields.
+        self.single = tuple(scalars or self.element) + ((type(None),) if type(None) in _alternatives(hint) else ())
+        self.collapses = bool(scalars)
+
+    def __call__(self, parser, namespace, raw, option_string=None):
+        if raw.startswith("["):
+            raise argparse.ArgumentError(
+                self, f"takes one value per occurrence; repeat the flag, for example "
+                      f"{option_string} A {option_string} B, instead of a TOML array")
+        previous = getattr(namespace, self.dest, argparse.SUPPRESS)
+        if previous == "None" or raw == "None" and previous is not argparse.SUPPRESS:
+            raise argparse.ArgumentError(self, "None resets the whole field and cannot be combined with elements")
+        try:
+            if previous is argparse.SUPPRESS:
+                value = _typed(raw, self.single, type_label(self.hint))
+                setattr(namespace, self.dest, value if self.collapses or value == "None" else [value])
+                return
+            items = previous if isinstance(previous, list) else [previous]
+            setattr(namespace, self.dest, items + [_typed(raw, self.element, type_label(_element(self.hint)))])
+        except argparse.ArgumentTypeError as error:
+            raise argparse.ArgumentError(self, str(error)) from error
+
+
+# Fixed positional tokens on one flag (tuple[float, float]); each token is
+# typed by its position. A TOML array or a wrong token count (Parser) is
+# refused, naming the flat form.
+class _TupleAction(argparse.Action):
+    def __init__(self, option_strings, dest, hint, **kwargs):
+        self.elements = _tuple_elements(hint)
+        super().__init__(option_strings, dest, nargs=len(self.elements), **kwargs)
+
+    # The flat syntax, named by every error about this option.
+    def form(self, option_string=None):
+        flag = option_string or self.option_strings[0]
+        return f"takes {self.nargs} values on one flag: {flag} {' '.join(self.metavar)}"
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, _positional(self, values, option_string))
+
+
+# Repeatable fixed tuples (list[tuple[int, int]]): one tuple per occurrence,
+# replacing the configured list.
+class _PairsAction(_TupleAction):
+    def __call__(self, parser, namespace, values, option_string=None):
+        previous = getattr(namespace, self.dest, argparse.SUPPRESS)
+        items = [] if previous is argparse.SUPPRESS else previous
+        setattr(namespace, self.dest, items + [_positional(self, values, option_string)])
+
+
+# Type each token of a fixed tuple; the result is a list because TOML has no tuple.
+def _positional(action, values, option_string):
+    if any(raw.startswith("[") for raw in values):
+        raise argparse.ArgumentError(action, f"{action.form(option_string)}; not a TOML array")
     try:
-        return tomllib.loads("value = " + raw)["value"]
-    except tomllib.TOMLDecodeError as error:
-        # Union fields such as str|list accept a bare name as well as a TOML array.
-        if str in alternatives and not raw.startswith(('[', '{', '"', "'")):
-            return raw
-        raise argparse.ArgumentTypeError(
-            f"expected a {type_label(hint)} value: {error}; use TOML syntax and shell-quote "
-            "structured values, for example '[1, 2]' or '{name = \"value\"}'; "
-            "use lowercase true/false for booleans"
-        ) from error
+        return [_typed(raw, _alternatives(hint), type_label(hint)) for raw, hint in zip(values, action.elements)]
+    except argparse.ArgumentTypeError as error:
+        raise argparse.ArgumentError(action, f"{error}; {action.form(option_string)}") from error
+
+
+# KEY VALUE, repeatable; the values collect into one table that config merges
+# over the configured table for this run (a None value deletes its key). A
+# TOML table or a wrong token count (Parser) is refused, naming the flat form.
+class _TableAction(argparse.Action):
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=2, metavar=("KEY", "VALUE"), **kwargs)
+
+    # The flat syntax, named by every error about this option.
+    def form(self, option_string=None):
+        flag = option_string or self.option_strings[0]
+        return f"takes KEY VALUE, repeated per key, for example {flag} top_k 50 {flag} top_p 0.9"
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        key, raw = values
+        if key.startswith("{"):
+            raise argparse.ArgumentError(self, f"{self.form(option_string)}, instead of a TOML table")
+        previous = getattr(namespace, self.dest, argparse.SUPPRESS)
+        table = dict({} if previous is argparse.SUPPRESS else previous)
+        table[key] = table_value(raw)
+        setattr(namespace, self.dest, table)
+
+
+# --ranges METRIC LOW HIGH, repeatable; entries are the [low, high] arrays
+# ranges.parse validates, merged by metric over the configured [ranges] table.
+# A TOML table or a wrong token count (Parser) is refused, naming the flat form.
+class _RangesAction(argparse.Action):
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=3, metavar=("METRIC", "LOW", "HIGH"), **kwargs)
+
+    # The flat syntax, named by every error about this option.
+    def form(self, option_string=None):
+        return ("takes METRIC LOW HIGH, repeated per metric, for example "
+                "--ranges loss 0 5 --ranges eval_loss 0 5")
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        metric, low, high = values
+        if metric.startswith("{"):
+            raise argparse.ArgumentError(self, f"{self.form()}, instead of a TOML table")
+        previous = getattr(namespace, self.dest, argparse.SUPPRESS)
+        table = dict({} if previous is argparse.SUPPRESS else previous)
+        table[metric] = [_number(self, low), _number(self, high)]
+        setattr(namespace, self.dest, table)
+
+
+# The reward flag family (grpo, rloo). A declaring flag starts one
+# [rewards].funcs entry; the modifier flags that follow it, up to the next
+# declaring flag, set that entry's factory args, so command-line adjacency is
+# the only grouping. `positional` names the args keys the declaring flag's own
+# tokens fill, in order; `modifiers` maps each accepted modifier flag to its
+# args key; `repeatable` modifiers collect lists; `required` modifiers must
+# appear. name None is --reward NAME: the token is the entry's spec (trl.rewards
+# name, model path, module:function) and only --reward-weight applies.
+@dataclasses.dataclass(frozen=True)
+class RewardFlag:
+    flag: str
+    name: str | None
+    positional: tuple = ()
+    modifiers: dict = dataclasses.field(default_factory=dict)
+    repeatable: frozenset = frozenset()
+    required: tuple = ()
+
+
+WEIGHT_FLAG = "--reward-weight"
+
+REWARD_FLAGS = (
+    RewardFlag("--reward", None),
+    RewardFlag("--reward-regex", "regex", ("pattern",),
+               {"--reward-group": "group", "--reward-column": "column"}),
+    RewardFlag("--reward-match", "reference_match", ("column",),
+               {"--reward-mode": "mode", "--reward-threshold": "threshold"}, required=("--reward-mode",)),
+    RewardFlag("--reward-phrases", "phrases", (),
+               {"--reward-required": "required", "--reward-forbidden": "forbidden"},
+               repeatable=frozenset({"--reward-required", "--reward-forbidden"})),
+    RewardFlag("--reward-json", "json_valid", (), {"--reward-key": "keys"}, repeatable=frozenset({"--reward-key"})),
+    RewardFlag("--reward-length", "length_window", ("low", "high"),
+               {"--reward-unit": "unit", "--reward-tokenizer": "tokenizer"}, required=("--reward-unit",)),
+    RewardFlag("--reward-judge", "llm_judge", ("rubric_file",),
+               {"--reward-judge-url": "url", "--reward-judge-model": "model", "--reward-judge-timeout": "timeout",
+                "--reward-judge-retries": "retries", "--reward-judge-concurrency": "concurrency",
+                "--reward-judge-api-key": "api_key", "--reward-judge-max-tokens": "max_tokens"},
+               required=("--reward-judge-url", "--reward-judge-model", "--reward-judge-timeout",
+                         "--reward-judge-retries", "--reward-judge-concurrency")),
+)
+REWARD_DECLARING = {kind.flag: kind for kind in REWARD_FLAGS}
+# Built-in factory name -> its declaring flag, for rendering an entry back.
+REWARD_BY_NAME = {kind.name: kind for kind in REWARD_FLAGS if kind.name is not None}
+
+# Declaring flags' own tokens: (type per token, metavar per token, help).
+_REWARD_DECLARATIONS = {
+    "--reward": ((str,), ("NAME",),
+                 "A reward by name: a trl.rewards name, reward-model path, module:function, or path.py:function. "
+                 "Modifier: --reward-weight only; trl.rewards factories needing arguments are config-only. "
+                 "Any reward flag on the CLI replaces the configured [rewards].funcs list. Required unless "
+                 "configured; a running TRL vLLM weight-transfer server is also required (--vllm-server-base-url)."),
+    "--reward-regex": ((str,), ("PATTERN",),
+                       "regex built-in: 1 when PATTERN matches the completion. With --reward-group N "
+                       "--reward-column COL (both or neither), 1 when capture group N equals the row's COL value."),
+    "--reward-match": ((str,), ("COL",),
+                       "reference_match built-in: compare the normalized completion with column COL. "
+                       "Requires --reward-mode equals, contains, or fuzzy; fuzzy takes --reward-threshold T."),
+    "--reward-phrases": ((), (),
+                         "phrases built-in: fraction of --reward-required phrases present minus fraction of "
+                         "--reward-forbidden phrases present, case-insensitive; give at least one phrase."),
+    "--reward-json": ((), (),
+                      "json_valid built-in: 1 when the whole completion parses as JSON; with --reward-key K "
+                      "(repeatable) the object must carry every key."),
+    "--reward-length": ((int, int), ("LOW", "HIGH"),
+                        "length_window built-in: 1 inside [LOW, HIGH] in --reward-unit words or tokens "
+                        "(required), falling linearly to 0 one window width away; tokens needs --reward-tokenizer PATH."),
+    "--reward-judge": ((str,), ("RUBRIC_FILE",),
+                       "llm_judge built-in: score from an OpenAI-compatible endpoint with the authored .prompt rubric "
+                       "at RUBRIC_FILE, relative to the config directory. Requires --reward-judge-url, "
+                       "--reward-judge-model, --reward-judge-timeout, --reward-judge-retries, "
+                       "--reward-judge-concurrency; optional --reward-judge-api-key and --reward-judge-max-tokens."),
+}
+
+# Modifier flag -> (type, choices, metavar, help). Typed here so a malformed
+# token fails in argparse naming the flag; which reward a modifier belongs to
+# is decided in reward_entries(), where adjacency is known.
+_REWARD_MODIFIERS = {
+    "--reward-group": (int, None, "N", "Capture group of the preceding --reward-regex compared with --reward-column."),
+    "--reward-column": (str, None, "COL", "Dataset column the preceding --reward-regex group must equal."),
+    "--reward-mode": (str, ("equals", "contains", "fuzzy"), None, "Comparison for the preceding --reward-match."),
+    "--reward-threshold": (float, None, "T", "Similarity ratio in [0, 1] for the preceding --reward-match in fuzzy mode."),
+    "--reward-required": (str, None, "PHRASE", "Phrase the preceding --reward-phrases rewards; repeatable."),
+    "--reward-forbidden": (str, None, "PHRASE", "Phrase the preceding --reward-phrases penalizes; repeatable."),
+    "--reward-key": (str, None, "KEY", "Object key the preceding --reward-json requires; repeatable."),
+    "--reward-unit": (str, ("words", "tokens"), None, "Length unit of the preceding --reward-length."),
+    "--reward-tokenizer": (str, None, "PATH", "Tokenizer path for the preceding --reward-length with --reward-unit tokens."),
+    "--reward-judge-url": (str, None, "URL", "OpenAI-compatible API base of the preceding --reward-judge."),
+    "--reward-judge-model": (str, None, "MODEL", "Served model name of the preceding --reward-judge."),
+    "--reward-judge-timeout": (float, None, "SECONDS", "Positive timeout per request of the preceding --reward-judge."),
+    "--reward-judge-retries": (int, None, "N", "Nonnegative retry count of the preceding --reward-judge."),
+    "--reward-judge-concurrency": (int, None, "N", "Positive concurrent request limit of the preceding --reward-judge."),
+    "--reward-judge-api-key": (str, None, "ENVVAR",
+                               "Environment variable holding the credential of the preceding --reward-judge; "
+                               "never the key itself."),
+    "--reward-judge-max-tokens": (int, None, "N", "Positive response token budget of the preceding --reward-judge."),
+    WEIGHT_FLAG: (float, None, "W",
+                  "Weight of the preceding reward in TRL's reward_weights; 1.0 when omitted; negative turns the "
+                  "reward into a penalty. Config: the weight key of a [rewards].funcs table entry."),
+}
+
+
+# Every reward-family flag appends (flag, value) to one list in command-line
+# order; reward_entries() groups the tokens, because a modifier's meaning
+# depends on the declaring flag before it, which argparse cannot see.
+class _RewardAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if option_string == "--reward" and values.startswith("{"):
+            raise argparse.ArgumentError(
+                self, "takes a reward name, model path, or module:function; a built-in factory is declared by "
+                      "its own flag followed by its modifiers, for example --reward-match answer --reward-mode "
+                      "equals, instead of a TOML table")
+        previous = getattr(namespace, self.dest, argparse.SUPPRESS)
+        tokens = [] if previous is argparse.SUPPRESS else previous
+        setattr(namespace, self.dest, tokens + [(option_string, values)])
+
+
+# One entry under construction while its modifiers are still being read.
+@dataclasses.dataclass
+class _PendingReward:
+    kind: RewardFlag
+    spec: str | None
+    args: dict
+    weight: float | None = None
+    seen: set = dataclasses.field(default_factory=set)
+
+
+# The modifiers a declaring flag accepts, for error messages.
+def _accepted_modifiers(kind):
+    return ", ".join([*kind.modifiers, WEIGHT_FLAG])
+
+
+# Argument couplings the factories enforce (rewards.py), checked here as well
+# so a CLI mistake is reported against its flags before anything loads.
+def _reward_rule(kind, args):
+    if kind.name == "regex" and ("group" in args) != ("column" in args):
+        return (f"{kind.flag}: --reward-group N and --reward-column COL go together, to compare capture "
+                "group N with column COL; give both or neither")
+    if kind.name == "reference_match" and args["mode"] == "fuzzy" and "threshold" not in args:
+        return f"{kind.flag} with --reward-mode fuzzy requires --reward-threshold T, with T in [0, 1]"
+    if kind.name == "length_window" and (args["unit"] == "tokens") != ("tokenizer" in args):
+        return f"{kind.flag}: --reward-unit tokens requires --reward-tokenizer PATH; --reward-unit words does not accept it"
+    if kind.name == "phrases" and not args:
+        return f"{kind.flag} needs at least one --reward-required PHRASE or --reward-forbidden PHRASE"
+    return None
+
+
+# A finished entry in the config shape: a bare string for --reward NAME, else
+# {name, args}; weight is added only when --reward-weight was given, so the
+# snapshot records what was typed and config.py supplies the 1.0 default.
+def _finish_reward(pending):
+    from trlx import TrlxError
+
+    kind = pending.kind
+    missing = [flag for flag in kind.required if flag not in pending.seen]
+    if missing:
+        raise TrlxError(f"{kind.flag} requires {', '.join(missing)}; {kind.flag} accepts {_accepted_modifiers(kind)}")
+    problem = _reward_rule(kind, pending.args)
+    if problem is not None:
+        raise TrlxError(problem)
+    if kind.name is None:
+        return pending.spec if pending.weight is None else {"name": pending.spec, "weight": pending.weight}
+    entry = {"name": kind.name, "args": pending.args}
+    if pending.weight is not None:
+        entry["weight"] = pending.weight
+    return entry
+
+
+# Group reward-family tokens into [rewards].funcs entries. Each modifier
+# attaches to the nearest preceding declaring flag; it must be one that flag
+# accepts (or --reward-weight), given once unless repeatable, and the entry
+# must end with every required modifier present. Errors name both flags and
+# the reward's accepted modifiers.
+def reward_entries(tokens):
+    from trlx import TrlxError
+
+    entries, current = [], None
+    for flag, value in tokens:
+        if flag in REWARD_DECLARING:
+            if current is not None:
+                entries.append(_finish_reward(current))
+            kind = REWARD_DECLARING[flag]
+            values = value if isinstance(value, list) else [value]
+            current = _PendingReward(kind, value if kind.name is None else None,
+                                     {} if kind.name is None else dict(zip(kind.positional, values)))
+            continue
+        if current is None:
+            raise TrlxError(f"{flag} must follow the reward it modifies; declare the reward first with one of "
+                            f"{', '.join(REWARD_DECLARING)}, then its modifiers")
+        kind = current.kind
+        if flag == WEIGHT_FLAG:
+            if current.weight is not None:
+                raise TrlxError(f"{WEIGHT_FLAG} is given twice for the reward declared by {kind.flag}; "
+                                "give one weight per reward")
+            current.weight = value
+        elif flag not in kind.modifiers:
+            raise TrlxError(f"{flag} does not apply to the reward declared by {kind.flag}, which accepts "
+                            f"{_accepted_modifiers(kind)}; place {flag} after the reward flag it modifies")
+        elif flag in kind.repeatable:
+            current.args.setdefault(kind.modifiers[flag], []).append(value)
+        elif flag in current.seen:
+            raise TrlxError(f"{flag} is given twice for the reward declared by {kind.flag}; "
+                            "give each modifier once per reward")
+        else:
+            current.args[kind.modifiers[flag]] = value
+        current.seen.add(flag)
+    if current is not None:
+        entries.append(_finish_reward(current))
+    return entries
 
 
 # Compact type guidance accompanies the upstream field description in --help.
@@ -104,30 +537,81 @@ def removed_verification_prompts(value):
     raise argparse.ArgumentTypeError("prompt-based verification was removed; remove this option")
 
 
-# One field maps its CLI spelling directly to an effective-config key.
+# Metavars for fixed tuples whose positions have conventional names.
+_TUPLE_METAVARS = {"reward_clip_range": ("LOW", "HIGH"), "layer_replication": ("START", "END")}
+
+
+# One field maps its CLI spelling directly to an effective-config key. The
+# field's type hint selects the option's shape (see shape()), and the help text
+# states that shape, so --help is the one reference for the flat CLI grammar.
 def _option(group, flag, key, hint, help_text, *, choices=None):
+    name = key.rsplit(".", 1)[-1]
+    hint = cli_hint(name, hint)
+    kind = shape(name, hint)
     # --dataset addresses the primary source in either split mode, not a TOML alias.
     setting = "dataset.dataset or dataset.dataset_train, according to split" if key == "dataset.source" else key
+    if name in PATH_FIELDS:
+        help_text += " On the CLI, the path of a JSON file holding the settings; the table form is config-only."
     text = f"{help_text} Config: {setting}; omitted CLI options retain the config value."
     kwargs = {"dest": "override:" + key, "default": argparse.SUPPRESS, "help": text.replace("%", "%%")}
     if choices is not None:
         kwargs["choices"] = choices
-    non_null = [item for item in _alternatives(hint) if item is not type(None)]
-    if non_null == [bool] and type(None) in _alternatives(hint):
+    if kind == "bool" and type(None) in _alternatives(hint):
         action = group.add_argument(flag, nargs="?", const=True, type=_boolean_or_none,
                                     metavar="{true,false,None}", **kwargs)
-        action.setting = Setting(flag, key, hint, help_text)
+        action.setting = Setting(flag, key, hint, help_text, kind)
         negative = dict(kwargs, help=f"Set {key} to false for this run.")
         group.add_argument("--no-" + flag[2:], action="store_false", **negative)
         return
-    if non_null == [bool]:
+    if kind == "bool":
         kwargs["action"] = argparse.BooleanOptionalAction
+    elif kind == "list":
+        kwargs.update(action=_ListAction, hint=hint, metavar="VALUE")
+        kwargs["help"] += (f" Repeatable, one {type_label(_element(hint))} per occurrence; replaces the configured list."
+                           + (" A single occurrence is passed as a plain value." if _scalars(hint) else "")
+                           + f" Type: {type_label(hint)}.")
+    elif kind in ("tuple", "pairs"):
+        elements = _tuple_elements(hint)
+        metavar = _TUPLE_METAVARS.get(name, tuple(f"VALUE{i + 1}" for i in range(len(elements))))
+        kwargs.update(action=_PairsAction if kind == "pairs" else _TupleAction, hint=hint, metavar=metavar)
+        kwargs["help"] += (f" Takes {len(elements)} values on one flag: {' '.join(metavar)}."
+                           + (" Repeatable, one pair per occurrence; replaces the configured list." if kind == "pairs" else "")
+                           + f" Type: {type_label(hint)}.")
+    elif kind == "table":
+        kwargs["action"] = _TableAction
+        kwargs["help"] += (" KEY VALUE, repeatable, merged over the configured table for this run; VALUE is typed "
+                           f"as true/false, integer, float, None (delete KEY), otherwise text. Type: {type_label(hint)}.")
     else:
-        kwargs["type"] = functools.partial(parse_value, hint=hint)
-        kwargs["metavar"] = "VALUE"
+        kwargs.update(type=lambda raw, hint=hint: parse_value(raw, hint), metavar="VALUE")
         kwargs["help"] += f" Type: {type_label(hint)}."
     action = group.add_argument(flag, **kwargs)
-    action.setting = Setting(flag, key, hint, help_text)
+    action.setting = Setting(flag, key, hint, help_text, kind)
+
+
+# The reward flag family as one argparse group. All flags share one action and
+# one destination so reward_entries() sees them in command-line order; the
+# review's Setting hangs on --reward, the one option that stands for the
+# [rewards].funcs list as a whole.
+def _add_reward_options(parser):
+    group = parser.add_argument_group("Rewards (grpo, rloo; any reward flag replaces the configured [rewards].funcs list)")
+    kwargs = {"action": _RewardAction, "dest": "reward_tokens", "default": argparse.SUPPRESS}
+    for kind in REWARD_FLAGS:
+        types_, metavar, help_text = _REWARD_DECLARATIONS[kind.flag]
+        # argparse applies one type to every token of a flag; --reward-length's tokens are both int.
+        if len(types_) == 1:
+            extra = {"type": types_[0], "metavar": metavar[0]}
+        elif types_:
+            extra = {"nargs": len(types_), "type": types_[0], "metavar": metavar}
+        else:
+            extra = {"nargs": 0}
+        text = help_text + (" Config: rewards.funcs; omitted CLI options retain the config value." if kind.flag == "--reward"
+                            else f" Modifiers: {_accepted_modifiers(kind)}.")
+        action = group.add_argument(kind.flag, help=text.replace("%", "%%"), **kwargs, **extra)
+        if kind.flag == "--reward":
+            action.setting = Setting(kind.flag, "rewards.funcs", str | dict, help_text, "rewards")
+    for flag, (type_, choices, metavar, help_text) in _REWARD_MODIFIERS.items():
+        extra = {"choices": choices} if choices is not None else {"metavar": metavar}
+        group.add_argument(flag, type=type_, help=help_text.replace("%", "%%"), **kwargs, **extra)
 
 
 # These controls are shared by the launch parser and its pre-launch review.
@@ -218,7 +702,8 @@ def add_training_options(parser, method_name):
     hints = typing.get_type_hints(method.config_cls)
     owned = set(config.MODEL_LOADING_FIELDS) | config.STRATEGY_FIELDS | config.BASELINE_FIELDS
     if "rewards" in method.blocks:
-        owned |= set(config.VLLM_FORCED)
+        # reward_weights is derived from the entries' weights (--reward-weight), not an option.
+        owned |= set(config.VLLM_FORCED) | config.REWARD_DERIVED
     # These fields are resolved by the supervisor before TRL sees their values.
     run_help = {
         "output_dir": "Parent for fresh run directories YYYYMMDD-N--model--dataset; resume keeps its existing run.",
@@ -247,21 +732,17 @@ def add_training_options(parser, method_name):
                 hints.get(field.name, typing.Any), _field_help(field))
 
     extra = parser.add_argument_group("Metrics and method-specific inputs")
-    _option(extra, "--ranges", "ranges", dict, 'Metric ranges as a TOML table, e.g. \'{loss=[0,5], eval_loss=[0,5]}\'.')
+    action = extra.add_argument(
+        "--ranges", action=_RangesAction, dest="override:ranges", default=argparse.SUPPRESS,
+        help="Metric display range: METRIC LOW HIGH, repeatable, merged by metric over the configured [ranges] "
+             "table for this run, for example --ranges loss 0 5 --ranges eval_loss 0 5. "
+             "Config: ranges; omitted CLI options retain the config value.")
+    action.setting = Setting("--ranges", "ranges", dict, action.help, "ranges")
     if "preflight" in method.blocks:
         _option(extra, "--preflight-rows", "preflight.rows", int, "Train rows to score for off-policy warnings; positive integer.")
         _option(extra, "--offpolicy-logp-per-token", "preflight.offpolicy_logp_per_token", float, "Off-policy warning threshold.")
     if "rewards" in method.blocks:
-        action = extra.add_argument(
-            "--reward", action="append", metavar="NAME_OR_TABLE",
-            help="Required unless configured. Repeat for multiple rewards; replaces the configured list. "
-                 "Use a name, model ID, module:function, or a TOML factory table. "
-                 "llm_judge requires args.rubric_file: an authored .prompt path relative to the config directory; "
-                 "inline rubric is removed. init creates only llm-judge.prompt.example guidance. "
-                 "Example: --reward '{name=\"reference_match\",args={column=\"answer\",mode=\"equals\"}}'. "
-                 "A running TRL-compatible vLLM weight-transfer server is also required; set --vllm-server-base-url.",
-        )
-        action.setting = Setting("--reward", "rewards.funcs", str | dict, action.help)
+        _add_reward_options(parser)
     if "replay" in method.blocks:
         _option(extra, "--replay-dataset", "replay.dataset", str, "Replay source with the same columns as training data.")
         _option(extra, "--replay-fraction", "replay.fraction", float, "Replay share of mixed training rows, strictly between 0 and 1.")
@@ -313,16 +794,8 @@ def overrides(args):
                             "remove --no-replay to configure replay, or remove "
                             "the --replay-* flags to disable it")
         result["replay"] = None
-    if getattr(args, "reward", None):
-        entries = []
-        for raw in args.reward:
-            try:
-                entry = tomllib.loads("value = " + raw)["value"] if raw.lstrip().startswith("{") else raw
-            except tomllib.TOMLDecodeError as error:
-                raise TrlxError(f"--reward: invalid TOML factory: {error}; "
-                                "shell-quote the complete table, for example "
-                                "--reward '{name=\"reference_match\",args={column=\"answer\",mode=\"equals\"}}'; "
-                                "for a reward without arguments, pass its name instead") from error
-            entries.append(entry)
-        result["rewards.funcs"] = entries
+    # Any reward-family flag replaces the configured [rewards].funcs list.
+    tokens = getattr(args, "reward_tokens", None)
+    if tokens:
+        result["rewards.funcs"] = reward_entries(tokens)
     return result

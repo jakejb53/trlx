@@ -197,6 +197,7 @@ class ResolveTest(unittest.TestCase):
 class JudgeProgressTest(unittest.TestCase):
     # Exercise build_trainer -> resolve -> the retained callable -> real Endpoint
     # batching, with only HTTP and sleeping mocked and no model/training execution.
+    # The Mock trainer is not a class, so the diagnostics subclassing is bypassed.
     def test_training_judge_reports_requests_and_retries_after_resolution(self):
         from trlx import train
 
@@ -231,6 +232,7 @@ class JudgeProgressTest(unittest.TestCase):
 
                 with Progress(f"trlx {method} rank 0", emit=lines.append) as progress, \
                      patch.object(train, "_remove_stock_reporters"), \
+                     patch.object(train.diagnostics, "trainer_class", side_effect=lambda base: base), \
                      patch("dataset.endpoint.urllib.request.urlopen", side_effect=respond), \
                      patch("dataset.endpoint.time.sleep", side_effect=backoff):
                     train.build_trainer(cfg, object(), object(), [], None, [], progress=progress)

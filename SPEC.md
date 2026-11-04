@@ -102,7 +102,9 @@ counts instead of changing Accelerate's batch protocol. Checkpoint failures iden
 
 Methods: `sft`, `dpo`, `grpo`, `kto`, `rloo`, `reward`, `distillation`. Stable TRL trainers only.
 
-Training options use hyphenated field names; LoRA fields use `--lora-*` (`lora_alpha` becomes `--lora-alpha`). Boolean options have positive and negative forms; lists and tables use shell-quoted TOML. `--no-lora` and `--no-replay` remove those features for one run. Repeated `--reward` entries replace the reward list; distillation exposes `--teacher`. Conflicting explicit options are errors.
+Training options use hyphenated field names; LoRA fields use `--lora-*` (`lora_alpha` becomes `--lora-alpha`). The command line carries flat values only: the shell is the sole quoting layer, string values are literal, and `None` resets a nullable field. Boolean options have positive and negative forms. List fields repeat the flag, one element per occurrence, and replace the configured list; a lone occurrence on a `str | list[str]` field is the plain string. Fixed-size tuples take their elements as positional tokens on one flag. Table fields take `KEY VALUE`, repeatable, merged by key over the configured table; `VALUE` is typed as bool, int, float, or literal text, and `None` deletes `KEY`. `--ranges METRIC LOW HIGH` is repeatable and merged by metric over `[ranges]`. `deepspeed`, `fsdp_config`, and `accelerator_config` take a JSON file path on the CLI; their table forms are config-only. A TOML array or table argument is an error naming the flat form. `--no-lora` and `--no-replay` remove those features for one run; distillation exposes `--teacher`. Conflicting explicit options are errors.
+
+Rewards (`grpo`, `rloo`) are a flag family. `--reward NAME`, `--reward-regex PATTERN`, `--reward-match COL`, `--reward-phrases`, `--reward-json`, `--reward-length LOW HIGH`, and `--reward-judge RUBRIC_FILE` each declare one entry; every other `--reward-*` flag is a modifier of the nearest preceding declaring flag, and `--reward-weight W` (default 1.0) applies to any of them. A modifier before any declaring flag, one the preceding reward does not accept, or a missing required modifier is an error naming the flags and the accepted modifiers. Any reward flag replaces the configured `[rewards].funcs` list. `reward_weights` has no CLI form; it is derived from entry weights. `trl.rewards` factories that take arguments are config-only.
 
 Fresh and resumed training inspect model metadata, tokenizers, and all effective dataset rows
 (except synthetic evaluation rows, §2.2), then
@@ -168,7 +170,7 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
 - `[peft]`: LoraConfig fields. Absent means full fine-tune.
 - `[ranges]`: expected interval per metric. Required. Missing block is a fatal error. Metrics named here are the display columns.
 - `[preflight]`: `offpolicy_logp_per_token`, the per-token log-prob threshold for the off-policy warning, and `rows`, how many train rows it scores. `dpo` and `kto` only.
-- `[rewards]`: `grpo` and `rloo`. `funcs`: list of entries, each a bare name from `trl.rewards` or trlx built-ins, `{name, args}` for factories, an HF model path, or `module:function` / `path.py:function`.
+- `[rewards]`: `grpo` and `rloo`. `funcs`: list of entries, each a bare name from `trl.rewards` or trlx built-ins, `{name, args}` for factories, an HF model path, or `module:function` / `path.py:function`. Table entries accept an optional `weight` (default 1.0). TRL's `reward_weights` is derived from entry weights; an explicit `reward_weights` key is rejected.
 - `[replay]`: `sft` only. `dataset`, `fraction` (replay share of the mixed train set, in (0, 1)), `kl_coef`.
 - `[assessment]`: required for training and `check`; explicit independent quality-check
   settings per §2.11. Shared, method-specific, and CLI precedence applies. Missing required keys are errors.

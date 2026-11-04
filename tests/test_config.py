@@ -60,7 +60,7 @@ class CredentialErrors(unittest.TestCase):
         method = SimpleNamespace(config_cls=args, blocks=())
         for key in fields:
             with self.subTest(key=key), self.assertRaises(TrlxError) as caught:
-                config._build_args("private.toml", method, {key: ["private-token-value"]}, True, None, None)
+                config._build_args("private.toml", method, {key: ["private-token-value"]}, True, None, None, None)
             message = str(caught.exception)
             self.assertIn(key, message)
             self.assertIn("got list", message)
@@ -240,11 +240,21 @@ class Blocks(ConfigCase):
         cfg = self.load(method="reward", text=BASE + '[peft]\nr = 4\n')
         self.assertEqual(cfg.peft.task_type, "SEQ_CLS")
 
+    # Table entries carry optional args and weight; TRL's reward_weights is derived
+    # from the entries, so an operator value for it is rejected with the fix named.
     def test_rewards_entries(self):
-        text = BASE + '[rewards]\nfuncs = ["a", {name = "b", args = {k = 1}}]\n'
+        text = BASE + '[rewards]\nfuncs = ["a", {name = "b", args = {k = 1}}, {name = "c", weight = -0.5}, {name = "d", args = {}, weight = 2}]\n'
         cfg = self.load(method="grpo", text=text)
-        self.assertEqual([(e.spec, e.args) for e in cfg.rewards], [("a", None), ("b", {"k": 1})])
+        self.assertEqual([(e.spec, e.args, e.weight) for e in cfg.rewards],
+                         [("a", None, 1.0), ("b", {"k": 1}, 1.0), ("c", None, -0.5), ("d", {}, 2.0)])
+        self.assertEqual(cfg.args.reward_weights, [1.0, 1.0, -0.5, 2.0])
         self.assertRejected("[rewards].funcs[0] must be a string", method="grpo", text=BASE + "[rewards]\nfuncs = [1]\n")
+        self.assertRejected("[rewards].funcs[0].weight must be a number", method="grpo",
+                            text=BASE + '[rewards]\nfuncs = [{name = "a", weight = "heavy"}]\n')
+        self.assertRejected("[rewards].funcs[0] has unknown keys: weights", method="grpo",
+                            text=BASE + '[rewards]\nfuncs = [{name = "a", weights = 1.0}]\n')
+        self.assertRejected("--reward-weight W", method="grpo",
+                            text="reward_weights = [1.0]\n" + BASE + '[rewards]\nfuncs = ["a"]\n')
 
     # [replay] with kl_coef > 0 forces loss_type = "nll" and rejects the key;
     # kl_coef = 0 leaves loss_type to the operator. fraction is open at 1.

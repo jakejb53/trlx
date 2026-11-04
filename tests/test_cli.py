@@ -117,9 +117,9 @@ class Interface(unittest.TestCase):
     def test_typed_overrides(self):
         args = cli.parse_args([
             "sft", "--learning-rate", "1e-4", "--max-steps", "20", "--no-bf16",
-            "--max-length", "None", "--lora-target-modules", '["one","two"]',
+            "--max-length", "None", "--lora-target-modules", "one", "--lora-target-modules", "two",
             "--lora-alpha", "16", "--lora-bias", "none", "--lora-adapter-bias",
-            "--ranges", '{loss=[0,5]}', "--no-tui", "--no-verify", "--gpus", "all",
+            "--ranges", "loss", "0", "5", "--no-tui", "--no-verify", "--gpus", "all",
         ])
         values = options.overrides(args)
         self.assertEqual(values["learning_rate"], 1e-4)
@@ -134,15 +134,186 @@ class Interface(unittest.TestCase):
         self.assertIs(values["run.verify"], False)
         self.assertIs(values["run.tui"], False)
 
-    # Repeated explicit rewards replace the configured list in the supplied order.
-    def test_reward_factory_and_name(self):
-        args = cli.parse_args([
-            "grpo", "--reward", "json_valid", "--reward",
-            '{name="reference_match",args={column="answer",mode="equals"}}',
-        ])
-        self.assertEqual(options.overrides(args)["rewards.funcs"], [
-            "json_valid", {"name": "reference_match", "args": {"column": "answer", "mode": "equals"}},
-        ])
+    # The shell is the only quoting layer: text is literal, even with a leading quote.
+    def test_strings_are_literal(self):
+        values = options.overrides(cli.parse_args(["sft", "--eos-token", '"<end>', "--lr-scheduler-type", "123"]))
+        self.assertEqual(values["eos_token"], '"<end>')
+        self.assertEqual(values["lr_scheduler_type"], "123")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            cli.parse_args(["sft", "--max-steps", "1.5"])
+
+    # List fields repeat the flag with typed elements; a lone value on a str|list
+    # union stays a string, and None resets a nullable list.
+    def test_repeatable_lists(self):
+        values = options.overrides(cli.parse_args([
+            "dpo", "--loss-type", "sigmoid", "--loss-type", "bco_pair",
+            "--loss-weights", "1.0", "--loss-weights", "0.5", "--label-names", "labels",
+            "--lora-target-modules", "all-linear", "--lora-layers-to-transform", "3",
+            "--lora-modules-to-save", "None",
+        ]))
+        self.assertEqual(values["loss_type"], ["sigmoid", "bco_pair"])
+        self.assertEqual(values["loss_weights"], [1.0, 0.5])
+        self.assertEqual(values["label_names"], ["labels"])
+        self.assertEqual(values["peft.target_modules"], "all-linear")
+        self.assertEqual(values["peft.layers_to_transform"], 3)
+        self.assertEqual(values["peft.modules_to_save"], "None")
+        repeated = options.overrides(cli.parse_args(
+            ["sft", "--lora-layers-to-transform", "3", "--lora-layers-to-transform", "4"]))
+        self.assertEqual(repeated["peft.layers_to_transform"], [3, 4])
+
+    # Fixed tuples take positional tokens on one flag; pairs repeat per tuple.
+    def test_tuple_options(self):
+        values = options.overrides(cli.parse_args(["rloo", "--reward-clip-range", "-1", "1"]))
+        self.assertEqual(values["reward_clip_range"], [-1.0, 1.0])
+        values = options.overrides(cli.parse_args(
+            ["sft", "--lora-layer-replication", "4", "8", "--lora-layer-replication", "2", "3"]))
+        self.assertEqual(values["peft.layer_replication"], [[4, 8], [2, 3]])
+
+    # Tables take KEY VALUE per occurrence; values are typed from their spelling.
+    def test_table_options(self):
+        values = options.overrides(cli.parse_args([
+            "grpo", "--gradient-checkpointing-kwargs", "use_reentrant", "false",
+            "--generation-kwargs", "top_k", "50", "--generation-kwargs", "repetition_penalty", "1.1",
+            "--generation-kwargs", "stop", "text", "--generation-kwargs", "max_tokens", "None",
+            "--lora-rank-pattern", ".*attn.*", "16", "--deepspeed", "ds.json",
+        ]))
+        self.assertEqual(values["gradient_checkpointing_kwargs"], {"use_reentrant": False})
+        self.assertEqual(values["generation_kwargs"],
+                         {"top_k": 50, "repetition_penalty": 1.1, "stop": "text", "max_tokens": None})
+        self.assertEqual(values["peft.rank_pattern"], {".*attn.*": 16})
+        self.assertEqual(values["deepspeed"], "ds.json")
+        values = options.overrides(cli.parse_args(["sft", "--ranges", "loss", "0", "5", "--ranges", "kl", "-1", "2.5"]))
+        self.assertEqual(values["ranges"], {"loss": [0, 5], "kl": [-1, 2.5]})
+
+    # TOML arrays and tables are refused with the flat form named in the error, also
+    # when the old form is the flag's only token or the token count is otherwise wrong.
+    def test_structured_arguments_are_errors(self):
+        for argv, expected in (
+            (["sft", "--lora-target-modules", '["a","b"]'], "repeat the flag"),
+            (["rloo", "--reward-clip-range", "[-1,1]", "1"], "--reward-clip-range LOW HIGH; not a TOML array"),
+            (["rloo", "--reward-clip-range", "[-1, 1]"], "--reward-clip-range LOW HIGH; got 1"),
+            (["rloo", "--reward-clip-range", "-1"], "--reward-clip-range LOW HIGH; got 1"),
+            (["sft", "--lora-layer-replication", "[[4, 8]]"], "--lora-layer-replication START END; got 1"),
+            (["sft", "--lora-layer-replication", "4"], "--lora-layer-replication START END; got 1"),
+            (["rloo", "--reward-clip-range", "x", "1"], "expected float, got 'x'; takes 2 values on one flag"),
+            (["grpo", "--generation-kwargs", "{top_k=50}", "x"], "KEY VALUE"),
+            (["sft", "--gradient-checkpointing-kwargs", "{use_reentrant = false}"],
+             "KEY VALUE, repeated per key, for example --gradient-checkpointing-kwargs top_k 50"),
+            (["sft", "--lora-rank-pattern", '{".*attn.*" = 16}'], "KEY VALUE, repeated per key"),
+            (["grpo", "--generation-kwargs", "top_k"], "--generation-kwargs top_p 0.9; got 1"),
+            (["sft", "--ranges", "{loss=[0,5]}", "0", "5"], "METRIC LOW HIGH"),
+            (["sft", "--ranges", "{loss = [0, 5]}"], "METRIC LOW HIGH, repeated per metric"),
+            (["sft", "--ranges", "loss", "0"], "--ranges eval_loss 0 5; got 2"),
+            (["sft", "--ranges", "loss", "low", "5"], "must be numbers"),
+            (["sft", "--lora-target-modules", "None", "--lora-target-modules", "a"], "cannot be combined"),
+        ):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit):
+                cli.parse_args(argv)
+            self.assertIn(expected, stderr.getvalue())
+
+    # Reward entries come from a flag family: each declaring flag starts an entry, its
+    # modifiers follow it, and the entries keep the supplied order and config shape.
+    def test_reward_flag_family_builds_entries(self):
+        for argv, expected in (
+            (["--reward", "json_valid", "--reward", "org/reward-model"], ["json_valid", "org/reward-model"]),
+            (["--reward-regex", "<answer>(.*?)</answer>", "--reward-group", "1", "--reward-column", "answer"],
+             [{"name": "regex", "args": {"pattern": "<answer>(.*?)</answer>", "group": 1, "column": "answer"}}]),
+            (["--reward-regex", "\\d+"], [{"name": "regex", "args": {"pattern": "\\d+"}}]),
+            (["--reward-match", "answer", "--reward-mode", "equals"],
+             [{"name": "reference_match", "args": {"column": "answer", "mode": "equals"}}]),
+            (["--reward-match", "answer", "--reward-mode", "fuzzy", "--reward-threshold", "0.8"],
+             [{"name": "reference_match", "args": {"column": "answer", "mode": "fuzzy", "threshold": 0.8}}]),
+            (["--reward-phrases", "--reward-required", "hello", "--reward-forbidden", "as an ai",
+              "--reward-forbidden", "it depends"],
+             [{"name": "phrases", "args": {"required": ["hello"], "forbidden": ["as an ai", "it depends"]}}]),
+            (["--reward-json"], [{"name": "json_valid", "args": {}}]),
+            (["--reward-json", "--reward-key", "a", "--reward-key", "b"],
+             [{"name": "json_valid", "args": {"keys": ["a", "b"]}}]),
+            (["--reward-length", "10", "50", "--reward-unit", "words"],
+             [{"name": "length_window", "args": {"low": 10, "high": 50, "unit": "words"}}]),
+            (["--reward-length", "10", "50", "--reward-unit", "tokens", "--reward-tokenizer", "tok"],
+             [{"name": "length_window", "args": {"low": 10, "high": 50, "unit": "tokens", "tokenizer": "tok"}}]),
+            (["--reward-judge", "judge.prompt", "--reward-judge-url", "http://judge/v1", "--reward-judge-model", "m",
+              "--reward-judge-timeout", "5", "--reward-judge-retries", "1", "--reward-judge-concurrency", "2",
+              "--reward-judge-api-key", "JUDGE_KEY", "--reward-judge-max-tokens", "16"],
+             [{"name": "llm_judge", "args": {"rubric_file": "judge.prompt", "url": "http://judge/v1", "model": "m",
+                                             "timeout": 5.0, "retries": 1, "concurrency": 2,
+                                             "api_key": "JUDGE_KEY", "max_tokens": 16}}]),
+            # Two rewards: the modifiers between declaring flags belong to the first.
+            (["--reward-regex", "x", "--reward-weight", "-1.0", "--reward-json", "--reward-key", "k",
+              "--reward", "json_valid"],
+             [{"name": "regex", "args": {"pattern": "x"}, "weight": -1.0},
+              {"name": "json_valid", "args": {"keys": ["k"]}}, "json_valid"]),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(options.overrides(cli.parse_args(["grpo", *argv]))["rewards.funcs"], expected)
+
+    # A weight is recorded only when given, so config supplies the 1.0 default; a
+    # named reward with a weight becomes a table entry without args.
+    def test_reward_weight_default_and_explicit(self):
+        values = options.overrides(cli.parse_args([
+            "rloo", "--reward", "json_valid", "--reward", "think_format_reward", "--reward-weight", "0.5",
+            "--reward-match", "answer", "--reward-mode", "contains", "--reward-weight", "2",
+        ]))["rewards.funcs"]
+        self.assertEqual(values, ["json_valid", {"name": "think_format_reward", "weight": 0.5},
+                                  {"name": "reference_match", "args": {"column": "answer", "mode": "contains"},
+                                   "weight": 2.0}])
+        self.assertNotIn("reward_weights", options.overrides(cli.parse_args(["rloo", "--reward", "json_valid"])))
+
+    # A modifier belongs to the nearest preceding reward flag and must be one it
+    # accepts; required modifiers and the factories' couplings are checked here too.
+    def test_reward_modifier_adjacency_errors(self):
+        for argv, expected in (
+            (["--reward-group", "1"], ["--reward-group must follow the reward it modifies", "--reward-regex"]),
+            (["--reward", "json_valid", "--reward-group", "1"],
+             ["--reward-group does not apply to the reward declared by --reward", "--reward-weight"]),
+            (["--reward-regex", "x", "--reward-mode", "equals"],
+             ["--reward-mode does not apply to the reward declared by --reward-regex",
+              "--reward-group, --reward-column, --reward-weight"]),
+            (["--reward-regex", "x", "--reward-group", "1", "--reward-group", "2"],
+             ["--reward-group is given twice for the reward declared by --reward-regex"]),
+            (["--reward", "json_valid", "--reward-weight", "1", "--reward-weight", "2"],
+             ["--reward-weight is given twice for the reward declared by --reward"]),
+            (["--reward-regex", "x", "--reward-group", "1"], ["--reward-group N and --reward-column COL go together"]),
+            (["--reward-match", "a"], ["--reward-match requires --reward-mode"]),
+            (["--reward-match", "a", "--reward-mode", "fuzzy"], ["--reward-mode fuzzy requires --reward-threshold"]),
+            (["--reward-length", "1", "2"], ["--reward-length requires --reward-unit"]),
+            (["--reward-length", "1", "2", "--reward-unit", "tokens"], ["--reward-unit tokens requires --reward-tokenizer"]),
+            (["--reward-length", "1", "2", "--reward-unit", "words", "--reward-tokenizer", "t"],
+             ["--reward-unit words does not accept it"]),
+            (["--reward-phrases"], ["--reward-phrases needs at least one --reward-required"]),
+            (["--reward-judge", "r.prompt", "--reward-judge-url", "u"],
+             ["--reward-judge requires --reward-judge-model, --reward-judge-timeout, --reward-judge-retries, "
+              "--reward-judge-concurrency", "--reward-judge-api-key"]),
+        ):
+            with self.subTest(argv=argv), self.assertRaises(TrlxError) as caught:
+                options.overrides(cli.parse_args(["grpo", *argv]))
+            for fragment in expected:
+                self.assertIn(fragment, str(caught.exception))
+
+    # Modifier tokens are typed and constrained by argparse, naming the flag; a TOML
+    # table on --reward names the flag form; --reward-weights is not an option.
+    def test_reward_argparse_errors(self):
+        for argv, expected in (
+            (["--reward", '{name="json_valid"}'], "--reward-match answer --reward-mode equals"),
+            (["--reward-mode", "nope"], "invalid choice"),
+            (["--reward-unit", "chars"], "invalid choice"),
+            (["--reward-regex", "x", "--reward-group", "one"], "invalid int value"),
+            (["--reward-length", "1"], "expected 2 arguments"),
+            (["--reward", "json_valid", "--reward-weight", "heavy"], "invalid float value"),
+            (["--reward", "json_valid", "--reward-weights", "1.0"], "unrecognized arguments: --reward-weights"),
+        ):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit):
+                cli.parse_args(["grpo", *argv])
+            self.assertIn(expected, stderr.getvalue())
+        for method in ("grpo", "rloo"):
+            with contextlib.redirect_stdout(io.StringIO()) as stdout, self.assertRaises(SystemExit):
+                cli.parse_args([method, "--help"])
+            option_rows = [line for line in stdout.getvalue().splitlines() if line.startswith("  --")]
+            self.assertFalse([row for row in option_rows if row.startswith("  --reward-weights")])
+            self.assertTrue([row for row in option_rows if row.startswith("  --reward-judge RUBRIC_FILE")])
 
     # Feature-disable switches reject settings that would otherwise be ignored.
     def test_conflicting_lora_and_replay_switches(self):
@@ -159,13 +330,20 @@ class Interface(unittest.TestCase):
         self.assertEqual(args.config, "other.toml")
         self.assertEqual(options.overrides(args)["preflight.rows"], 8)
 
-    # Method discovery respects preceding option values, including a model called sft.
+    # Method discovery respects preceding option values, including a model called sft and the
+    # fixed token counts of KEY VALUE, METRIC LOW HIGH, and tuple options.
     def test_check_accepts_options_before_method(self):
         args = cli.parse_args(["check", "--config", "custom.toml", "--model", "sft",
                                "--learning-rate", "1e-5", "dpo", "--dataset", "data.jsonl"])
         self.assertEqual(args.method, "dpo")
         self.assertEqual(args.config, "custom.toml")
         self.assertEqual(options.overrides(args)["model.path"], "sft")
+        args = cli.parse_args(["check", "--ranges", "loss", "0", "5", "--generation-kwargs", "top_k", "50",
+                               "--lora-layer-replication", "4", "8", "grpo"])
+        self.assertEqual(args.method, "grpo")
+        values = options.overrides(args)
+        self.assertEqual((values["ranges"], values["generation_kwargs"], values["peft.layer_replication"]),
+                         ({"loss": [0, 5]}, {"top_k": 50}, [[4, 8]]))
 
     # Nullable boolean resets are distinct from both disabling and retaining config.
     def test_nullable_boolean_reset(self):

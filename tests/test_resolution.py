@@ -7,6 +7,7 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
+from dataset.progress import Progress
 from trlx import TrlxError, cli, config, init_cmd, launch, options, preflight, train
 from trlx.hardware import Hardware
 
@@ -94,7 +95,7 @@ class Resolution(unittest.TestCase):
     def test_random_eval_split_rejects_incompatible_modes_and_types(self):
         for extra in (["--no-split"], ["--no-split", "--dataset-eval", "eval.jsonl"],
                       ["--synthetic-dataset-eval"]):
-            with self.subTest(extra=extra), self.assertRaisesRegex(TrlxError, "percentage split"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(TrlxError, "--shuffle-eval-data requires splitting one dataset"):
                 self.load(extra=["--shuffle-eval-data", *extra])
         self.source["dataset"]["shuffle_eval_data"] = "yes"
         with self.assertRaisesRegex(TrlxError, "shuffle_eval_data must be bool"):
@@ -125,7 +126,7 @@ class Resolution(unittest.TestCase):
     def test_include_reasoning_rejects_incompatible_settings(self):
         for extra, message in (
             (["--synthetic-dataset-eval"], "cannot be combined"),
-            (["--dataset-kwargs", '{skip_prepare_dataset = true}'], "raw messages"),
+            (["--dataset-kwargs", "skip_prepare_dataset", "true"], "raw messages"),
         ):
             with self.subTest(extra=extra), self.assertRaisesRegex(TrlxError, message):
                 self.load(extra=["--include-reasoning", *extra])
@@ -189,7 +190,7 @@ class Resolution(unittest.TestCase):
     def test_reasoning_only_restrictions_and_types(self):
         for extra, message in (
             (["--synthetic-dataset-eval"], "cannot be combined"),
-            (["--dataset-kwargs", '{skip_prepare_dataset = true}'], "raw messages"),
+            (["--dataset-kwargs", "skip_prepare_dataset", "true"], "raw messages"),
         ):
             with self.subTest(extra=extra), self.assertRaisesRegex(TrlxError, message):
                 self.load(extra=["--reasoning-only-loss", *extra])
@@ -250,6 +251,86 @@ class Resolution(unittest.TestCase):
         self.assertNotIn("peft", cfg.document)
         self.assertIn("peft", self.source)
 
+    # KEY VALUE options merge over the configured table for one run: typed values
+    # land beside untouched keys, None deletes, and the snapshot carries the result.
+    def test_table_overrides_merge_over_configured_table(self):
+        self.source["gradient_checkpointing_kwargs"] = {"use_reentrant": True, "retired": 1, "kept": "yes"}
+        cfg = self.load(extra=[
+            "--gradient-checkpointing-kwargs", "use_reentrant", "false",
+            "--gradient-checkpointing-kwargs", "retired", "None",
+            "--gradient-checkpointing-kwargs", "count", "1",
+            "--gradient-checkpointing-kwargs", "ratio", "1.5",
+            "--gradient-checkpointing-kwargs", "label", "text",
+        ])
+        expected = {"use_reentrant": False, "kept": "yes", "count": 1, "ratio": 1.5, "label": "text"}
+        self.assertEqual(cfg.args.gradient_checkpointing_kwargs, expected)
+        self.assertEqual(self.source["gradient_checkpointing_kwargs"],
+                         {"use_reentrant": True, "retired": 1, "kept": "yes"})
+        snapshot = self.snapshot(cfg)
+        self.assertEqual(snapshot["gradient_checkpointing_kwargs"], expected)
+        with patch.object(config, "_read_toml", return_value=snapshot):
+            worker = config.load("snapshot", "sft", resolved=True)
+        self.assertEqual(worker.args.gradient_checkpointing_kwargs, expected)
+        # A configured scalar cannot be merged over; the error names the key.
+        self.source["gradient_checkpointing_kwargs"] = "path.json"
+        with self.assertRaisesRegex(TrlxError, "not a table"):
+            self.load(extra=["--gradient-checkpointing-kwargs", "use_reentrant", "false"])
+
+    # --ranges METRIC LOW HIGH merges by metric over the method's [ranges] table.
+    def test_ranges_merge_by_metric(self):
+        cfg = self.load(extra=["--ranges", "loss", "-1", "7", "--ranges", "custom/metric", "0", "1"])
+        configured = self.source["methods"]["sft"]["ranges"]
+        self.assertEqual(cfg.ranges["loss"], (-1.0, 7.0))
+        self.assertEqual(cfg.ranges["custom/metric"], (0.0, 1.0))
+        for metric in set(configured) - {"loss"}:
+            self.assertEqual(cfg.ranges[metric], tuple(float(b) for b in configured[metric]))
+        self.assertEqual(configured["loss"], [0, 5])
+
+    # Fixed tuples arrive as arrays (TOML has no tuple) and reach TRL as tuples.
+    def test_tuple_option_reaches_trainer_config(self):
+        cfg = self.load("rloo", extra=["--reward", "json_valid", "--reward-clip-range", "-1", "1"])
+        self.assertEqual(cfg.args.reward_clip_range, (-1.0, 1.0))
+        snapshot = self.snapshot(cfg)
+        self.assertEqual(snapshot["reward_clip_range"], [-1.0, 1.0])
+        with patch.object(config, "_read_toml", return_value=snapshot):
+            worker = config.load("snapshot", "rloo", resolved=True)
+        self.assertEqual(worker.args.reward_clip_range, (-1.0, 1.0))
+
+    # TRL's reward_weights is derived from the entries' weights (1.0 when omitted), on
+    # the supervisor and again on the worker from the snapshot; it is never a key.
+    def test_reward_weights_are_derived_from_entries(self):
+        cfg = self.load("grpo", extra=["--reward", "json_valid", "--reward-regex", "x", "--reward-weight", "-1",
+                                       "--reward-match", "answer", "--reward-mode", "equals", "--reward-weight", "0.5"])
+        self.assertEqual(cfg.args.reward_weights, [1.0, -1.0, 0.5])
+        self.assertEqual([entry.weight for entry in cfg.rewards], [1.0, -1.0, 0.5])
+        self.assertEqual([entry.args for entry in cfg.rewards],
+                         [None, {"pattern": "x"}, {"column": "answer", "mode": "equals"}])
+        snapshot = self.snapshot(cfg)
+        self.assertNotIn("reward_weights", snapshot)
+        self.assertEqual(snapshot["rewards"]["funcs"], [
+            "json_valid", {"name": "regex", "args": {"pattern": "x"}, "weight": -1.0},
+            {"name": "reference_match", "args": {"column": "answer", "mode": "equals"}, "weight": 0.5}])
+        with patch.object(config, "_read_toml", return_value=snapshot):
+            worker = config.load("snapshot", "grpo", resolved=True)
+        self.assertEqual(worker.args.reward_weights, [1.0, -1.0, 0.5])
+        self.assertEqual(worker.rewards, cfg.rewards)
+
+    # A judge declared by flags carries its rubric like a configured table entry: the
+    # text is read relative to the config and the snapshot points at the run's copy.
+    def test_reward_judge_flags_carry_the_rubric(self):
+        argv = ["--reward-judge", "judge.prompt", "--reward-judge-url", "http://judge/v1", "--reward-judge-model", "m",
+                "--reward-judge-timeout", "5", "--reward-judge-retries", "1", "--reward-judge-concurrency", "2"]
+        with patch.object(config, "_read_prompt", return_value="Score the answer.") as read:
+            cfg = self.load("grpo", extra=argv)
+        read.assert_called_once_with("run.toml", "judge.prompt", allowed=None)
+        self.assertEqual(cfg.rewards[0].rubric_text, "Score the answer.")
+        self.assertEqual(cfg.rewards[0].args["timeout"], 5.0)
+        self.assertEqual(cfg.prompts, {"reward_0": "Score the answer."})
+        with patch.object(train, "write_many_text") as write_prompts:
+            snapshot = self.snapshot(cfg)
+        write_prompts.assert_called_once()
+        self.assertEqual(snapshot["rewards"]["funcs"][0]["args"]["rubric_file"], "prompts/reward-0.prompt")
+
     # Nullable overrides survive the TOML snapshot and are decoded by each consumer.
     def test_nullable_lora_and_boolean_round_trip(self):
         cfg = self.load(extra=["--lora-target-modules", "None", "--tf32", "None"])
@@ -308,12 +389,12 @@ class Resolution(unittest.TestCase):
             with self.subTest(flag=flag):
                 args = cli.parse_args(["sft", "--split", flag, "data.jsonl"])
                 with patch.object(config, "_read_toml", return_value=self.source):
-                    with self.assertRaisesRegex(TrlxError, f"--split conflicts with {flag}; remove --split"):
+                    with self.assertRaisesRegex(TrlxError, f"--split conflicts with {flag};.*remove --split"):
                         config.load(args.config, "sft", overrides=options.overrides(args))
 
     # Mode inference must not silently discard explicit evaluation settings.
     def test_implied_no_split_rejects_incompatible_explicit_settings(self):
-        for extra, message in ((["--shuffle-eval-data"], "percentage split"),
+        for extra, message in ((["--shuffle-eval-data"], "--shuffle-eval-data requires splitting one dataset"),
                                (["--eval-fraction", "0.2"], "conflicts"),
                                (["--synthetic-dataset-eval"], "synthetic-dataset-eval conflicts")):
             with self.subTest(extra=extra), self.assertRaisesRegex(TrlxError, message):
@@ -389,12 +470,16 @@ class Resolution(unittest.TestCase):
                 config.load("snapshot", "sft", resolved=True, overrides={"learning_rate": 0.5})
 
     # Actual worker entry consumes the snapshot, not the original settings file.
+    # The launcher always attaches progress; the supervisor control pipe is mocked
+    # because no supervisor process exists here.
     def test_worker_entry_uses_snapshot(self):
         snapshot = self.snapshot(self.load(extra=["--learning-rate", "0.001"]))
         args = types.SimpleNamespace(command="sft", config="memory-run/config.toml", _rank=0,
-                                     _strategy="single", overrides={})
+                                     _strategy="single", overrides={},
+                                     progress=Progress("trlx sft rank 0", emit=lambda line: None))
         trainer = Mock()
         with patch.object(config, "_read_toml", return_value=snapshot) as read, \
+             patch.object(train.worker_control, "Control"), \
              patch.object(train, "_attach_logging"), \
              patch.object(train.model_mod, "load_model"), \
              patch.object(train.model_mod, "load_processor"), \

@@ -246,12 +246,85 @@ class Rendering(unittest.TestCase):
             with self.subTest(method=method, hidden=hidden):
                 self.assertNotIn(hidden, review.render(configuration(method, values)))
 
-    # Named rewards use the append action's bare-name spelling, not a quoted TOML string.
+    # Tuples render as positional tokens and literal text stays literal, through the real parser.
+    def test_tuple_and_literal_text_round_trip(self):
+        cfg = configuration("rloo", {"reward_clip_range": [-1, 1]})
+        fragment = next(line for line in arguments(review.render(cfg)) if line.startswith("--reward-clip-range "))
+        self.assertEqual(fragment, "--reward-clip-range -1 1")
+        parsed = cli.parse_args(["rloo", *shlex.split(fragment)])
+        self.assertEqual(options.overrides(parsed)["reward_clip_range"], [-1.0, 1.0])
+        token = '"starts with a quote'
+        output = review.render(configuration(extra={"eos_token": token}))
+        fragment = next(line for line in arguments(output) if line.startswith("--eos-token "))
+        self.assertEqual(fragment, "--eos-token " + shlex.quote(token))
+        parsed = cli.parse_args(["sft", *shlex.split(fragment)])
+        self.assertEqual(options.overrides(parsed)["eos_token"], token)
+
+    # Every CLI shape renders its flat syntax; values without a spelling become comments.
+    def test_argument_renders_each_shape(self):
+        settings = {setting.key: setting for setting in options.settings("rloo")}
+        self.assertEqual(review._argument(settings["peft.target_modules"], ["q_proj", "k_proj"]),
+                         "--lora-target-modules q_proj --lora-target-modules k_proj")
+        self.assertEqual(review._argument(settings["peft.target_modules"], "all-linear"),
+                         "--lora-target-modules all-linear")
+        self.assertEqual(review._argument(settings["peft.target_modules"], None), "--lora-target-modules None")
+        self.assertEqual(review._argument(settings["peft.layer_replication"], [[4, 8], [2, 3]]),
+                         "--lora-layer-replication 4 8 --lora-layer-replication 2 3")
+        self.assertEqual(review._argument(settings["reward_clip_range"], [-1.0, 1.0]), "--reward-clip-range -1.0 1.0")
+        self.assertIsNone(review._argument(settings["reward_clip_range"], None))
+        self.assertEqual(review._argument(settings["generation_kwargs"], {"top_k": 50, "temperature": 0.4, "flag": True,
+                                                                        "stop": "a b"}),
+                         "--generation-kwargs top_k 50 --generation-kwargs temperature 0.4 "
+                         "--generation-kwargs flag true --generation-kwargs stop 'a b'")
+        self.assertIsNone(review._argument(settings["generation_kwargs"], {"nested": {"a": 1}}))
+        self.assertIsNone(review._argument(settings["generation_kwargs"], {}))
+        self.assertIsNone(review._argument(settings["generation_kwargs"], None))
+        self.assertEqual(review._argument(settings["ranges"], {"loss": [0.0, 5.0], "a/b": [-1.0, 2.5]}),
+                         "--ranges loss 0.0 5.0 --ranges a/b -1.0 2.5")
+        eos_token = next(setting for setting in options.settings("sft") if setting.key == "eos_token")
+        self.assertEqual(review._argument(eos_token, '"x'), "--eos-token '\"x'")
+        self.assertEqual(review._argument(settings["deepspeed"], "ds.json"), "--deepspeed ds.json")
+        self.assertIsNone(review._argument(settings["deepspeed"], {"zero_optimization": {"stage": 2}}))
+        for key, fragment in (("peft.target_modules", "--lora-target-modules q_proj --lora-target-modules k_proj"),
+                              ("generation_kwargs", "--generation-kwargs top_k 50 --generation-kwargs stop 'a b'"),
+                              ("ranges", "--ranges loss 0.0 5.0 --ranges a/b -1.0 2.5")):
+            parsed = options.overrides(cli.parse_args(["rloo", *shlex.split(fragment)]))
+            self.assertIn(key, parsed)
+
+    # Named rewards render as --reward NAME, the bare-name spelling of the flag family.
     def test_reward_names_round_trip(self):
         output = review.render(configuration("grpo"))
         fragment = next(line for line in arguments(output) if line.startswith("--reward "))
         parsed = cli.parse_args(["grpo", *shlex.split(fragment)])
         self.assertEqual(options.overrides(parsed)["rewards.funcs"], ["json_valid"])
+
+    # Factory entries render in the reward flag family, one row per entry, and the
+    # rows together parse back to the configured entries; a trl.rewards factory with
+    # arguments has no CLI form and is shown as a comment.
+    def test_reward_entries_round_trip_in_flag_syntax(self):
+        funcs = [
+            {"name": "regex", "args": {"pattern": "<answer>(.*?)</answer>", "group": 1, "column": "answer"},
+             "weight": -1.0},
+            {"name": "phrases", "args": {"forbidden": ["as an ai", "it depends"]}},
+            {"name": "think_format_reward", "weight": 2.0},
+            {"name": "get_soft_overlong_punishment", "args": {"max_completion_len": 10, "soft_punish_cache": 2}},
+        ]
+        output = review.render(configuration("grpo", {"rewards": {"funcs": funcs}}), width=200)
+        fragments = [line for line in arguments(output) if line.startswith("--reward")]
+        self.assertEqual(fragments, [
+            "--reward-regex '<answer>(.*?)</answer>' --reward-group 1 --reward-column answer --reward-weight -1.0",
+            "--reward-phrases --reward-forbidden 'as an ai' --reward-forbidden 'it depends'",
+            "--reward think_format_reward --reward-weight 2.0",
+        ])
+        self.assertIn("--reward: {'name': 'get_soft_overlong_punishment'", output)
+        parsed = cli.parse_args(["grpo", *shlex.split(" ".join(fragments))])
+        self.assertEqual(options.overrides(parsed)["rewards.funcs"], funcs[:3])
+        settings = {setting.key: setting for setting in options.settings("grpo")}
+        self.assertEqual(review._argument(settings["rewards.funcs"], {"name": "length_window", "args": {
+            "low": 10, "high": 50, "unit": "tokens", "tokenizer": "tok"}}),
+            "--reward-length 10 50 --reward-unit tokens --reward-tokenizer tok")
+        self.assertEqual(review._argument(settings["rewards.funcs"], {"name": "json_valid", "args": {}}), "--reward-json")
+        self.assertIsNone(review._argument(settings["rewards.funcs"], {"name": "regex", "args": {"nope": 1}}))
 
 
 class AssessmentRendering(unittest.TestCase):

@@ -384,7 +384,8 @@ class OutputPublication(unittest.TestCase):
         folder, = self.root.glob(".*.stage-*")
         self.assertEqual((folder / "previous" / "old").read_text(), "old")
 
-    # A second failure during scratch cleanup cannot hide a partial split's primary failure.
+    # A second failure during scratch cleanup cannot hide a partial split's primary failure:
+    # the primary message stays intact and the cleanup failure travels as an exception note.
     def test_split_cleanup_preserves_primary_failure_and_completed_paths(self):
         first, second = self.existing("first.jsonl"), self.existing("second.jsonl")
         actual = io._publish_prepared
@@ -402,7 +403,10 @@ class OutputPublication(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("second installation failed", message)
         self.assertIn("completed destinations: " + str(first), message)
-        self.assertIn("cleanup denied", message)
+        self.assertNotIn("cleanup denied", message)
+        notes = getattr(caught.exception, "__notes__", [])
+        self.assertTrue(any("cleanup denied" in note and "completed destinations: " + str(first) in note
+                            for note in notes), notes)
 
     # Alias-inspection failures are filesystem input errors, even before any serialization.
     def test_split_alias_inspection_failure_is_contextual(self):

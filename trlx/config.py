@@ -51,6 +51,11 @@ BASELINE_FIELDS = {"eval_on_start"}
 # operator config.
 VLLM_FORCED = {"use_vllm": True, "vllm_mode": "server"}
 
+# TRL's reward_weights is derived from the [rewards].funcs entries' weight
+# keys (--reward-weight), one source of truth for which weight belongs to
+# which reward; an operator value is rejected, the same pattern as VLLM_FORCED.
+REWARD_DERIVED = frozenset({"reward_weights"})
+
 # The replay KL term needs the training model's logits, and TRL's default
 # SFT loss ("chunked_nll") never materialises them (SPEC 5). So [replay] with
 # kl_coef > 0 forces the one loss type that does, and an operator value is
@@ -115,12 +120,15 @@ class PreflightSpec:
 
 
 # One [rewards].funcs entry. `spec` is the string form (bare name, model path,
-# or module:function); `args` is set only for the {name, args} table form.
+# or module:function); `args` is set only for a table entry carrying args.
+# `weight` is this reward's factor in TRL's reward_weights (1.0 unless the
+# table entry's weight key says otherwise); it is not a factory argument.
 @dataclasses.dataclass(frozen=True)
 class RewardEntry:
     spec: str
     args: dict | None
     rubric_text: str | None = None
+    weight: float = 1.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -206,8 +214,8 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
                 "model": "Supply --model MODEL --dtype DTYPE (for example float32), or add [model] with path and dtype.",
                 "dataset": "For one file, use --dataset FILE --split --eval-fraction FRACTION (0 < FRACTION < 1). "
                            "For already-separated data, use --dataset-train TRAIN and optionally --dataset-eval EVAL.",
-                "ranges": "Supply --ranges '{loss=[0,5]}' (example bounds; choose bounds for your metrics), "
-                          "or add the metric bounds in a [ranges] table.",
+                "ranges": "Supply --ranges loss 0 5 (example bounds; choose bounds for your metrics; repeat "
+                          "--ranges METRIC LOW HIGH per metric), or add the metric bounds in a [ranges] table.",
             }[required])
     if "verify" in blocks:
         _verify(path, blocks["verify"])
@@ -235,9 +243,11 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
         raise TrlxError(f"{path}: synthetic_dataset_eval is supported only for sft with CPT text data. "
                         "Use trlx sft for this feature, or disable synthetic_dataset_eval in [dataset] "
                         "and provide evaluation data supported by the selected method.")
-    # Parsed before the TRL config: the KL term decides a forced field there.
+    # Parsed before the TRL config: the KL term decides a forced field there,
+    # and the reward entries' weights become its reward_weights.
     replay = _replay(path, blocks["replay"]) if "replay" in blocks else None
-    args = _build_args(path, method, top, dataset.eval_enabled, fsdp, replay)
+    reward_entries = _rewards(path, blocks["rewards"]) if "rewards" in blocks else None
+    args = _build_args(path, method, top, dataset.eval_enabled, fsdp, replay, reward_entries)
     if dataset.include_reasoning and (args.dataset_kwargs or {}).get("skip_prepare_dataset"):
         raise TrlxError(f"{path}: include_reasoning requires preparation of raw messages rows. "
                         "Set skip_prepare_dataset = false in dataset_kwargs so trlx can insert reasoning "
@@ -255,7 +265,6 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
             raise TrlxError(f"{path}: --synthetic-dataset-eval requires preparation of raw CPT text rows. "
                             "Set skip_prepare_dataset = false in dataset_kwargs and supply rows with a text column.")
     assessment = _assessment(path, blocks["assessment"], method_name) if "assessment" in blocks else None
-    reward_entries = _rewards(path, blocks["rewards"]) if "rewards" in blocks else None
     prompt_texts = _prompts(path, blocks.get("prompts", {}), dataset, assessment)
     if assessment is not None:
         assessment = dataclasses.replace(assessment, prompts={
@@ -466,6 +475,24 @@ def _apply_overrides(doc, overrides, path):
                 raise TrlxError(f"{path}: cannot override '{dotted}': parent is not a table")
         if value is None and dotted in ("peft", "replay"):
             table.pop(parts[-1], None)
+        elif isinstance(value, dict):
+            # KEY VALUE options and --ranges merge over the configured table for
+            # this run, key by key; a None value deletes its key. Lists replace.
+            # A configured "None" (null table) is an empty starting table.
+            current = table.get(parts[-1])
+            if current in (None, "None"):
+                current = {}
+            elif not isinstance(current, dict):
+                raise TrlxError(f"{path}: --{parts[-1].replace('_', '-')} KEY VALUE merges over '{dotted}', "
+                                f"but its configured value {current!r} is not a table; change the config entry "
+                                "to a table or remove it.")
+            merged = dict(current)
+            for name, item in value.items():
+                if item is None:
+                    merged.pop(name, None)
+                else:
+                    merged[name] = item
+            table[parts[-1]] = merged
         else:
             table[parts[-1]] = value
     # Changing split mode explicitly replaces its incompatible source keys.
@@ -571,7 +598,9 @@ def admits_none(hint):
 # Order matters: the "None" rule and rejections run on the raw keys, trlx's
 # defaults are filled in, then the dataclass's own __post_init__ validates.
 # `replay` is the parsed [replay] block or None; its KL term forces a field.
-def _build_args(path, method, top, eval_enabled, fsdp, replay):
+# `rewards` is the parsed [rewards].funcs list (methods with a rewards block)
+# or None; its entries' weights become reward_weights.
+def _build_args(path, method, top, eval_enabled, fsdp, replay, rewards):
     cls = method.config_cls
     fields = {f.name: f for f in dataclasses.fields(cls)}
     hints = typing.get_type_hints(cls)
@@ -593,6 +622,11 @@ def _build_args(path, method, top, eval_enabled, fsdp, replay):
         if key in VLLM_FORCED and "rewards" in method.blocks:
             raise TrlxError(f"{path}: '{key}' is not accepted at top level; {method.name} always uses the TRL vLLM server. "
                             f"Remove '{key}' from the config and use --vllm-server-base-url to select the TRL server.")
+        if key in REWARD_DERIVED and "rewards" in method.blocks:
+            raise TrlxError(f"{path}: '{key}' is not accepted at top level; trlx derives it from each reward's weight. "
+                            f"Remove '{key}' and give the weight with the reward: --reward-weight W after the reward's "
+                            "flag on the CLI, or a weight key on the [rewards].funcs table entry "
+                            "({name = \"...\", args = {...}, weight = W}).")
         if key in REPLAY_KL_FORCED and kl_forced:
             raise TrlxError(
                 f"{path}: '{key}' is not accepted at top level when [replay].kl_coef > 0; the KL term needs "
@@ -610,7 +644,10 @@ def _build_args(path, method, top, eval_enabled, fsdp, replay):
             if not admits_none(hints[key]):
                 raise TrlxError(f"{path}: '{key}' does not accept \"None\" (type {_type_name(hints[key])})")
             value = None
-        elif not _matches(value, hints[key]):
+        # TOML and the CLI have no tuple; a fixed-length array stands in for a
+        # tuple-typed field (reward_clip_range) and is handed to TRL as a tuple.
+        value = _tuple_value(path, key, value, hints[key])
+        if value is not None and not _matches(value, hints[key]):
             # Even malformed credential values stay out of operator diagnostics.
             detail = "" if key in ("hub_token", "push_to_hub_token") else f" {value!r}"
             raise TrlxError(
@@ -638,6 +675,8 @@ def _build_args(path, method, top, eval_enabled, fsdp, replay):
         kwargs["fsdp"] = fsdp
     if "rewards" in method.blocks:
         kwargs.update(VLLM_FORCED)
+        # One weight per entry, in entry order: TRL pairs reward_weights with reward_funcs by position.
+        kwargs["reward_weights"] = [entry.weight for entry in rewards]
     if kl_forced:
         kwargs.update(REPLAY_KL_FORCED)
     # Resolve save defaults before the dataclass validates coupled save/eval settings.
@@ -702,6 +741,22 @@ def _matches(value, hint):
     if isinstance(value, bool):
         return bool in accepted
     return isinstance(value, tuple(accepted))
+
+
+# A list for a field typed as a fixed tuple (and not also as a list) becomes
+# that tuple; the wrong length is an error naming the key. Other values pass through.
+def _tuple_value(path, key, value, hint):
+    if not isinstance(value, list):
+        return value
+    alternatives = typing.get_args(hint) if typing.get_origin(hint) in (typing.Union, types.UnionType) else (hint,)
+    fixed = [item for item in alternatives
+             if typing.get_origin(item) is tuple and Ellipsis not in typing.get_args(item)]
+    if not fixed or list in accepted_types(hint):
+        return value
+    size = len(typing.get_args(fixed[0]))
+    if len(value) != size:
+        raise TrlxError(f"{path}: '{key}' needs exactly {size} values, got {len(value)}: {value!r}")
+    return tuple(value)
 
 
 # Short spelling of a type hint for error messages: "float", "int | None".
@@ -884,9 +939,12 @@ def _preflight(path, table):
     return PreflightSpec(float(value), rows)
 
 
-# Shape check only: each entry is a string or a {name, args} table. What a
-# string means (built-in, trl.rewards, model path, module:function) is
-# resolved by rewards.py, which can report it against the real registries.
+# Shape check only: each entry is a string or a {name, args, weight} table,
+# args and weight optional. A table without args is a named reward with a
+# weight (--reward NAME --reward-weight W): args stays None so a trl.rewards
+# function is not mistaken for a factory. What a string means (built-in,
+# trl.rewards, model path, module:function) is resolved by rewards.py, which
+# can report it against the real registries.
 def _rewards(path, table):
     _check_keys(path, "[rewards]", table, ("funcs",))
     if "funcs" not in table:
@@ -902,12 +960,14 @@ def _rewards(path, table):
             entries.append(RewardEntry(entry, None))
         elif isinstance(entry, dict):
             where = f"[rewards].funcs[{i}]"
-            _check_keys(path, where, entry, ("name", "args"))
+            _check_keys(path, where, entry, ("name", "args", "weight"))
             name = _require(path, where, entry, "name", str)
-            args = _require(path, where, entry, "args", dict)
-            entries.append(RewardEntry(name, args))
+            args = _require(path, where, entry, "args", dict) if "args" in entry else None
+            weight = float(_require(path, where, entry, "weight", (int, float))) if "weight" in entry else 1.0
+            entries.append(RewardEntry(name, args, weight=weight))
         else:
-            raise TrlxError(f"{path}: [rewards].funcs[{i}] must be a string or {{name, args}}, got {type(entry).__name__}")
+            raise TrlxError(f"{path}: [rewards].funcs[{i}] must be a string or {{name, args, weight}}, "
+                            f"got {type(entry).__name__}")
     return entries
 
 
@@ -1004,7 +1064,8 @@ def _assessment(path, table, method):
             name = judge["api_key"]
             key = os.environ.get(name) if name is not None else None
             if name is not None and not key:
-                raise TrlxError(f"{path}: [assessment.judge].api_key names an environment variable that is unset or empty. "
+                # The name is operator configuration, not the credential, so it is safe to print.
+                raise TrlxError(f"{path}: [assessment.judge].api_key environment variable {name} is not set or is empty. "
                                 "Set that variable in the environment or working-directory .env file. "
                                 "--quality-judge-api-key takes its name, not the credential; use None for an unauthenticated endpoint.")
             try:

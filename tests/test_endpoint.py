@@ -49,9 +49,9 @@ class EndpointErrors(EndpointTest):
     # Direct reward arguments reach the same integer contract as CLI-parsed options.
     def test_retries_and_concurrency_require_integers(self):
         for value in (None, "1", 1.5, True, -1, []):
-            with self.subTest(value=value), self.assertRaisesRegex(DatasetError, "retries must be an integer"):
+            with self.subTest(value=value), self.assertRaisesRegex(DatasetError, r"retries .*must be an integer"):
                 self.endpoint(retries=value)
-            with self.subTest(value=value), self.assertRaisesRegex(DatasetError, "concurrency must be an integer"):
+            with self.subTest(value=value), self.assertRaisesRegex(DatasetError, r"concurrency .*must be an integer"):
                 self.endpoint().complete_many_full([], value)
 
     # Header validation errors must not reveal the API key.

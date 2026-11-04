@@ -86,15 +86,15 @@ class AssessmentConfiguration(unittest.TestCase):
             assessment(typo=1)
         with self.assertRaisesRegex(TrlxError, "typo"):
             assessment(judge=judge(typo=1))
-        with self.assertRaisesRegex(TrlxError, "must be a table"):
+        with self.assertRaisesRegex(TrlxError, r"\[assessment\] must be a TOML table"):
             configuration(extra={"assessment": []})
-        with self.assertRaisesRegex(TrlxError, "must be a table"):
+        with self.assertRaisesRegex(TrlxError, r"\[assessment.judge\] must be a table"):
             assessment(judge="None")
 
     # Enabled quality needs explicit suitable data and a supported built-in preset.
     def test_presets_and_method_restrictions(self):
         for values in ({}, {"quality_preset": "qa"}, {"quality_dataset": "quality.jsonl"}):
-            with self.subTest(values=values), self.assertRaisesRegex(TrlxError, "quality_preset and quality_dataset"):
+            with self.subTest(values=values), self.assertRaisesRegex(TrlxError, "requires both --quality-preset PRESET and --quality-dataset FILE"):
                 assessment(quality_checks=True, **values)
         with self.assertRaisesRegex(TrlxError, "quality_preset"):
             assessment(quality_preset="bespoke")
@@ -131,9 +131,9 @@ class AssessmentConfiguration(unittest.TestCase):
     # Credentials remain environment references; parsing checks the connection but sends no requests.
     def test_judge_endpoint_and_secret_validation(self):
         enabled = dict(quality_checks=True, quality_preset="writing", quality_dataset="quality.jsonl")
-        with self.assertRaisesRegex(TrlxError, "endpoint URL and model"):
+        with self.assertRaisesRegex(TrlxError, "judge endpoint URL and served model name"):
             assessment(**enabled)
-        with self.assertRaisesRegex(TrlxError, "endpoint URL and model"):
+        with self.assertRaisesRegex(TrlxError, "judge endpoint URL and served model name"):
             assessment(**enabled, judge=judge(model=None))
         with self.assertRaisesRegex(TrlxError, "endpoint URL"):
             assessment(**enabled, judge=judge(url="file:///secret"))

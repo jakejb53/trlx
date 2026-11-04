@@ -36,7 +36,7 @@ _GENERATION = frozenset("""
 """.split())
 _POLICY = frozenset("""
     num_generations num_generations_eval generation_batch_size steps_per_generation
-    beta num_iterations epsilon epsilon_high reward_weights mask_truncated_completions
+    beta num_iterations epsilon epsilon_high mask_truncated_completions
     disable_dropout sync_ref_model shuffle_dataset
 """.split())
 _METHOD = {
@@ -285,27 +285,103 @@ def _contains_none(value):
     return value is None
 
 
-# Render one valid override fragment; None is legal only for nullable CLI types.
-def _argument(setting, value):
-    if value is None:
-        return f"{setting.flag} None" if config.admits_none(setting.hint) else None
-    non_null = [item for item in options._alternatives(setting.hint) if item is not type(None)]
-    if isinstance(value, bool) and non_null == [bool]:
-        return setting.flag if value else "--no-" + setting.flag[2:]
-    if _contains_none(value):
-        return None
+# One shell token for a scalar in the flat CLI grammar: text is literal, numbers
+# and booleans use their CLI spelling. Nested values have no token (None).
+def _token(value):
     if isinstance(value, enum.Enum):
         value = value.value
     if isinstance(value, str):
-        # A TOML string also protects union fields such as str|list from parsing
-        # literal text (e.g. "123" or "None") as a different value.
-        alternatives = options._alternatives(setting.hint)
-        simple = all(item in (str, type(None)) or isinstance(item, type) and issubclass(item, enum.Enum)
-                     for item in alternatives)
-        raw = value if setting.key == "rewards.funcs" or simple and not value.startswith('"') and value != "None" else toml_write.format_value(value)
+        return shlex.quote(value)
+    if isinstance(value, (bool, int, float)):
+        return toml_write.format_value(value)
+    return None
+
+
+# Join one flag occurrence per group of tokens; any inexpressible token voids the fragment.
+def _occurrences(flag, groups):
+    fragments = []
+    for tokens in groups:
+        if not tokens or any(token is None for token in tokens):
+            return None
+        fragments.append(f"{flag} {' '.join(tokens)}")
+    return " ".join(fragments) if fragments else None
+
+
+# One [rewards].funcs entry in the reward flag family (options.REWARD_FLAGS):
+# --reward NAME for a bare string; for a table, the built-in's declaring flag
+# with its positional args, then one modifier occurrence per args value, then
+# --reward-weight when the entry carries a weight. An args key with no
+# modifier (a trl.rewards factory's arguments) has no CLI form: None.
+def _reward_fragment(entry):
+    if isinstance(entry, str):
+        return f"--reward {shlex.quote(entry)}"
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+        return None
+    args, weight = dict(entry.get("args") or {}), entry.get("weight")
+    kind = options.REWARD_BY_NAME.get(entry["name"])
+    if kind is None:
+        if entry.get("args") is not None:
+            return None
+        pieces = [f"--reward {shlex.quote(entry['name'])}"]
     else:
-        raw = toml_write.format_value(value)
-    return f"{setting.flag} {shlex.quote(raw)}"
+        tokens = [_token(args.pop(key, None)) for key in kind.positional]
+        if any(token is None for token in tokens):
+            return None
+        pieces = [" ".join([kind.flag, *tokens])]
+        for flag, key in kind.modifiers.items():
+            if key not in args:
+                continue
+            value = args.pop(key)
+            if flag in kind.repeatable and not isinstance(value, list):
+                return None
+            for item in value if flag in kind.repeatable else [value]:
+                token = _token(item)
+                if token is None:
+                    return None
+                pieces.append(f"{flag} {token}")
+        if args:
+            return None
+    if weight is not None:
+        token = _token(weight)
+        if token is None:
+            return None
+        pieces.append(f"{options.WEIGHT_FLAG} {token}")
+    return " ".join(pieces)
+
+
+# Render one valid override fragment in the flat CLI grammar (options.shape):
+# repeated flags for lists, positional tokens for tuples, KEY VALUE per key for
+# tables, METRIC LOW HIGH per metric for ranges, literal text for strings. None
+# is legal only where a lone None token is accepted (scalars and lists); tables,
+# tuples, nested values, and empty collections have no spelling and return None
+# so the caller shows them as comments.
+def _argument(setting, value):
+    kind = setting.shape
+    if value is None:
+        return f"{setting.flag} None" if kind in ("scalar", "list", "bool") and config.admits_none(setting.hint) else None
+    if isinstance(value, bool) and kind == "bool":
+        return setting.flag if value else "--no-" + setting.flag[2:]
+    if _contains_none(value):
+        return None
+    if kind == "rewards":
+        return _reward_fragment(value)
+    if kind == "list":
+        items = value if isinstance(value, list) else [value]
+        return _occurrences(setting.flag, [[_token(item)] for item in items])
+    if kind == "pairs":
+        return _occurrences(setting.flag, [[_token(item) for item in pair] for pair in value]) \
+            if isinstance(value, list) and all(isinstance(pair, list) for pair in value) else None
+    if kind == "tuple":
+        return _occurrences(setting.flag, [[_token(item) for item in value]]) if isinstance(value, list) else None
+    if kind == "table":
+        return _occurrences(setting.flag, [[shlex.quote(name), _token(item)] for name, item in value.items()]) \
+            if isinstance(value, dict) else None
+    if kind == "ranges":
+        return _occurrences(setting.flag, [[shlex.quote(metric), _token(low), _token(high)]
+                                           for metric, (low, high) in value.items()])
+    # Scalar: a configured table on a PATH_FIELDS option (deepspeed) is config-only.
+    token = _token(value)
+    return f"{setting.flag} {token}" if token is not None else None
 
 
 # The first help sentence identifies the control; full reference help stays in --help.

@@ -64,8 +64,8 @@ class ChatEvaluation(unittest.TestCase):
             evaluation.write_text("existing")
             base = ["chat", "source.txt", "--questions-endpoint", "https://example.invalid/v1",
                     "--questions-model", "model", "--n", "10", "--max-tokens", "100", "--out", str(out)]
-            cases = [(["--eval-n", "-1"], "smaller than --n"),
-                     (["--eval-n", "10", "--eval-out", str(evaluation)], "smaller than --n"),
+            cases = [(["--eval-n", "-1"], "0 <= --eval-n < --n"),
+                     (["--eval-n", "10", "--eval-out", str(evaluation)], "0 <= --eval-n < --n"),
                      (["--eval-n", "1"], "supplied together"),
                      (["--eval-out", str(evaluation)], "supplied together"),
                      (["--eval-n", "1", "--eval-out", str(out)], "conflicting output"),

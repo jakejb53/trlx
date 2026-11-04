@@ -164,19 +164,48 @@ class ReasoningTests(unittest.TestCase):
         with self.assertRaisesRegex(TrlxError, "eval row 1.*does not render"):
             reasoning.prepare(config(), tokenizer(), Dataset.from_list([row()]), evaluation)
 
-    # Either truncation direction must retain every trace token, not merely one token.
-    def test_truncation_rejects_partial_trace(self):
+    # Oversized rows are fitted, not rejected (SPEC 2.2): reasoning takes the budget first and is
+    # truncated at its end, the answer and question yield, and the template structure stays. The
+    # fitted row is within max_length, so TRL's truncation direction no longer matters.
+    def test_oversized_rows_fit_reasoning_first(self):
         for mode in ("keep_start", "keep_end"):
             with self.subTest(mode=mode):
-                with self.assertRaisesRegex(TrlxError, "truncation or packing excludes"):
-                    reasoning.prepare(config(max_length=12, truncation_mode=mode), tokenizer(),
-                                      Dataset.from_list([row("XYZ" * 10)]), None)
+                processor = tokenizer()
+                mapped, _ = reasoning.prepare(config(max_length=12, truncation_mode=mode), processor,
+                                              Dataset.from_list([row("XYZ" * 10)]), None)
+                tokens = processor.convert_ids_to_tokens(mapped[0]["input_ids"])
+                self.assertEqual(len(tokens), 12)
+                self.assertEqual("".join(tokens), "<user><end><assistant>XYZXYZXY<end>")
+                supervised = [token for token, label in zip(tokens, mapped[0]["labels"]) if label != -100]
+                self.assertEqual("".join(supervised), "XYZXYZXY<end>")
+                # Source fields keep the complete trace for provenance; only the token columns are fitted.
+                self.assertEqual(mapped[0]["messages"][-1]["deliberation"], "XYZ" * 10)
 
-    # BFD's oversized-row truncation must not silently discard reasoning from a replay row.
-    def test_packing_rejects_oversized_reasoning(self):
-        with self.assertRaisesRegex(TrlxError, "train row 2.*excludes reasoning"):
-            reasoning.prepare(config(packing=True, max_length=24), tokenizer(),
-                              Dataset.from_list([row("XYZ"), row("UVW" * 20)]), None)
+    # Packing fits an oversized replay row the same way and leaves rows within the limit intact;
+    # prepare then verifies that real TRL packing retained every fitted target.
+    def test_packing_fits_oversized_reasoning(self):
+        processor = tokenizer()
+        mapped, _ = reasoning.prepare(config(packing=True, max_length=24), processor,
+                                      Dataset.from_list([row("XYZ"), row("UVW" * 20)]), None)
+        first, second = (processor.convert_ids_to_tokens(item["input_ids"]) for item in mapped)
+        self.assertEqual("".join(first), "<user>question<end><assistant>XYZanswer<end>")
+        self.assertEqual(len(second), 24)
+        self.assertEqual("".join(second), "<user><end><assistant>" + "UVW" * 6 + "UV<end>")
+        supervised = [token for token, label in zip(second, mapped[1]["labels"]) if label != -100]
+        self.assertEqual("".join(supervised), "UVW" * 6 + "UV<end>")
+
+    # Fitting cannot rescue a target that the packing placement loses: wrapped packing splits the
+    # concatenated rows at max_length, and a reasoning token at a chunk start has no loss position.
+    # BFD keeps rows whole at the same limit, so the strategy, not the length, is at fault.
+    def test_packing_that_loses_fitted_reasoning_is_rejected(self):
+        short = {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+                 "reasoning": "X"}
+        rows = [short, dict(short, reasoning="Y"), dict(short, reasoning="Z")]
+        reasoning.prepare(config(packing=True, max_length=11), tokenizer(), Dataset.from_list(rows), None)
+        with self.assertRaisesRegex(TrlxError, r"train row 2: truncation or packing excludes reasoning tokens "
+                                               r"\(0/1 supervised\)"):
+            reasoning.prepare(config(packing=True, packing_strategy="wrapped", max_length=11), tokenizer(),
+                              Dataset.from_list(rows), None)
 
     # Override resolution uses the override processor while preserving the caller's configuration.
     def test_override_processor_is_used(self):
@@ -306,14 +335,28 @@ class ReasoningTests(unittest.TestCase):
         with self.assertRaisesRegex(TrlxError, "nonempty native opening"):
             reasoning.prepare(cfg, processor, Dataset.from_list([row()]), None)
 
-    # A complete reasoning body is insufficient if truncation loses its learned closing delimiter.
-    def test_reasoning_only_truncated_closing_boundary(self):
+    # Fitting keeps the learned closing delimiter: a limit at the closer's position trims the
+    # question instead, the trace itself shrinks before the structure does, and a limit that
+    # cannot hold the structure plus one reasoning token is an error naming the minimum.
+    def test_reasoning_only_fitting_keeps_closing_boundary(self):
         cfg = config()
         cfg.dataset.reasoning_only_loss = True
         processor = bounded_tokenizer()
         mapped, _ = reasoning.prepare(cfg, processor, Dataset.from_list([row()]), None)
         cfg.args.max_length = mapped[0]["input_ids"].index(processor.convert_tokens_to_ids("</trace>"))
-        with self.assertRaisesRegex(TrlxError, "truncation or packing excludes"):
+        fitted, _ = reasoning.prepare(cfg, processor, Dataset.from_list([row()]), None)
+        tokens = processor.convert_ids_to_tokens(fitted[0]["input_ids"])
+        self.assertEqual(len(tokens), cfg.args.max_length)
+        self.assertEqual("".join(tokens), "<user>questi<end><assistant><trace>XYZ</trace><end>")
+        active = [token for token in fitted[0]["labels"] if token != -100]
+        self.assertEqual(active, processor.encode("<trace>XYZ</trace>", add_special_tokens=False))
+        cfg.args.max_length = 7
+        fitted, _ = reasoning.prepare(cfg, processor, Dataset.from_list([row()]), None)
+        self.assertEqual("".join(processor.convert_ids_to_tokens(fitted[0]["input_ids"])),
+                         "<user><end><assistant><trace>X</trace><end>")
+        cfg.args.max_length = 6
+        with self.assertRaisesRegex(TrlxError, "train row 1: --max-length 6 cannot fit the required template "
+                                               "structure and a reasoning token; use at least 7"):
             reasoning.prepare(cfg, processor, Dataset.from_list([row()]), None)
 
     # An indivisible token spanning the closer and answer cannot receive a reasoning-only label.

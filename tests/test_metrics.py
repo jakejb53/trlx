@@ -235,26 +235,35 @@ class Lines(unittest.TestCase):
 
 
 class StreamingLines(unittest.TestCase):
-    # Evaluate full history outside the renderer, as the supervisor does on resume.
+    # Evaluate full history outside the renderer, as the supervisor does on resume: retained
+    # records are observed for deltas and baselines but never rendered again.
     def display(self, records, table, width=120, skip=0):
         output = []
         stream = render_lines.Stream(table, output.append, width=width)
+        for record in records[:skip]:
+            stream.observe(record)
         rows = ranges.evaluate(records, table)
         for record, row in zip(records[skip:], rows[skip:]):
             stream.record(record, row)
         return stream, output
 
-    # Train and evaluation logs use their own present columns, keeping exact keys.
+    # The heading is the column-label row. Both losses always have columns; another configured
+    # metric appears only when a record carries it; a phase change repeats the heading, and the
+    # carried evaluation loss shows its measurement step under eval_step.
     def test_present_columns_and_phase_headings(self):
         table = {"loss": (0, 2), "eval_loss": (0, 2), "grad_norm": (0, 1)}
         _, output = self.display([rec(1, {"loss": 1.0}),
                                   rec(2, {"eval_loss": 3.0}, eval=True)], table)
-        self.assertTrue(output[0].startswith("Training —"))
-        self.assertEqual(output[1].split(), ["step", "epoch", "%", "loss", "chg"])
-        self.assertIn("1/100", output[2])
-        self.assertTrue(output[3].startswith("Evaluation —"))
-        self.assertEqual(output[4].split(), ["step", "epoch", "%", "eval_loss", "chg"])
-        self.assertIn("3.000!", output[5])
+        self.assertEqual(len(output), 4)
+        heading = output[0].split()
+        self.assertEqual(heading[:4], ["step", "epoch", "%", "eval_step"])
+        self.assertIn("training_loss", heading)
+        self.assertIn("eval_loss", heading)
+        self.assertIn("1/100", output[1])
+        self.assertIn("1.000", output[1])
+        self.assertEqual(output[2], output[0])
+        self.assertRegex(output[3], r"^\s*2/100\s+0\.04/2\.00\s+2%\s+2\s")
+        self.assertIn("3.000!", output[3])
         self.assertNotIn("grad_norm", "\n".join(output))
 
     # Headings return after unrelated feedback and after twenty uninterrupted rows.
@@ -262,13 +271,13 @@ class StreamingLines(unittest.TestCase):
         table = {"loss": (0, 2)}
         records = [rec(step, {"loss": 1.0}) for step in range(1, 22)]
         stream, output = self.display(records, table)
-        headings = [i for i, line in enumerate(output) if line.startswith("Training —")]
-        self.assertEqual(headings, [0, 22])
+        headings = [i for i, line in enumerate(output) if line == output[0]]
+        self.assertEqual(headings, [0, 21])
+        self.assertEqual(len(output), 23)
         stream.interrupt()
         record = rec(22, {"loss": 1.0})
         stream.record(record, ranges.evaluate([*records, record], table)[-1])
-        self.assertTrue(output[-3].startswith("Training —"))
-        self.assertIn("step", output[-2])
+        self.assertEqual(output[-2], output[0])
         self.assertIn("22/100", output[-1])
 
     # A new configured metric cannot silently shift values under an old heading.
@@ -276,24 +285,32 @@ class StreamingLines(unittest.TestCase):
         table = {"loss": (0, 2), "grad_norm": (0, 1)}
         _, output = self.display([rec(1, {"loss": 1.0}),
                                   rec(2, {"loss": 0.5, "grad_norm": 0.1})], table)
+        self.assertEqual(len(output), 4)
+        self.assertNotIn("grad_norm", output[0])
         self.assertNotIn("grad_norm", output[1])
-        self.assertIn("grad_norm", output[4])
-        self.assertIn("-0.500", output[5])
+        self.assertTrue(output[2].startswith(output[0]))
+        self.assertIn("grad_norm", output[2])
+        self.assertIn("-0.500", output[3])
+        self.assertIn("0.100", output[3])
 
-    # Wrapped groups repeat progress and headings; they never clip a metric name/value.
+    # Wrapped groups repeat progress and headings on every row; they never clip a metric
+    # name/value. A group never splits a metric from its change and baseline columns.
     def test_narrow_terminal_groups_keep_names_and_values(self):
         table = {"loss": (0, 2), "mean_token_accuracy": (0, 1), "grad_norm": (0, 1)}
         _, output = self.display([rec(1, {"loss": 1.0, "mean_token_accuracy": 0.8,
-                                            "grad_norm": 0.125})], table, width=58)
+                                            "grad_norm": 0.125})], table, width=90)
         groups = [line for line in output if line.startswith("Training metrics (")]
-        self.assertEqual(len(groups), 3)
+        self.assertEqual(groups, [f"Training metrics ({index}/3):" for index in (1, 2, 3)])
+        self.assertEqual(len(output), 9)
         text = "\n".join(output)
         self.assertIn("mean_token_accuracy", text)
         self.assertIn("0.800", text)
         self.assertIn("0.125", text)
         self.assertEqual(sum("1/100" in line for line in output), 3)
-        for line in output[1:]:
-            self.assertLessEqual(len(line), 58)
+        for line in output:
+            self.assertLessEqual(len(line), 90)
+        self.assertEqual(output[7].split()[4:], ["mean_token_accuracy", "Change", "grad_norm", "Change"])
+        self.assertEqual(output[8].split()[3:], ["0.800", "0.125"])
 
     # Summary fields are useful even when none are configured as table metrics.
     def test_final_summary_keeps_all_recorded_fields(self):
@@ -309,14 +326,14 @@ class StreamingLines(unittest.TestCase):
         _, output = self.display([rec(1, {"learning_rate": 0.0001})], {"loss": (0, 2)})
         self.assertEqual(output, [])
 
-    # Hidden historical records still supply deltas for the first visible resumed row.
+    # Hidden historical records still supply the delta and baseline for the first visible resumed row.
     def test_resume_retains_history_without_replaying_old_rows(self):
         _, output = self.display([rec(1, {"loss": 1.0}), rec(2, {"loss": 0.5})],
                                  {"loss": (0, 2)}, skip=1)
-        self.assertEqual(len(output), 3)
+        self.assertEqual(len(output), 2)
         self.assertNotIn("1/100", "\n".join(output))
         self.assertIn("2/100", output[-1])
-        self.assertIn("-0.500", output[-1])
+        self.assertEqual(output[-1].split()[3:], ["0.500", "-0.500", "-0.500"])
 
 
 if __name__ == "__main__":

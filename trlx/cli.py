@@ -3,12 +3,12 @@
 import argparse
 import sys
 
-from dataset.cli_parser import ArgumentParser
 from dataset.env import load as load_env
 from dataset.io import DatasetError
 from dataset.progress import Progress, stage
 from trlx import TrlxError
-from trlx.options import HelpFormatter, add_run_settings, add_training_options, overrides, removed_verification_prompts
+from trlx.options import (HelpFormatter, Parser, add_run_settings, add_training_options, overrides,
+                          removed_verification_prompts)
 
 # Stable TRL trainers only. Order is the order shown in --help.
 METHODS = ["sft", "dpo", "grpo", "kto", "rloo", "reward", "distillation"]
@@ -89,9 +89,10 @@ def _training_examples(method):
     if method in ("grpo", "rloo"):
         reward_example = (
             "  # Score the extracted answer against the row's answer column; penalize hedging.\n"
+            "  # A modifier applies to the nearest preceding reward flag; --reward-weight defaults to 1.0.\n"
             f"  trlx {method} --model MODEL --dataset DATA --vllm-server-base-url http://localhost:8000 \\\n"
-            "    --reward '{name=\"regex\",args={pattern=\"<answer>(.*?)</answer>\",group=1,column=\"answer\"}}' \\\n"
-            "    --reward '{name=\"phrases\",args={forbidden=[\"as an ai\",\"it depends\"]}}' --reward-weights '[1.0,-0.5]'\n"
+            "    --reward-regex '<answer>(.*?)</answer>' --reward-group 1 --reward-column answer \\\n"
+            "    --reward-phrases --reward-forbidden 'as an ai' --reward-forbidden 'it depends' --reward-weight -0.5\n"
         )
     return (
         f"Examples:\n  trlx {method} --model MODEL --dataset DATA{extra}\n"
@@ -102,9 +103,16 @@ def _training_examples(method):
         "Before loading models or datasets, review the settings printed to stdout.\n"
         "Press Enter to continue or q to quit, including with --tui and when resuming.\n"
         "Input is required; EOF cancels startup with an error.\n"
-        "Booleans use --flag / --no-flag. Lists and tables use shell-quoted TOML, for example:\n"
-        "  --lora-target-modules '[\"module_a\",\"module_b\"]'\n"
-        "  --ranges '{loss=[0,5],eval_loss=[0,5]}'\n"
+        "Options take flat values; the shell is the only quoting layer, so text is literal and None resets a "
+        "nullable field. Booleans use --flag / --no-flag. Three rules cover every multi-valued option, and each "
+        "option's help names its form:\n"
+        "  Lists: repeat the flag, one value per occurrence; the list replaces the configured one.\n"
+        "    --lora-target-modules q_proj --lora-target-modules k_proj\n"
+        "  Tables: KEY VALUE, repeatable, merged by KEY over the configured table; VALUE None deletes KEY.\n"
+        "    --gradient-checkpointing-kwargs use_reentrant false --gradient-checkpointing-kwargs offload true\n"
+        "  Ranges: METRIC LOW HIGH, repeatable, merged by METRIC over the configured [ranges] table.\n"
+        "    --ranges loss 0 5 --ranges eval_loss 0 5\n"
+        "Fixed pairs take both values on one flag, e.g. --lora-layer-replication 4 8, repeatable per pair.\n"
         "Fresh runs create output_dir/YYYYMMDD-N--model--dataset; N advances across that parent's date.\n"
         f"Resume: trlx {method} --resume-from-checkpoint RUN_DIR/checkpoint-N\n"
         "Resume loads the saved config, keeps the run directory and logs, and automatically removes "
@@ -124,9 +132,10 @@ def _run_options(parser, training):
 
 
 # Only the selected method's metadata is loaded; root and utility help stay light.
-# Subcommands inherit the parser class, so an argument error anywhere shows that command's full help.
+# Subcommands inherit the parser class, so an argument error anywhere shows that command's
+# full help and fixed-form options report their flat syntax (options.Parser).
 def build_parser(method=None):
-    parser = ArgumentParser(
+    parser = Parser(
         prog="trlx", formatter_class=HelpFormatter,
         description="Fine-tune language models with TRL from the command line: choose a method, name a model and a "
                     "dataset, and trlx handles configuration, multi-GPU launch, evaluation, live metrics, "
@@ -225,10 +234,13 @@ def build_parser(method=None):
                 "alike teaches nothing, and a prompt the model always gets right or always gets wrong "
                 "contributes no gradient. Expect many more optimizer steps than SFT; watch reward, "
                 "reward_std, and kl.\n\n"
-                "Requires --reward (repeatable; a built-in factory, trl.rewards name, reward-model path, or "
-                "module:function) and a running TRL vLLM server for generation: start trl vllm-serve --model "
-                "MODEL on GPUs not used for training and pass --vllm-server-base-url. Negative entries in "
-                "--reward-weights turn a reward into a penalty.",
+                "Requires at least one reward flag (see Rewards below): --reward NAME for a trl.rewards name, "
+                "reward-model path, or module:function, or a built-in flag such as --reward-regex, "
+                "--reward-match, --reward-phrases, --reward-json, --reward-length, or --reward-judge, each "
+                "followed by its modifier flags. Rewards are repeatable; --reward-weight W after a reward sets "
+                "its weight (1.0 when omitted), and a negative weight turns it into a penalty. Generation needs "
+                "a running TRL vLLM server: start trl vllm-serve --model MODEL on GPUs not used for training "
+                "and pass --vllm-server-base-url.",
         "rloo": "REINFORCE Leave-One-Out: improve the model against reward functions, with no example "
                 "answers.\n\n"
                 "Same data, rewards, and vLLM server requirement as grpo. The difference is the baseline: "
@@ -506,16 +518,37 @@ def main(argv=None):
                 connection({"kind": "failure_report", "message": failures.render(report, detailed=True), "report": report})
             except Exception as reporting_error:
                 error.add_note(f"cannot deliver failure report: {reporting_error}")
-                if sys.stderr is not None:
-                    print(f"{label}: {failures.render(failures.capture(error), include_traceback=True)}", file=sys.stderr)
-        elif sys.stderr is not None:
+                _show_failure(f"{label}: {failures.render(failures.capture(error), include_traceback=True)}", report)
+        else:
             # Unexpected startup/standalone failures have no run log to hold their traceback.
             include_traceback = not report["expected"] and not report["context"].get("log")
-            print(f"{label}: {failures.render(report, include_traceback=include_traceback)}", file=sys.stderr)
+            _show_failure(f"{label}: {failures.render(report, include_traceback=include_traceback)}", report)
         return getattr(error, "exit_code", 1)
     finally:
         if connection is not None:
             connection.close()
+
+
+# The final failure report is presentation: a terminal lost at exit must not replace
+# the failure's exit status. The notice goes to the run log when the report names one
+# (the supervisor already recorded the full report there), and the broken stream is
+# disabled so the interpreter's shutdown flush cannot fail on it (status 120).
+def _show_failure(text, report):
+    if sys.stderr is None:
+        return
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except Exception as display_error:
+        log = report["context"].get("log")
+        if log:
+            notice = (f"display stopped: {type(display_error).__name__}: {display_error}; "
+                      f"final failure report not shown; see {log}\n")
+            try:
+                with open(log, "ab") as log_file:
+                    log_file.write(notice.encode("utf-8"))
+            except OSError:
+                pass  # Terminal and log are both unavailable; the exit status is the remaining signal.
+        sys.stderr = None
 
 
 # launch.py starts workers as `python -m trlx.cli`, so they run under the same
