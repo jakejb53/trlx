@@ -34,8 +34,10 @@ _FORMAT_COLUMNS = {
 
 
 # Loads the train set and the eval set (None when eval is disabled) for a
-# config.DatasetSpec, validated against `dataset_format`.
-def load(spec, dataset_format, *, seed=None, progress=None):
+# config.DatasetSpec, validated against `dataset_format`. `text_field` is the
+# trainer's configured plain-text column (SFT's dataset_text_field); None for
+# methods without one.
+def load(spec, dataset_format, *, text_field=None, seed=None, progress=None):
     if spec.shuffle_eval_data and (isinstance(seed, bool) or not isinstance(seed, int)):
         raise TrlxError("shuffle_eval_data requires an explicit integer split seed")
     if spec.split:
@@ -68,10 +70,10 @@ def load(spec, dataset_format, *, seed=None, progress=None):
         train = load_ref(spec.source, progress=progress)
         eval_set = load_ref(spec.eval_source, progress=progress) if spec.eval_source is not None else None
 
-    _check_columns(spec.source.source, train, dataset_format)
+    _check_columns(spec.source.source, train, dataset_format, text_field)
     if eval_set is not None:
         source = spec.source.source if spec.split else spec.eval_source.source
-        _check_columns(source, eval_set, dataset_format)
+        _check_columns(source, eval_set, dataset_format, text_field)
     return train, eval_set
 
 
@@ -218,9 +220,14 @@ def _load_hub(ref):
 
 
 # Rejects a Dataset whose columns satisfy none of the format's alternatives.
-def _check_columns(source, dataset, dataset_format):
+# The plain-text alternative is the trainer's configured column, not the
+# literal "text": the trainer tokenizes dataset_text_field, so the check and
+# its error must name the same column.
+def _check_columns(source, dataset, dataset_format, text_field=None):
     have = set(dataset.column_names)
     alternatives = _FORMAT_COLUMNS[dataset_format]
+    if text_field is not None:
+        alternatives = tuple({text_field} if need == {"text"} else need for need in alternatives)
     if any(need <= have for need in alternatives):
         return
     wanted = " or ".join("{" + ", ".join(sorted(need)) + "}" for need in alternatives)

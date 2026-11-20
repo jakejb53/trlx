@@ -1,12 +1,12 @@
 # trlx
 
-Two executables that replace the TRL CLI. `trlx` drives TRL trainers from a run config and displays metrics. `dataset` prepares datasets and has no TRL dependency.
+Two executables that replace the TRL CLI. `trlx` drives TRL trainers from a run config and displays metrics. `dataset` prepares datasets and has no TRL dependency. A third entry point, `recover-gpu`, is a GPU helper (§1).
 
 Design rule: do what makes sense, not what the HF/ML ecosystem does.
 
 Design rule: general-purpose. No model family, architecture, module name, path, device, or machine fact is assumed in source or tests. Model facts come from explicit inputs or model metadata; `init` obtains environment facts from hardware inspection. Section 5 records one test model, not assumptions the tools rely on.
 
-Project-specific runtime-default exceptions: absent trainer settings use TRL dataclass defaults; `run_name` uses the output directory's name; checkpoints follow evaluation or save only at completion when evaluation is disabled (§2.2). Flat configs without `[run]` retain the original CLI defaults: all visible GPUs, automatic strategy, line display, and verification enabled. A present `[run]` requires all its keys. Other operational defaults are written explicitly by `init`.
+Project-specific runtime-default exceptions: absent trainer settings use TRL dataclass defaults; `run_name` uses the output directory's name; checkpoints follow evaluation or save only at completion when evaluation is disabled (§2.2). Flat configs without `[run]` retain the original CLI defaults: all visible GPUs, automatic strategy, line display, and verification enabled. A present `[run]` requires all its keys. Further exceptions: default file paths (`run.toml`, §2.1; dataset prompt files, §3), reward entry weight 1.0 (§2.2), and `dataset` endpoint concurrency, timeout, and retries (§3). Other `trlx` operational defaults are written explicitly by `init`.
 
 ## 1. Repository
 
@@ -52,6 +52,7 @@ Both CLIs report startup, current operations, measured counts when available,
 retries, and final outcome with elapsed time to flushed stderr. After ten seconds
 without feedback, report the active operation, elapsed time, and time since its
 last measured progress; waiting notices do not establish that work is advancing.
+Training commands' terminal notices instead follow the supervisor's 30-second rule below.
 Opaque operations have no inferred percentage. Counter output is coalesced to
 one second; these intervals are display constants. Help does not start reporting.
 
@@ -65,8 +66,8 @@ travel as complete structured events so their chart lines remain together. Libra
 rank zero; other ranks still report their phases and diagnostics. Only the known PyTorch
 `all_gather_into_tensor` FutureWarning is log-only. Waiting notices are log-only
 while any worker is training, including evaluation and checkpoint pauses. Outside
-training, terminal notices follow 30 seconds without substantive feedback and
-identify active operations and available progress by rank.
+training, the supervisor's terminal notices follow 30 seconds without substantive
+feedback and identify active operations and available progress by rank.
 The TUI retains its log pane. Collection continues after display failure. Metrics
 remain authoritative in `metrics.jsonl`. Publication success follows publication
 and cleanup. Endpoint batches report completions as observed while preserving
@@ -330,7 +331,8 @@ Built into trlx, resolved by bare name alongside `trl.rewards`, each a factory t
 - `llm_judge`: OpenAI-compatible endpoint, required operator-authored `rubric_file`, parsed score.
   Relative paths resolve against the config directory. Inline `rubric` is rejected.
   The file is the system message; prompt and response are user-message data. The first
-  returned number is the reward, without clamping; a reply without a number scores zero.
+  returned number is the reward, without clamping. A reply without a number is a rejected
+  reply (§2.10): retried, then fatal with the reply text. No substitute score is used.
   The initialized `.prompt.example` is never used automatically. Batching, timeout, retry.
 
 ### 2.9 Replay (SFT)
@@ -344,9 +346,10 @@ Built into trlx, resolved by bare name alongside `trl.rewards`, each a factory t
 
 Only `grpo` and `rloo` policy generation requires the TRL vLLM server (per-step weight sync). Every other generation over a network (`llm_judge`, independent quality judging, `dataset chat`, `replay-build --endpoint`) accepts any OpenAI-compatible endpoint.
 
-The shared client retries transport failures, HTTP 429/500/502/503/504, and malformed
-response encoding, JSON, or message fields using the configured per-request retry count
-and exponential backoff. Successful requests remain in memory without being repeated;
+The shared client retries transport failures, HTTP 429/500/502/503/504, malformed
+response encoding, JSON, or message fields, and replies rejected by a caller-supplied
+check, using the configured per-request retry count and exponential backoff.
+Successful requests remain in memory without being repeated;
 result order is preserved. Exhaustion fails the batch without cross-run recovery.
 Other HTTP errors and explicit incomplete-generation results are final errors.
 Waiting notices report active request numbers, request and attempt elapsed times,
@@ -417,7 +420,7 @@ Authoring saves append unique examples with mandatory staging, without requiring
 | `fields` | Add constant or derived field, remove, rename, swap. |
 | `filter` | Keep rows by length limit on a column or a simple predicate. |
 | `sample` | Take N rows, random with seed or head. |
-| `cpt` | Text file to a `text` field dataset. Paragraph-aware chunks up to a token limit estimated by a conservative heuristic. |
+| `cpt` | Text file to a `text` field dataset. Paragraph-aware chunks up to a token limit, estimated from characters or counted exactly with `--tokenizer MODEL`. |
 | `pairs` | Two `messages` datasets into `prompt`/`chosen`/`rejected`, aligned by user-turn content with system messages excluded. Unmatched rows reported and dropped; `--strict` makes them fatal. One `messages` dataset into `prompt`/`completion` for distillation. |
 | `heal` | Deterministic JSON and JSONL repairs: truncated last line, trailing commas, unclosed final brace or bracket, single quotes, unquoted keys, Python literals, concatenated objects. Ambiguous errors are reported with line and column and left alone. Every repair is listed. |
 | `chat` | Text file to `messages` via endpoint. Pass 1: chunk plus instruction yields N questions. Pass 2: each question plus its chunk yields the answer. Each pass has its own endpoint, model, and prompt-file flags. Unparseable replies reported and skipped. Rows carry the answer's reasoning in a `reasoning` column, from the endpoint's reasoning field, `""` when it returns none. The endpoint must return reasoning in that field; a reply with reasoning inline in the content is fatal unless `--strip-reasoning-tags` removes it. |

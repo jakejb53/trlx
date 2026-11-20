@@ -111,7 +111,9 @@ def _cmd_sample(args):
 
 # Input is a plain text file, not a dataset, so it bypasses read_rows.
 def _cmd_cpt(args):
-    data = cpt.cpt_rows(args.input, args.max_tokens, progress=args.progress)
+    # The tokenizer loads before the source is read so a bad --tokenizer fails first.
+    count = cpt.tokenizer_count(args.tokenizer) if args.tokenizer is not None else cpt.estimate_tokens
+    data = cpt.cpt_rows(args.input, args.max_tokens, count=count, progress=args.progress)
     write_rows(args.out, data, [args.input], force=args.force, no_staging=args.no_staging, progress=args.progress)
     print(f"{len(data)} chunks")
     return 0
@@ -595,14 +597,20 @@ def build_parser():
 
     p = add("cpt", "chunk plain text into rows for continued pretraining", _cmd_cpt,
             "Chunk a plain-text file into rows for continued pretraining: trlx sft on a text column.\n\n"
-            "Each row holds one chunk of at most --max-tokens, estimated from characters without\n"
-            "loading a tokenizer. Paragraphs stay whole when they fit; oversized text is split at\n"
-            "sentences, then characters. Pair the output with dataset eval-build, which writes a\n"
-            "summary per chunk so evaluation loss measures the content the model trained on.",
-            "  dataset cpt corpus.txt --max-tokens 2048 --out chunks.jsonl",
+            "Each row holds one chunk of at most --max-tokens. By default tokens are estimated\n"
+            "from characters without loading a tokenizer; dense text can exceed the limit. With\n"
+            "--tokenizer the limit is exact for that tokenizer. Paragraphs stay whole when they\n"
+            "fit; oversized text is split at sentences, then characters. Pair the output with\n"
+            "dataset eval-build, which writes a summary per chunk so evaluation loss measures the\n"
+            "content the model trained on.",
+            "  dataset cpt corpus.txt --max-tokens 2048 --out chunks.jsonl\n"
+            "  dataset cpt corpus.txt --max-tokens 4096 --tokenizer MODEL --out chunks.jsonl",
             input_help="UTF-8 plain text file")
     p.add_argument("--max-tokens", type=int, required=True, metavar="TOKENS",
-                   help=f"positive integer chunk limit ({cpt.ESTIMATE_LABEL}); no tokenizer is loaded")
+                   help=f"positive integer chunk limit; {cpt.ESTIMATE_LABEL} unless --tokenizer is given")
+    p.add_argument("--tokenizer", metavar="MODEL",
+                   help="model directory or ID whose tokenizer counts --max-tokens exactly, "
+                        "including its special tokens; default: character estimate")
 
     p = add("pairs", "build dpo/reward preference pairs, or prompt/completion rows", _cmd_pairs,
             "Build preference pairs for dpo and reward, or prompt/completion rows, from messages\n"
