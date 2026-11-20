@@ -117,6 +117,8 @@ uses CLI syntax with aligned description/type comments; inactive settings are om
 values are explained, and secrets are redacted. Forced tuning settings appear as explanatory comments.
 Both display modes require Enter to continue or `q` to cancel successfully. Other input repeats the
 prompt; EOF or review I/O failure stops startup with an error. Progress notices pause during review.
+When rows will lose tokens, the prompt also offers `v` to list them and `v N` to print entry N's
+prepared text in full with the truncation point marked.
 Workers and `check` do not prompt. Display failures after launch retain supervisor ownership.
 
 Both CLIs provide top-level command descriptions and command-level help with inputs, options, types, defaults, constraints, and examples. Help reads no run config and performs no hardware inspection, model loading, dataset access, or training. Detailed training help derives fields from installed library metadata.
@@ -141,6 +143,7 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
 - `[dataset]`:
   - `split = true`: `dataset` and `eval_fraction` strictly between 0 and 1. At load time, the final `ceil(row_count * eval_fraction)` rows evaluate; earlier rows train. Both sides must be nonempty. The old `train` key is rejected.
   - Optional `shuffle_eval_data = true` / `--shuffle-eval-data` selects that same evaluation count randomly without replacement instead of from the end. Only valid with `split = true`. Uses `data_seed` when set, otherwise `seed`; preserves source order within both disjoint sets. Omission or false retains the end split.
+  - Optional `exclude_truncated_rows = true` / `--exclude-truncated-rows` removes every training and evaluation row that preparation would truncate (the rows the assessment reports as losing tokens). Applied after the split, replay mixing, and reasoning preparation, identically in startup, workers, and `check`; replay rows are included, so the replay share can deviate from `fraction`. Removing every primary training row or every evaluation row is fatal. Startup reports excluded rows and source tokens per split; `assessment.json` records their indices; other findings describe retained rows. Synthetic evaluation summarises retained rows only. Omission or false retains truncation.
   - `split = false`: `dataset_train`, optional `dataset_eval`. Without `dataset_eval` or synthetic evaluation, evaluation is disabled and `eval_*` fields are rejected.
   - Key mismatch with `split` is an error.
   - SFT `--include-reasoning` / `include_reasoning = true` maps each nonempty separate `reasoning`

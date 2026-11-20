@@ -660,6 +660,9 @@ def add_training_options(parser, method_name):
         ("--shuffle-eval-data", "dataset.shuffle_eval_data", bool,
          "Randomly select the evaluation share instead of the final rows; requires --split. "
          "Uses data_seed when set, otherwise seed; preserves row order within each set. Default: disabled."),
+        ("--exclude-truncated-rows", "dataset.exclude_truncated_rows", bool,
+         "Remove training and evaluation rows that preparation would truncate, instead of truncating them. "
+         "These are the rows the assessment reports as losing tokens. Default: disabled."),
         ("--split", "dataset.split", bool, "Split one source; --no-split uses separate files and removes eval_fraction."),
         ("--dataset-train", "dataset.dataset_train", str, "Already-separated training source; implies --no-split. To split this source instead, use --dataset PATH --split --eval-fraction 0.1."),
         ("--dataset-eval", "dataset.dataset_eval", str, "Evaluation source; implies --no-split and conflicts with explicit --split; omit for training only."),
@@ -677,8 +680,9 @@ def add_training_options(parser, method_name):
                         "for training, evaluation, and replay. Missing or conflicting reasoning, rendering "
                         "failures, and reasoning excluded by the loss mask are errors. Default: disabled."))
         wrapper.append(("--synthetic-dataset-eval", "dataset.synthetic_dataset_eval", bool,
-                        "CPT text only: generate one summary per source row with the starting model; "
-                        "use --max-length as the generation limit. Train on all source rows, skip startup "
+                        "CPT text only: generate one summary per trained source row with the starting model; "
+                        "use --max-length as the generation limit. Train on all source rows, less any removed "
+                        "by --exclude-truncated-rows; skip startup "
                         "eval inspection, and save synthetic-eval.jsonl in this run for evaluation and resume. "
                         "Replaces configured eval sources; conflicts with explicit --split, --eval-fraction, "
                         "or --dataset-eval. Default: disabled. check validates without generating. "

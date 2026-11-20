@@ -99,6 +99,8 @@ def _selected(cfg):
     selected.update({"model.dtype", "dataset.eval_fraction", "dataset.shuffle_eval_data", "rewards.funcs"})
     if cfg.dataset.shuffle_eval_data:
         selected.add("data_seed")
+    if cfg.dataset.exclude_truncated_rows:
+        selected.add("dataset.exclude_truncated_rows")
     if cfg.method.name == "sft":
         selected.add("dataset.synthetic_dataset_eval")
         if cfg.dataset.include_reasoning:
@@ -616,6 +618,9 @@ def _assessment_setting_keys(finding, cfg):
             keys.append("truncation_mode")
         if issue in {"zero_loss_rows", "boundary_mismatch_rows", "errors"}:
             keys += ["completion_only_loss", "assistant_only_loss", "chat_template_path"]
+        if issue == "truncated_rows":
+            # Truncated rows exist only while exclusion is off, so this always presents the alternative.
+            keys.append("dataset.exclude_truncated_rows")
         return keys
     return _ASSESSMENT_SETTINGS.get(code, "").split()
 
@@ -646,6 +651,9 @@ def _assessment_setting_lines(finding, cfg, profile, settings, controls, width):
         elif key == "truncation_mode":
             description = {"keep_start": "Keeps the beginning; excess tokens at the end are discarded.",
                            "keep_end": "Keeps the end; excess tokens at the beginning are discarded."}.get(value, description)
+        elif key == "dataset.exclude_truncated_rows":
+            description = ("Currently truncating; --exclude-truncated-rows removes these rows from training "
+                           "and evaluation instead.")
         elif key == "packing":
             description = ("Combines sequences into blocks; --packing-strategy determines how long sequences are handled."
                            if value else "Prepares sequences individually. If enabling --packing, also review --packing-strategy; some strategies truncate long sequences.")
@@ -840,9 +848,76 @@ def render_metrics_report(report, *, final=False):
     return "\n".join(lines) + "\n"
 
 
+# What a tokenizer raises for ids it cannot decode (out of range, wrong type).
+# A display problem for one entry; it must not stop startup or discard the scan.
+_DECODE_ERRORS = (ValueError, TypeError, OverflowError, IndexError, KeyError)
+
+
+# Writes row text for the review prompt. Characters the terminal's encoding
+# cannot represent are written as backslash escapes, and a note says so, rather
+# than failing the write: a strict write would abort startup over a display limit.
+def _write_view(text):
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        text = text.encode(encoding, errors="backslashreplace").decode(encoding)
+        text += f"Note: characters this terminal ({encoding}) cannot show are written as backslash escapes.\n"
+    sys.stdout.write(text)
+
+
+# One line of measured facts per row that will lose tokens. The entry number is
+# the handle for `v N`; row indices are zero-based within their split, as in the
+# warning. Characters and tokens are those of the prepared sequences.
+def _truncated_list(entries):
+    lines = [f"{'#':>5}  {'split':<5}  {'row':>9}  {'tokens':>9}  {'lost':>9}  chars/token"]
+    for number, entry in enumerate(entries, 1):
+        tokens = sum(view["tokens"] for view in entry["sequences"])
+        kept = sum(view["kept_tokens"] for view in entry["sequences"])
+        try:
+            density = f"{sum(len(part) for view in entry['sequences'] for part in view['text']()) / tokens:>11.2f}"
+        except _DECODE_ERRORS:
+            # Token counts are still facts; only the character count needs the text.
+            density = f"{'undecodable':>11}"
+        lines.append(f"{number:>5}  {entry['split']:<5}  {entry['row']:>9,}  {tokens:>9,}  {tokens - kept:>9,}  {density}")
+    lines.append("Enter v N to print entry N in full.")
+    return "\n".join(lines) + "\n"
+
+
+# Complete prepared text of one entry, in reading order, with the truncation
+# point marked. Nothing is abbreviated: this is what the trainer would tokenize.
+def _truncated_entry(entries, selector):
+    if not selector.isdecimal() or not 1 <= int(selector) <= len(entries):
+        return f"No entry {selector!r}; enter v N with N from 1 to {len(entries):,}.\n"
+    number = int(selector)
+    entry = entries[number - 1]
+    lines = []
+    for position, view in enumerate(entry["sequences"], 1):
+        sequence = f"; sequence {position} of {len(entry['sequences'])}" if len(entry["sequences"]) > 1 else ""
+        lines.append(f"Entry {number}: {entry['split']} row {entry['row']:,}{sequence}; {view['tokens']:,} tokens; "
+                     f"{view['kept_tokens']:,} kept, {view['tokens'] - view['kept_tokens']:,} discarded")
+        # Views decode on demand; see data_profile._truncation_view.
+        try:
+            kept, discarded = view["text"]()
+        except _DECODE_ERRORS as error:
+            return (f"Entry {number} ({entry['split']} row {entry['row']:,}) cannot be decoded by the tokenizer: "
+                    f"{type(error).__name__}: {error}\n")
+        if view["kept_tokens"] == view["tokens"]:
+            # An untruncated branch of a multi-sequence row has no cut to mark.
+            lines.append(kept)
+        elif view["discarded_first"]:
+            lines += [discarded, "---- truncation point: everything above is discarded ----", kept]
+        else:
+            lines += [kept, "---- truncation point: everything below is discarded ----", discarded]
+    lines.append(f"---- end of entry {number} ----")
+    return "\n".join(lines) + "\n"
+
+
 # No durable run state exists yet. Missing consent or failed review I/O must stop
 # startup, unlike a display failure after workers are already owned by the supervisor.
-def confirm(cfg, *, progress=None, assessment=None):
+# `truncated` holds the scan's display entries for rows that will lose tokens; when
+# present the prompt offers to list and print them, which never starts the run.
+def confirm(cfg, *, progress=None, assessment=None, truncated=()):
     suspended = progress.suspended() if progress is not None else contextlib.nullcontext()
     with suspended:
         try:
@@ -851,8 +926,9 @@ def confirm(cfg, *, progress=None, assessment=None):
             sys.stdout.write(render(cfg))
             if assessment is not None:
                 sys.stdout.write(render_assessment(assessment, cfg))
+            view = (f", v to list the {len(truncated):,} rows that will lose tokens," if truncated else "")
             while True:
-                sys.stdout.write("\nPress Enter to continue or q to quit: ")
+                sys.stdout.write(f"\nPress Enter to continue{view} or q to quit: ")
                 sys.stdout.flush()
                 response = sys.stdin.readline()
                 if response == "":
@@ -864,6 +940,12 @@ def confirm(cfg, *, progress=None, assessment=None):
                     sys.stdout.write("Training cancelled.\n")
                     sys.stdout.flush()
                     return False
+                if truncated and answer.lower() == "v":
+                    _write_view(_truncated_list(truncated))
+                    continue
+                if truncated and answer.lower().startswith("v "):
+                    _write_view(_truncated_entry(truncated, answer[2:].strip()))
+                    continue
                 sys.stdout.write("Enter an empty line to continue or q to quit.\n")
         except (OSError, ValueError) as error:
             raise TrlxError("settings review could not read stdin or write stdout; training was not started") from error

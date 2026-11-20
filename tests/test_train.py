@@ -164,7 +164,7 @@ class Supervisor(unittest.TestCase):
             with self.assertRaises(TrlxError) as caught:
                 train.run(self.args)
             self.assertEqual(caught.exception.exit_code, expected)
-        self.assess.assert_called_once_with(self.cfg, 1, progress=getattr(self.args, "progress", None))
+        self.assess.assert_called_once_with(self.cfg, 1, truncated=[], progress=getattr(self.args, "progress", None))
         self.assertIs(self.confirm.call_args.kwargs["assessment"], self.assessment_report)
         self.publish.assert_called_once()
         self.assertEqual(self.publish.call_args.args[0], pathlib.Path("memory-run/assessment.json"))

@@ -94,10 +94,11 @@ def _supervise(args):
     with stage(progress, "validating trainer settings"):
         cfg = config_mod.from_document(document, args.command, path=source)
     config_mod.require_assessment(cfg, source)
-    assessment_report = _assess(cfg, len(physical), progress=progress)
+    truncated = []
+    assessment_report = _assess(cfg, len(physical), truncated=truncated, progress=progress)
     # Metadata and full data scans inform consent; weights and run mutation still wait.
     # Workers consume the saved snapshot later and never repeat this prompt.
-    if not review.confirm(cfg, progress=progress, assessment=assessment_report):
+    if not review.confirm(cfg, progress=progress, assessment=assessment_report, truncated=truncated):
         if progress is not None:
             progress.finish("cancelled")
         return 0
@@ -128,7 +129,9 @@ def _assessment_metadata(model_config):
 
 
 # Profile source rows before confirmation; synthetic evaluation inspection is deferred.
-def _assess(cfg, gpu_count, *, progress=None):
+# `truncated`, when given, receives the review prompt's display entries for rows
+# that will lose tokens; they are not part of the returned report.
+def _assess(cfg, gpu_count, *, truncated=None, progress=None):
     if cfg.dataset.synthetic_dataset_eval and cfg.args.resume_from_checkpoint:
         synthetic_eval.require_saved(pathlib.Path(cfg.args.resume_from_checkpoint).resolve().parent)
     metadata = _assessment_metadata(model_mod.load_config(cfg.model, progress=progress))
@@ -143,7 +146,12 @@ def _assess(cfg, gpu_count, *, progress=None):
     primary_rows = train_set.num_rows
     train_set = _mix_replay(cfg, train_set, progress=progress)
     train_set, eval_set = reasoning.prepare(cfg, processor, train_set, eval_set, progress=progress)
-    profile = data_profile.scan(cfg, processor, train_set, eval_set, primary_rows=primary_rows, progress=progress)
+    train_set, eval_set, excluded = _exclude_truncated(cfg, train_set, eval_set, primary_rows, progress=progress)
+    if excluded is not None:
+        # Primary rows are the prefix of the mixed set; keep the count on the retained rows.
+        primary_rows -= sum(index < primary_rows for index in excluded["train"]["rows"])
+    profile = data_profile.scan(cfg, processor, train_set, eval_set, primary_rows=primary_rows,
+                                inspect=truncated, progress=progress)
     teacher_metadata = None
     teacher_findings = []
     if cfg.teacher is not None:
@@ -160,7 +168,9 @@ def _assess(cfg, gpu_count, *, progress=None):
                                      "recommendation": "Use compatible token-ID meanings for token-level distillation; equal vocabulary sizes are insufficient."})
     findings = assessment.static_findings(cfg, profile, gpu_count, model_metadata=metadata,
                                          teacher_metadata=teacher_metadata) + teacher_findings
-    report = {"version": 1, "method": cfg.method.name, "profile": profile,
+    # Indices are positions in the prepared split before exclusion; the profile and
+    # every finding describe the retained rows only.
+    report = {"version": 1, "method": cfg.method.name, "profile": profile, "excluded_truncated_rows": excluded,
               "model": metadata, "teacher": teacher_metadata, "findings": findings, "quality": None}
     if cfg.assessment.quality_checks:
         independent = quality.load_data(cfg.assessment, progress=progress)
@@ -483,15 +493,24 @@ def _train_worker(args):
     synthetic_callback = None
     if cfg.dataset.synthetic_dataset_eval:
         synthetic_eval.validate_source(train_set)
+    primary = train_set
+    train_set = _mix_replay(cfg, train_set, progress=progress)
+    train_set, eval_set = reasoning.prepare(cfg, processor, train_set, eval_set, progress=progress)
+    train_set, eval_set, excluded = _exclude_truncated(cfg, train_set, eval_set, primary.num_rows, progress=progress)
+    # Synthetic evaluation follows exclusion: summaries are generated only for
+    # primary rows that train, and saved summaries are never themselves filtered.
+    if cfg.dataset.synthetic_dataset_eval:
         if cfg.args.resume_from_checkpoint:
             eval_set = synthetic_eval.load_saved(run_dir, progress=progress)
         else:
+            if excluded is not None:
+                # Primary rows are the prefix of the mixed set, so their indices are unchanged by mixing.
+                dropped = set(excluded["train"]["rows"])
+                primary = primary.select([index for index in range(primary.num_rows) if index not in dropped])
             synthetic_callback = synthetic_eval.callback_class()(
-                train_set, run_dir, template=cfg.prompts["synthetic_eval_summary"],
+                primary, run_dir, template=cfg.prompts["synthetic_eval_summary"],
                 no_staging=getattr(args, "no_staging", False), progress=progress,
             )
-    train_set = _mix_replay(cfg, train_set, progress=progress)
-    train_set, eval_set = reasoning.prepare(cfg, processor, train_set, eval_set, progress=progress)
     if rank == 0:
         evaluation = ("synthetic evaluation rows pending generation" if synthetic_callback is not None
                       else f"{eval_set.num_rows if eval_set is not None else 0} evaluation rows")
@@ -589,8 +608,10 @@ def check(args):
     train_set, eval_set = data_load.load(cfg.dataset, cfg.method.dataset_format, progress=progress,
                                         text_field=getattr(cfg.args, "dataset_text_field", None),
                                         seed=cfg.args.data_seed if cfg.args.data_seed is not None else cfg.args.seed)
+    primary_rows = train_set.num_rows
     train_set = _mix_replay(cfg, train_set, progress=progress)
     train_set, eval_set = reasoning.prepare(cfg, processor, train_set, eval_set, progress=progress)
+    train_set, eval_set, _ = _exclude_truncated(cfg, train_set, eval_set, primary_rows, progress=progress)
     report = preflight.Report()
     # The Trainer creates output_dir on construction. check writes nothing,
     # so a directory that did not exist before is removed if still empty.
@@ -672,6 +693,44 @@ def build_trainer(cfg, model, processor, train_set, eval_set, callbacks, *, prog
 # replay trainer, the flag column, and the reference copy.
 def _replay_kl_on(cfg):
     return cfg.replay is not None and cfg.replay.kl_coef > 0
+
+
+# Removes the rows preparation would truncate when [dataset].exclude_truncated_rows
+# is set. The rows come from the same projection that produces the truncation
+# warning. Every process runs this at the same point, after replay mixing and
+# reasoning preparation, and loads its own assessment processor here: a worker's
+# trainer processor has not yet had chat_template_path applied, and measuring
+# with it would exclude different rows than the supervisor reviewed. Returns,
+# per split, the excluded positions in the prepared (mixed) split and their
+# source tokens, or None when the setting is off. `primary_rows` is the length of
+# the primary prefix of the mixed training set: losing all of it is fatal even
+# when replay rows survive, since a replay-only run is never what was asked for.
+def _exclude_truncated(cfg, train_set, eval_set, primary_rows, *, progress=None):
+    if not cfg.dataset.exclude_truncated_rows:
+        return train_set, eval_set, None
+    processor = model_mod.assessment_processor(cfg, progress=progress)
+    with stage(progress, "excluding rows that would be truncated", visible=True) as activity:
+        entries = []
+        data_profile.scan(cfg, processor, train_set, eval_set, inspect=entries)
+        excluded, kept = {}, {}
+        for name, rows in (("train", train_set), ("eval", eval_set)):
+            if rows is None:
+                continue
+            cut = [entry for entry in entries if entry["split"] == name]
+            indices = {entry["row"] for entry in cut}
+            # Evaluation has no replay rows, so its whole length is the limit.
+            limit = primary_rows if name == "train" else rows.num_rows
+            if sum(index < limit for index in indices) == limit:
+                label = ("evaluation" if name == "eval" else
+                         "training" if limit == rows.num_rows else "primary training")
+                raise TrlxError(f"--exclude-truncated-rows would remove all {limit} {label} rows; "
+                                "increase --max-length or re-chunk the data")
+            excluded[name] = {"rows": sorted(indices),
+                              "source_tokens": sum(view["tokens"] for entry in cut for view in entry["sequences"])}
+            kept[name] = rows.select([index for index in range(rows.num_rows) if index not in indices])
+            activity.note(f"{name}: excluded {len(indices):,} of {rows.num_rows:,} rows "
+                          f"({excluded[name]['source_tokens']:,} source tokens)")
+        return kept["train"], kept.get("eval"), excluded
 
 
 # The train set with [replay].dataset mixed in, or unchanged without a

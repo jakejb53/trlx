@@ -89,7 +89,9 @@ directory at startup; use that path wherever `RUN_DIR` appears below.
 
 Training first inspects model metadata/tokenizers and scans every effective dataset row. It then prints
 tuning settings and an assessment with supporting evidence. Press Enter to load weights and continue,
-or `q` to quit before run files change. Metadata/data downloads and library cache writes can occur first.
+or `q` to quit before run files change. When the assessment reports rows that will lose tokens,
+the prompt also offers `v` to list them and `v N` to print one in full with the truncation point
+marked. Metadata/data downloads and library cache writes can occur first.
 This review also applies to `--tui` and resume. EOF or failed review I/O stops startup with an error;
 `--force` does not skip the review. Quit and relaunch with different overrides to change settings.
 
@@ -323,6 +325,7 @@ dataset filter data.jsonl --max-length text=4000 --out short.jsonl
 
 # Chunk plain text, build preference pairs, or extract prompt/completion rows.
 dataset cpt source.txt --max-tokens 1024 --out chunks.jsonl
+dataset cpt source.txt --max-tokens 4096 --tokenizer MODEL --out chunks.jsonl
 dataset pairs chosen.jsonl rejected.jsonl --strict --out pairs.jsonl
 dataset pairs messages.jsonl --out prompts.jsonl
 
@@ -344,8 +347,10 @@ dataset fields --help
   `len`, `str`, `int`, and `float` are available. Field operations run in the order
   add, remove, rename, swap. Flags may repeat; all filter conditions must pass.
 - Length limits count characters or list items. `cpt`, `chat`, and plain `stats`
-  estimate tokens as characters / 3.5; `stats --model` loads weights for exact
-  token counts and response log-probabilities.
+  estimate tokens as characters / 3.5; dense text (other scripts, heavy punctuation)
+  can run near 2 characters per token and exceed the limit. `cpt --tokenizer MODEL`
+  enforces `--max-tokens` exactly with that model's tokenizer, special tokens included.
+  `stats --model` loads weights for exact token counts and response log-probabilities.
 - `pairs` requires `messages` ending in an assistant turn. Two inputs align by
   user-turn content; unmatched rows are omitted unless `--strict` makes them fatal.
 - `heal` reports every repair, may drop a truncated final JSONL row, and writes
@@ -567,7 +572,7 @@ Choose the measurement that answers your question:
 | Measurement | Data | What it tells you |
 | --- | --- | --- |
 | Ordinary evaluation | A held-out split or a separate evaluation dataset | The trainer's loss and available method-specific metrics, including a step-zero baseline. |
-| Synthetic CPT evaluation | One generated summary per primary `text` row | Ordinary evaluation on summaries while all original rows train; these summaries derive from training material. |
+| Synthetic CPT evaluation | One generated summary per trained primary `text` row | Ordinary evaluation on summaries while all original rows train, less any removed by `--exclude-truncated-rows`; these summaries derive from training material. |
 | Independent quality checks | A separate benchmark dataset and a built-in preset | Task scores such as QA accuracy, JSON validity, or judged writing quality, with individual evidence. |
 | Checkpoint verification | Saved checkpoint and base model | Whether the artifacts load and pass integrity/template checks. |
 
@@ -731,12 +736,23 @@ row order. The selection uses `--data-seed` when set, otherwise `--seed`, and re
 the same source and seed. This option requires percentage-split mode and works for all trainers.
 To persist it, set `shuffle_eval_data = true` in `[dataset]`.
 
+Rows longer than `--max-length` are truncated by default, and the pre-run assessment
+reports them. Add `--exclude-truncated-rows` to remove those rows from training and
+evaluation instead. Exclusion happens after the split, so it never moves rows between
+the two sets. Startup reports the excluded rows and source tokens, and `assessment.json`
+records their indices. Removing every primary training row or every evaluation row stops
+startup. With `[replay]`, over-length replay rows are removed too, so the replay share
+can differ from `fraction`. To persist it, set `exclude_truncated_rows = true` in `[dataset]`.
+
 ```sh
 # Change the held-out share for one run.
 trlx sft --model MODEL --dataset DATA --eval-fraction 0.2
 
 # Randomly hold out the same share instead of taking rows from the end.
 trlx sft --model MODEL --dataset DATA --eval-fraction 0.2 --shuffle-eval-data
+
+# Remove rows longer than --max-length instead of truncating them.
+trlx sft --model MODEL --dataset DATA --max-length 4096 --exclude-truncated-rows
 
 # Use separate training/evaluation files.
 trlx sft --model MODEL --dataset-train train.jsonl --dataset-eval eval.jsonl

@@ -102,6 +102,8 @@ class DatasetSpec:
     shuffle_eval_data: bool = False
     include_reasoning: bool = False
     reasoning_only_loss: bool = False
+    # Remove rows preparation would truncate instead of truncating them (train.py applies it).
+    exclude_truncated_rows: bool = False
 
     # Synthetic rows are generated after model placement, but evaluation is enabled now.
     @property
@@ -508,8 +510,8 @@ def _apply_overrides(doc, overrides, path):
                             "Synthetic evaluation generates its own evaluation data from all training rows. "
                             "Remove the conflicting split/evaluation-source options to use it, or pass "
                             "--no-synthetic-dataset-eval to use your split or separate evaluation file.")
-        # The synthetic mode replaces configured evaluation sources and retains all
-        # primary rows. Persist the resolved form so workers and resume agree.
+        # The synthetic mode replaces configured evaluation sources and holds out no
+        # primary rows for evaluation. Persist the resolved form so workers and resume agree.
         previous = dataset.pop("dataset", None)
         if previous is not None:
             dataset.setdefault("dataset_train", previous)
@@ -847,7 +849,7 @@ def _dataset(path, table):
         raise TrlxError(f"{path}: [dataset].train is no longer supported; use eval_fraction (for example 0.1)")
     _check_keys(path, block, table, ("split", "dataset", "eval_fraction", "dataset_train", "dataset_eval",
                                     "synthetic_dataset_eval", "shuffle_eval_data", "include_reasoning",
-                                    "reasoning_only_loss"))
+                                    "reasoning_only_loss", "exclude_truncated_rows"))
     split = _require(path, block, table, "split", bool)
     reasoning_only_loss = (_require(path, block, table, "reasoning_only_loss", bool)
                            if "reasoning_only_loss" in table else False)
@@ -861,6 +863,8 @@ def _dataset(path, table):
         # Persist the implication so workers and resume compare the same inputs.
         table["include_reasoning"] = include_reasoning = True
     shuffle = _require(path, block, table, "shuffle_eval_data", bool) if "shuffle_eval_data" in table else False
+    exclude_truncated = (_require(path, block, table, "exclude_truncated_rows", bool)
+                         if "exclude_truncated_rows" in table else False)
     if shuffle and not split:
         raise TrlxError(f"{path}: --shuffle-eval-data requires splitting one dataset; it selects which rows "
                         "are held out, rather than shuffling separate training/evaluation files. "
@@ -892,7 +896,7 @@ def _dataset(path, table):
                             "Supply --dataset FILE, not --dataset-train, or set dataset = \"FILE\" under [dataset].")
         return DatasetSpec(True, dataset_ref(path, "[dataset].dataset", table["dataset"]), float(fraction), None,
                            shuffle_eval_data=shuffle, include_reasoning=include_reasoning,
-                           reasoning_only_loss=reasoning_only_loss)
+                           reasoning_only_loss=reasoning_only_loss, exclude_truncated_rows=exclude_truncated)
     for wrong in ("dataset", "eval_fraction"):
         if wrong in table:
             raise TrlxError(f"{path}: [dataset] split = false uses 'dataset_train' and 'dataset_eval'; '{wrong}' is for split = true. "
@@ -904,7 +908,7 @@ def _dataset(path, table):
     eval_ref = dataset_ref(path, "[dataset].dataset_eval", table["dataset_eval"]) if "dataset_eval" in table else None
     return DatasetSpec(False, dataset_ref(path, "[dataset].dataset_train", table["dataset_train"]),
                        None, eval_ref, synthetic, include_reasoning=include_reasoning,
-                       reasoning_only_loss=reasoning_only_loss)
+                       reasoning_only_loss=reasoning_only_loss, exclude_truncated_rows=exclude_truncated)
 
 
 # PEFT validates field combinations after nullable CLI/config values are decoded.

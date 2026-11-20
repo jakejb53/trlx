@@ -263,8 +263,27 @@ def _multimodal(row):
     return False
 
 
+# View of one prepared sequence for the review prompt: token counts now, and
+# `text()` returning the (kept, discarded) text split by `window` on demand.
+# Decoding is deferred so collecting views can never change what the scan
+# reports, and callers that only need counts do no decoding. Display data
+# only; never persisted.
+def _truncation_view(processor, ids, window):
+    tokenizer = getattr(processor, "tokenizer", processor)
+    decode = lambda part: tokenizer.decode(part, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+    ids = list(ids)
+    kept = ids[window]
+    lost = len(ids) - len(kept)
+    # keep_end discards the beginning; every other mode discards the end.
+    discarded = ids[:lost] if window.start is not None else ids[len(kept):]
+    return {"tokens": len(ids), "kept_tokens": len(kept), "discarded_first": window.start is not None,
+            "text": lambda: (decode(kept), decode(discarded))}
+
+
 # Full split projection never silently samples or suppresses invalid rows.
-def _split(cfg, processor, rows, name, progress, template, completion_only):
+# `inspect`, when given, collects one display entry per truncated row for the
+# review prompt; it stays out of the returned profile and so out of assessment.json.
+def _split(cfg, processor, rows, name, progress, template, completion_only, inspect=None):
     args, method = cfg.args, cfg.method.name
     # Only replay KL introduces this marker. With KL off, a source's own replay
     # column remains ordinary semantic content and participates in its identity.
@@ -298,15 +317,23 @@ def _split(cfg, processor, rows, name, progress, template, completion_only):
                     raw_lengths.append(length)
                     detail["raw_tokens"] = length
                     if not packing and not skip:
+                        full = record["input_ids"]
                         record = {key: value[window] for key, value in record.items()}
                         if length > len(record["input_ids"]):
                             result["truncated_rows"].append(index)
+                            if inspect is not None:
+                                inspect.append({"split": name, "row": index,
+                                                "sequences": [_truncation_view(processor, full, window)]})
                         if maximum is not None and not any(label != -100 for label in record["labels"]):
                             result["dropped_rows"].append(index)
                             record = None
                     if record is not None:
                         if packing and args.packing_strategy == "bfd" and length > maximum:
                             result["truncated_rows"].append(index)
+                            if inspect is not None:
+                                # BFD packing keeps the head of an over-long sequence.
+                                inspect.append({"split": name, "row": index, "sequences": [
+                                    _truncation_view(processor, record["input_ids"], slice(None, maximum))]})
                         # A parallel token column follows the SAME packing,
                         # shuffling and overflow slices as labels. It belongs
                         # only to this projection and never enters training data.
@@ -335,6 +362,10 @@ def _split(cfg, processor, rows, name, progress, template, completion_only):
                                                  sum(sum(mask[1:]) for _, mask in kept))
                         if retained != lengths:
                             result["truncated_rows"].append(index)
+                            if inspect is not None:
+                                # One view per branch; an untruncated branch shows nothing discarded.
+                                inspect.append({"split": name, "row": index, "sequences": [
+                                    _truncation_view(processor, ids, window) for ids, _ in branches]})
                         if detail["loss_tokens"] == 0:
                             result["zero_loss_rows"].append(index)
                         if method == "kto":
@@ -425,7 +456,8 @@ def _findings(profile, split):
 
 # Full scan consumes only loaded data and an already configured processor; no
 # model loading, network calls, scorer imports or training preparation side effects.
-def scan(cfg, processor, train_set, eval_set, *, primary_rows=None, progress=None):
+# `inspect` is an optional list that receives display entries for truncated rows.
+def scan(cfg, processor, train_set, eval_set, *, primary_rows=None, inspect=None, progress=None):
     processor = copy.deepcopy(processor)
     template = None
     if cfg.method.name == "sft":
@@ -446,7 +478,7 @@ def scan(cfg, processor, train_set, eval_set, *, primary_rows=None, progress=Non
     if completion_only is None:
         completion_only = bool(train_rows and "prompt" in train_rows[0])
     train, train_examples, train_prompts, contributions = _split(
-        cfg, processor, train_rows, "train", progress, template, completion_only)
+        cfg, processor, train_rows, "train", progress, template, completion_only, inspect)
     result = {"version": 1, "method": cfg.method.name, "train": train, "eval": None,
               "overlap": {"identical_examples": [], "prompts": []}, "findings": _findings(train, "train")}
     if primary_rows is not None:
@@ -467,7 +499,7 @@ def scan(cfg, processor, train_set, eval_set, *, primary_rows=None, progress=Non
                     train["sources"][name][key] = None
     if eval_set is not None:
         evaluation, eval_examples, eval_prompts, _ = _split(
-            cfg, processor, list(eval_set), "eval", progress, template, completion_only)
+            cfg, processor, list(eval_set), "eval", progress, template, completion_only, inspect)
         result["eval"] = evaluation
         result["findings"].extend(_findings(evaluation, "eval"))
         result["overlap"] = _overlap(train_examples, train_prompts, eval_examples, eval_prompts)
