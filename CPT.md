@@ -92,6 +92,31 @@ When rows are already chunked to fit `max_length`, packing has little to gain.
 
 ## 3. Preparing the corpus
 
+### Cleaning
+
+The model reproduces what the corpus contains, including its defects: footnote numbers
+left in the text, markup, web addresses, stray symbols. Clean the text file before
+chunking. From the repository root:
+
+```sh
+python scripts/clean_text.py corpus.txt --min-line-chars 40 --dry-run | less
+python scripts/clean_text.py corpus.txt --min-line-chars 40 --out clean.txt
+```
+
+- `--min-line-chars N` drops a line shorter than N characters unless it ends a sentence;
+  headings and page furniture go this way.
+- Repairs are made in place: mis-decoded characters, footnote numbers, ellipses written
+  as `…` or `. . .` (both become `...`), bullets, web addresses, markup tags, a missing
+  space after a comma, and irregular spacing.
+- A line holding a defect with no repair is dropped whole: a malformed word, a figure
+  reference, a run of three or more capitalised words, or adjacent straight and curly
+  quotes.
+- `--dry-run` writes nothing and prints each change as the line number and rule, the
+  text as it was, and the text as it will be. Read it before writing the output.
+
+The same defect definitions drive the prose rewards in [RL.md](RL.md), so a later RL
+stage penalizes what cleanup removes.
+
 ### Chunking
 
 `dataset cpt` turns a UTF-8 text file into rows with one `text` column, each holding

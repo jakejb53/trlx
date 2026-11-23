@@ -1,0 +1,145 @@
+"""Generation samples for RL runs: collected on the worker, rendered by the supervisor.
+
+TRL keeps the latest generation batch (prompts, completions, per-function rewards,
+advantages, and columns supplied by reward functions) in trainer buffers and can
+print them as a table. trlx reads the same buffers and sends them as one typed
+event, so the supervisor owns the layout and knows the terminal width.
+"""
+
+import math
+import textwrap
+
+from trlx import TrlxError
+
+# A reward function reports the character ranges it matched by passing
+# log_extra("<its name>.spans", ranges), one list of [start, end] per completion.
+SPAN_SUFFIX = ".spans"
+# Width of the plain rendering kept in log.txt, where no terminal exists to measure.
+LOG_WIDTH = 160
+# Private-use placeholders for a flagged range. Each occupies one column while
+# wrapping, exactly like the brackets that replace it when colour is unavailable.
+_OPEN, _CLOSE = "", ""
+
+
+# Inserts the placeholders around the union of `spans` so overlapping reports
+# from several reward functions mark the text once.
+def _mark(text, spans):
+    merged = []
+    for start, end in sorted((max(0, int(s)), min(len(text), int(e))) for s, e in spans):
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    for start, end in reversed(merged):
+        text = text[:start] + _OPEN + text[start:end] + _CLOSE + text[end:]
+    return text
+
+
+# Wraps to `width` keeping the text's own line breaks. A flagged range that
+# crosses a wrap is closed at the line end and reopened on the next line, so a
+# highlight never spills into the other column.
+def _wrap(text, width):
+    lines, flagged = [], False
+    for paragraph in text.split("\n"):
+        for line in textwrap.wrap(paragraph, width, replace_whitespace=False, drop_whitespace=True) or [""]:
+            opened = flagged
+            flagged = line.rfind(_OPEN) > line.rfind(_CLOSE) if (_OPEN in line or _CLOSE in line) else flagged
+            lines.append((_OPEN if opened else "") + line + (_CLOSE if flagged else ""))
+    return lines
+
+
+# Two text columns sharing `width`, then one line of scores, for each sample.
+# Flagged ranges are reverse video with `color`, bracketed without it.
+def render(step, samples, width, *, color):
+    left = max(20, (width - 3) // 2)
+    right = max(20, width - 3 - left)
+    marks = ("\x1b[7m", "\x1b[27m") if color else ("⟦", "⟧")
+    out = [f"Generations at step {step}: {len(samples)} shown"]
+    for number, sample in enumerate(samples, 1):
+        prompt = _wrap(sample["prompt"], left)
+        completion = _wrap(_mark(sample["completion"], sample["spans"]), right)
+        out.append("-" * width)
+        out.append(f"{'Prompt':<{left}} | Completion {number}")
+        for index in range(max(len(prompt), len(completion))):
+            a = prompt[index] if index < len(prompt) else ""
+            b = completion[index] if index < len(completion) else ""
+            out.append(f"{a:<{left}} | {b}".replace(_OPEN, marks[0]).replace(_CLOSE, marks[1]).rstrip())
+        scores = [f"{name} {value:+.2f}" if value is not None else f"{name} n/a" for name, value in sample["scores"].items()]
+        for key in ("total", "advantage"):
+            if sample.get(key) is not None:
+                scores.append(f"{key} {sample[key]:+.2f}")
+        scores += [f"{name}={value}" for name, value in sample["extra"].items()]
+        out.append("  ".join(scores))
+    out.append("-" * width)
+    return "\n".join(out)
+
+
+# None for a missing or non-finite number: JSON cannot carry NaN to the supervisor.
+def _number(value):
+    return float(value) if value is not None and math.isfinite(value) else None
+
+
+# The callback is created lazily so help and config commands do not import transformers.
+def callback_class():
+    from transformers import TrainerCallback
+
+    class CompletionsCallback(TrainerCallback):
+        # `limit` is num_completions_to_print; None shows the whole generation batch.
+        def __init__(self, events, limit):
+            self.events = events
+            self.limit = limit
+            self.trainer = None
+            self.sent = None
+
+        # trlx takes over from TRL's own table. The buffers are trainer internals,
+        # not a public interface, so their absence is reported here, by name.
+        def bind(self, trainer):
+            logs = getattr(trainer, "_logs", None)
+            needed = {"prompt", "completion", "rewards", "advantages", "extra"}
+            if not isinstance(logs, dict) or not needed <= set(logs):
+                raise TrlxError("--log-completions: this trainer does not expose generation buffers "
+                                f"({', '.join(sorted(needed))}); the installed TRL differs from the one trlx "
+                                "was written against. Run without --log-completions.")
+            trainer.log_completions = False
+            self.trainer = trainer
+
+        # Runs inside Trainer.log, while the buffers still hold the batch just scored.
+        # A batch is sent once: the final summary log would otherwise repeat the last one.
+        def on_log(self, args, state, control, logs=None, **kwargs):
+            buffers = self.trainer._logs
+            completions = list(buffers["completion"])
+            if not completions or completions == self.sent:
+                return
+            self.sent = completions
+            prompts, advantages = list(buffers["prompt"]), list(buffers["advantages"])
+            rewards = {name: list(values) for name, values in buffers["rewards"].items()}
+            extra = {name: list(values) for name, values in buffers["extra"].items()}
+            weights = getattr(self.trainer, "reward_weights", None)
+            names = list(getattr(self.trainer, "reward_func_names", []))
+            samples = []
+            for index in range(len(completions) if self.limit is None else min(self.limit, len(completions))):
+                scores = {name: _number(values[index]) for name, values in rewards.items() if index < len(values)}
+                total = None
+                if weights is not None and names and all(name in scores for name in names):
+                    total = sum(float(weight) * scores[name] for weight, name in zip(weights, names)
+                                if scores[name] is not None)
+                samples.append({
+                    "prompt": prompts[index] if isinstance(prompts[index], str) else str(prompts[index]),
+                    "completion": completions[index] if isinstance(completions[index], str) else str(completions[index]),
+                    "scores": scores, "total": total,
+                    "advantage": _number(advantages[index]) if index < len(advantages) else None,
+                    "spans": [span for name, values in extra.items() if name.endswith(SPAN_SUFFIX) and index < len(values)
+                              for span in values[index]],
+                    "extra": {name: str(values[index]) for name, values in extra.items()
+                              if not name.endswith(SPAN_SUFFIX) and index < len(values)},
+                })
+            event = {"kind": "completions", "step": state.global_step, "samples": samples,
+                     "message": render(state.global_step, samples, LOG_WIDTH, color=False)}
+            if self.events is not None:
+                self.events(event)
+            else:
+                print(event["message"], flush=True)
+
+    return CompletionsCallback

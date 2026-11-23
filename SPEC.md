@@ -16,6 +16,8 @@ trlx/              repo root
   trlx/            library for trlx
   dataset/         library for dataset; imports nothing from trl or trlx
   authoring/       agent-run scripts for dataset authoring, driven by dataset-authoring.toml; not packaged
+  scripts/         standalone corpus scripts; not packaged
+  rewards.py       prose-defect reward functions for grpo and rloo; not packaged
   tests/           unittest
 ```
 
@@ -260,6 +262,15 @@ Baselines are reconstructed from retained history on resume and `show`. Missing/
 no baseline difference; the baseline measurement itself shows zero. Each loss and both changes stay
 together when columns wrap.
 
+With `log_completions`, `grpo` and `rloo` show the latest generation batch at each log step, replacing
+TRL's table. Up to `num_completions_to_print` samples appear (all when unset), each as prompt and
+completion in two columns wrapped to the terminal width, then one line with every reward function's
+score, the weighted total, the advantage, and other `log_extra` columns. A reward function marks text by
+calling `log_extra("<function name>.spans", ranges)` with one list of `[start, end]` character ranges per
+completion; the union of marked ranges is shown in reverse video on a terminal and between `⟦ ⟧`
+otherwise. Each batch is shown once. `log.txt` holds a 160-column plain rendering. Rank zero reports.
+A trainer without the expected generation buffers is a fatal error naming the option.
+
 Preflight example text and trained-token text remain in `preflight.json`; terminal
 output retains token counts, mask information, and warnings. Checkpoint completion identifies the verified
 checkpoint directory; only the saving rank announces it. One final command outcome
@@ -480,6 +491,23 @@ Prompt validation and placeholders follow §2.2; absent files never select built
 timeout 120 seconds, retries 2. Optional CLI overrides require positive integer concurrency,
 finite positive timeout, and nonnegative integer retries. `--api-key` names an environment
 variable; neither command needs `run.toml`.
+
+### 3.1 Prose defects
+
+`dataset/prose.py` is the single definition of prose defects for corpus cleanup and RL rewards.
+Each check returns the character ranges of one defect; a check with a mechanical repair also
+carries it. Checks: markup tags, repeated letters, over-long words, footnote numbers fused to text,
+adjacent straight and curly quotes, spaced-out dots, a comma with no following space, the ellipsis
+character, space before an ellipsis, bullets, non-prose characters, bare-number lines, web
+addresses, figure references, and runs of capitalised words.
+
+`scripts/clean_text.py INPUT --min-line-chars N (--out OUTPUT | --dry-run)` applies the repairs
+line by line and drops each line whose remaining defect has none. `--dry-run` writes nothing and
+prints every change with its line number, rule, and before and after text. Per-rule counts go to
+stderr. An existing output requires `--force`.
+
+`rewards.py` exposes one reward function per defect group. Each scores a completion from 0 (clean)
+to −1 (three or more hits) and reports its ranges for the display (§2.4).
 
 ## 4. Tests
 

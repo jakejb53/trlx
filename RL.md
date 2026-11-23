@@ -99,6 +99,9 @@ def reward(prompts, completions, completion_ids, **kwargs) -> list[float | None]
   `completions`, under the column's name. A gold answer column called `answer` is
   `kwargs["answer"]`. TRL also passes `trainer_state`, `log_extra`, and `log_metric`;
   accept `**kwargs` and ignore what you do not use.
+- `log_extra(column, values)` adds one value per completion to the generation display
+  (section 7). A column named `<function name>.spans`, holding a list of `[start, end]`
+  character ranges per completion, marks those ranges in the displayed completion.
 - Return exactly one value per completion. `None` means "this function does not
   score this completion": the completion is excluded from the baseline and gets zero
   advantage if every function returned `None` for it. A wrong length is an error.
@@ -219,6 +222,35 @@ def no_hedge(prompts, completions, **kwargs):
 Unlike the `regex` built-in, a custom function can do anything Python can: call a
 tool, compare against several columns, return `None` for rows it cannot judge, or
 read `trainer_state.global_step` to anneal a penalty.
+
+### Prose-defect rewards
+
+`rewards.py` in the repository root holds penalties for a model that should write plain
+prose. Each returns 0 for a clean completion and falls to −1 at three hits, so
+completions in one group stay distinguishable when all of them contain the defect. Each
+marks what it matched in the generation display.
+
+| Function | Penalizes |
+| --- | --- |
+| `tags` | Markup tags and `<<<` / `>>>` |
+| `malformed_words` | Seven or more of one letter in a row; letter runs over 30 |
+| `empty` | A blank completion (−1) |
+| `stray_numbers` | Footnote digits fused to text (`others.8.`) |
+| `punctuation` | Adjacent straight and curly quotes, `. . .`, a comma with no space after it |
+| `non_prose_chars` | Bullets, ©, emoji, and similar symbols |
+| `ellipsis_char` | The `…` character |
+| `bare_numbers` | A line holding only a number |
+| `urls` | Web addresses |
+| `figures` | `Figure 3`, `Fig. 2` |
+| `caps_run` | Three or more consecutive words in capitals |
+
+```sh
+--reward ./rewards.py:tags --reward ./rewards.py:stray_numbers --reward ./rewards.py:ellipsis_char --reward-weight 0.3
+```
+
+The defects are defined in `dataset/prose.py`, which `scripts/clean_text.py` also uses to
+clean a corpus, so what is removed from training text and what is penalized in
+generations stay the same.
 
 ## 4. Worked example: a surgical penalty
 
@@ -475,6 +507,12 @@ out-of-range values. The ones that matter for RL:
 | `completions/clipped_ratio` | Fraction truncated at `max_completion_length` | Near zero | High: raise the limit or set `--mask-truncated-completions` so cut-off completions are excluded from the loss |
 | `clip_ratio/region_mean` | Fraction of tokens where the policy ratio was clipped | Small | Large: too many steps per generation or too high a learning rate |
 | `entropy` | Policy entropy over completion tokens | Gradual change | Sharp drop: mode collapse |
+
+`--log-completions` shows the generations themselves at each log step: prompt and
+completion side by side, then a line with each reward's score, the weighted total, and
+the advantage. `--num-completions-to-print N` limits how many are shown. Text a reward
+function marked (section 3) is highlighted. Read these before trusting `reward`: they
+show whether a penalty fires on what you meant it to.
 
 Every evaluation and the completion produce a factual recap with loss charts; for RL
 the evaluation `reward` is the figure to watch, because it is measured on prompts

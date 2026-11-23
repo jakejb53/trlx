@@ -355,6 +355,8 @@ dataset fields --help
   user-turn content; unmatched rows are omitted unless `--strict` makes them fatal.
 - `heal` reports every repair, may drop a truncated final JSONL row, and writes
   output even when errors remain; remaining errors produce a nonzero exit.
+- `scripts/clean_text.py` cleans a plain text corpus before `dataset cpt`: it repairs or
+  removes prose defects and has a `--dry-run` that shows every change. See [CPT.md](CPT.md).
 
 ## Training cheat sheet
 
@@ -982,6 +984,12 @@ omitted). Persist factories under the selected method; the `weight` key is optio
 [methods.grpo.rewards]
 funcs = [{name = "reference_match", args = {column = "answer", mode = "equals"}, weight = 1.0}]
 ```
+
+Add `--log-completions` to see generations at each log step, with each reward's score and
+the text a reward function flagged; `--num-completions-to-print N` limits the count.
+
+`rewards.py` in the repository root provides penalties for prose defects (tags, stray
+numbers, URLs, and similar), loaded as `--reward ./rewards.py:NAME`. See [RL.md](RL.md).
 
 ## Tutorial: SFT replay
 
