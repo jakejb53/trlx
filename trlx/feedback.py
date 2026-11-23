@@ -6,12 +6,13 @@ import json
 import logging
 import os
 import select
+import shutil
 import subprocess
 import sys
 import threading
 import time
 
-from trlx import TrlxError, processes, worker_control
+from trlx import TrlxError, completions, processes, worker_control
 from dataset import failures
 
 # Internal inherited descriptor, never a persisted setting or operator override.
@@ -464,6 +465,12 @@ class View:
             entry = self.warnings[key]
             entry[0] += 1
             entry[1].add(source)
+            return
+        if kind == "completions":
+            # The event's `message` is the fixed-width plain form already written to
+            # log.txt. The terminal gets its own rendering at the current width.
+            self.write(completions.render(event["step"], event["samples"],
+                                          shutil.get_terminal_size().columns, color=sys.stderr.isatty()))
             return
         if kind in ("raw", "library", "metric_report"):
             # CLI TrlxError diagnostics use this exact command prefix on stderr;

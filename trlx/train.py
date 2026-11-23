@@ -40,6 +40,7 @@ from trlx import (
     assessment,
     cancellation,
     chat_encoding,
+    completions,
     config as config_mod,
     data_load,
     data_profile,
@@ -533,12 +534,20 @@ def _train_worker(args):
         quality_callback = quality.callback_class()(settings, run_dir, writer, rank,
                                                     no_staging=getattr(args, "no_staging", False), progress=progress)
         callbacks.append(quality_callback)
+    completions_callback = None
+    if rank == 0 and getattr(cfg.args, "log_completions", False):
+        # trlx renders generation samples itself, in place of TRL's table (completions.py).
+        completions_callback = completions.callback_class()(
+            progress.events if progress is not None else None, cfg.args.num_completions_to_print)
+        callbacks.append(completions_callback)
     if rank == 0:
         # Completion quality must publish before this callback closes the sole metrics writer.
         callbacks.append(writer)
     trainer = build_trainer(cfg, model, processor, train_set, eval_set, callbacks, progress=progress)
     # Constructor-internal rank ordering must finish before any worker can leave.
     cancellation.checkpoint("trainer preparation end")
+    if completions_callback is not None:
+        completions_callback.bind(trainer)
     if synthetic_callback is not None:
         synthetic_callback.bind(trainer)
     if quality_callback is not None:
