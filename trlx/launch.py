@@ -8,6 +8,7 @@ once every worker has exited, with every selected device visible (SPEC 2.7).
 """
 
 import os
+import shutil
 import socket
 import sys
 import time
@@ -128,6 +129,14 @@ def _total_memory(physical):
     return [torch.cuda.get_device_properties(i).total_memory for i in range(len(physical))]
 
 
+# Environment for a supervised child. Its stdout is a pipe to the supervisor,
+# so a child that formats for the terminal (for example TRL's completion table)
+# cannot measure it and falls back to 80 columns. COLUMNS carries the
+# supervisor's terminal width, the same value its own renderers use.
+def _child_env(**extra):
+    return dict(os.environ, COLUMNS=str(shutil.get_terminal_size().columns), **extra)
+
+
 # Starts one worker per selected device over the supervisor's resolved snapshot.
 # The collector drains feedback and raw output into log.txt. With one
 # device no distributed variables are set, so accelerate runs single-process.
@@ -138,7 +147,7 @@ def spawn(method, config_path, strategy, physical, collector, *, force=False, no
     port = _free_port() if world > 1 else None
     procs = []
     for rank, device in enumerate(physical):
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=device)
+        env = _child_env(CUDA_VISIBLE_DEVICES=device)
         # The worker control thread owns communicator abort and observes NCCL errors.
         # PyTorch's experimental abort API forbids competing watchdog cleanup.
         env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "0"
@@ -193,7 +202,7 @@ def running(procs):
 # so a model larger than one GPU can spread across them. Output joins
 # log.txt like the workers'.
 def spawn_verify(checkpoint, base, physical, collector, *, force=False, no_staging=False):
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(physical))
+    env = _child_env(CUDA_VISIBLE_DEVICES=",".join(physical))
     cmd = [sys.executable, "-m", "trlx.cli", "verify", str(checkpoint), "--base", base]
     if force:
         cmd.append("--force")
