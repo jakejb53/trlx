@@ -107,7 +107,7 @@ Methods: `sft`, `dpo`, `grpo`, `kto`, `rloo`, `reward`, `distillation`. Stable T
 
 Training options use hyphenated field names; LoRA fields use `--lora-*` (`lora_alpha` becomes `--lora-alpha`). The command line carries flat values only: the shell is the sole quoting layer, string values are literal, and `None` resets a nullable field. Boolean options have positive and negative forms. List fields repeat the flag, one element per occurrence, and replace the configured list; a lone occurrence on a `str | list[str]` field is the plain string. Fixed-size tuples take their elements as positional tokens on one flag. Table fields take `KEY VALUE`, repeatable, merged by key over the configured table; `VALUE` is typed as bool, int, float, or literal text, and `None` deletes `KEY`. `--ranges METRIC LOW HIGH` is repeatable and merged by metric over `[ranges]`. `deepspeed`, `fsdp_config`, and `accelerator_config` take a JSON file path on the CLI; their table forms are config-only. A TOML array or table argument is an error naming the flat form. `--no-lora` and `--no-replay` remove those features for one run; distillation exposes `--teacher`. `--discard-grad-norm-above VALUE` is a CLI-only, per-run setting with no config key or snapshot entry, per `SPEC-discard-updates.md`. Conflicting explicit options are errors.
 
-Rewards (`grpo`, `rloo`) are a flag family. `--reward NAME`, `--reward-regex PATTERN`, `--reward-match COL`, `--reward-phrases`, `--reward-json`, `--reward-length LOW HIGH`, and `--reward-judge RUBRIC_FILE` each declare one entry; every other `--reward-*` flag is a modifier of the nearest preceding declaring flag, and `--reward-weight W` (default 1.0) applies to any of them. A modifier before any declaring flag, one the preceding reward does not accept, or a missing required modifier is an error naming the flags and the accepted modifiers. Any reward flag replaces the configured `[rewards].funcs` list. `reward_weights` has no CLI form; it is derived from entry weights. `trl.rewards` factories that take arguments are config-only.
+Rewards (`grpo`, `rloo`) are a flag family. `--reward NAME`, `--reward-regex PATTERN`, `--reward-match COL`, `--reward-phrases`, `--reward-json`, `--reward-length LOW HIGH`, `--reward-judge RUBRIC_FILE`, and `--reward-fluency MODEL` each declare one entry; every other `--reward-*` flag is a modifier of the nearest preceding declaring flag, and `--reward-weight W` (default 1.0) applies to any of them. A modifier before any declaring flag, one the preceding reward does not accept, or a missing required modifier is an error naming the flags and the accepted modifiers. Any reward flag replaces the configured `[rewards].funcs` list. `reward_weights` has no CLI form; it is derived from entry weights. `trl.rewards` factories that take arguments are config-only.
 
 Fresh and resumed training inspect model metadata, tokenizers, and all effective dataset rows
 (except synthetic evaluation rows, §2.2), then
@@ -271,7 +271,8 @@ completion in two columns wrapped to the terminal width, then one line with ever
 score, the weighted total, the advantage, and other `log_extra` columns. A reward function marks text by
 calling `log_extra("<function name>.spans", ranges)` with one list of `[start, end]` character ranges per
 completion; the union of marked ranges is shown in reverse video on a terminal and between `⟦ ⟧`
-otherwise. Each batch is shown once. `log.txt` holds a 160-column plain rendering. Rank zero reports.
+otherwise. Each batch, identified by its prompts and completions together, is shown once; a repeat prints
+one line naming the step that showed it. `log.txt` holds a 160-column plain rendering. Rank zero reports.
 A trainer without the expected generation buffers is a fatal error naming the option.
 
 Preflight example text and trained-token text remain in `preflight.json`; terminal
@@ -351,6 +352,13 @@ Built into trlx, resolved by bare name alongside `trl.rewards`, each a factory t
   returned number is the reward, without clamping. A reply without a number is a rejected
   reply (§2.10): retried, then fatal with the reply text. No substitute score is used.
   The initialized `.prompt.example` is never used automatically. Batching, timeout, retry.
+- `fluency`: a pass/fail gate from a frozen local chat model (`model`, `dtype`, `batch_size`, all
+  required) asked the operator-authored `prompt_file` question, whose `{text}` placeholder receives the
+  completion. 0 when the first answer token favours the model's single `Yes` token over `No`, else −1;
+  it is an additional gate beside the rule rewards and never grades fluency. A failed completion
+  is marked whole in the completions display. The prompt
+  file follows `rubric_file`'s path and snapshot rules. One scorer copy per training rank. Empty
+  completions are unscored. `scripts/score_prose.py` scores stdin as one completion the same way.
 - `empty_completion`: a completion blank after stripping gets the lowest weighted total among its
   group's scorable non-empty completions, so it ties the worst and never gains a positive advantage;
   a group without one scores its empty completions 0. The trainer sets this reward's value after all

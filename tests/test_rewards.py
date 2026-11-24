@@ -219,7 +219,7 @@ class JudgeProgressTest(unittest.TestCase):
                 entry = RewardEntry("llm_judge", {
                     "url": "https://judge.invalid/v1", "model": "judge", "rubric_file": "judge.prompt",
                     "timeout": 5, "retries": 1, "concurrency": 1, "max_tokens": 16,
-                }, rubric_text="score")
+                }, prompt_text="score")
                 cfg = types.SimpleNamespace(
                     args=types.SimpleNamespace(eval_strategy="no"), teacher=None, rewards=[entry], replay=None,
                     dataset=types.SimpleNamespace(synthetic_dataset_eval=False),
@@ -259,7 +259,7 @@ class JudgeProgressTest(unittest.TestCase):
         args = {"url": "https://judge.invalid/v1", "model": "judge", "rubric_file": "judge.prompt",
                 "timeout": 5, "retries": 0, "concurrency": 1}
         with Progress("trlx grpo rank 0", emit=lines.append) as progress:
-            judge = rewards.resolve([RewardEntry("llm_judge", args, rubric_text="score")], progress=progress)[0]
+            judge = rewards.resolve([RewardEntry("llm_judge", args, prompt_text="score")], progress=progress)[0]
             with patch("dataset.endpoint.urllib.request.urlopen", side_effect=TimeoutError()), \
                  self.assertRaisesRegex(TrlxError, r"\[rewards\].funcs\[0\].*gave up after 1 attempts"):
                 judge(["answer"])
@@ -274,9 +274,107 @@ class JudgeProgressTest(unittest.TestCase):
                 "timeout": 5, "retries": 0, "concurrency": 1}
         with contextlib.redirect_stderr(io.StringIO()) as output, \
              patch("dataset.endpoint.urllib.request.urlopen", return_value=io.BytesIO(reply)):
-            judge = rewards.resolve([RewardEntry("llm_judge", args, rubric_text="score")])[0]
+            judge = rewards.resolve([RewardEntry("llm_judge", args, prompt_text="score")])[0]
             self.assertEqual(judge(["answer"]), [4.0])
         self.assertEqual(output.getvalue(), "")
+
+
+class FluencyTest(unittest.TestCase):
+    # A one-layer GPT-2 with a word-level tokenizer and a minimal chat template,
+    # saved to disk and loaded the way runs load a scorer.
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        from tokenizers import Tokenizer, models, pre_tokenizers
+        from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
+
+        cls.scratch = tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).resolve().parent)
+        root = pathlib.Path(cls.scratch.name)
+        cls.model_dir = root / "scorer"
+        words = ["<eos>", "Yes", "No", "answer", "is", "this", "prose", "the", "cat", "sat", "zq"]
+        core = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="<eos>"))
+        core.pre_tokenizer = pre_tokenizers.Whitespace()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=core, eos_token="<eos>")
+        tokenizer.chat_template = ("{% for m in messages %}{{ m['content'] }} {% endfor %}"
+                                   "{% if add_generation_prompt %}answer{% endif %}")
+        tokenizer.save_pretrained(cls.model_dir)
+        torch.manual_seed(0)
+        config = GPT2Config(vocab_size=len(words), n_positions=32, n_embd=8, n_layer=1, n_head=1,
+                            bos_token_id=0, eos_token_id=0)
+        GPT2LMHeadModel(config).save_pretrained(cls.model_dir)
+        cls.prompt = root / "prose.prompt"
+        cls.prompt.write_text("is this prose {text}", encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.scratch.cleanup()
+
+    def _fluency(self, batch_size=4, **change):
+        return rewards.fluency(WHERE, {"model": str(self.model_dir), "prompt_file": str(self.prompt),
+                                       "dtype": "float32", "batch_size": batch_size, **change})
+
+    # The reward is the model's answer at the answer position: 0 for Yes, -1 for No.
+    def test_score_is_the_models_yes_or_no(self):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(self.model_dir)
+        model = AutoModelForCausalLM.from_pretrained(self.model_dir)
+        texts = ["the cat sat", "zq", "cat cat cat cat", "prose is the cat"]
+        expected = []
+        for text in texts:
+            ids = tokenizer.apply_chat_template([{"role": "user", "content": f"is this prose {text}"}],
+                                                add_generation_prompt=True, tokenize=True)
+            ids = list(ids["input_ids"] if hasattr(ids, "keys") else ids)
+            with torch.inference_mode():
+                logits = model(input_ids=torch.tensor([ids])).logits[0, -1]
+            expected.append(0.0 if logits[1] >= logits[2] else -1.0)
+        self.assertEqual(self._fluency()(texts), expected)
+
+    # A failed gate marks the whole completion; passing and blank completions mark nothing.
+    def test_failures_marked_whole(self):
+        texts = ["the cat sat", "", "zq", "cat cat cat cat"]
+        reported = {}
+        scores = self._fluency()(texts, log_extra=reported.__setitem__)
+        expected = [[[0, len(t)]] if s == -1.0 else [] for t, s in zip(texts, scores)]
+        self.assertEqual(reported, {"fluency.spans": expected})
+
+    # Padding must not change a text's score, and blank completions stay unscored.
+    def test_batching_and_empty(self):
+        texts = ["the cat sat", "", "zq", "  ", [{"role": "assistant", "content": "cat cat cat cat"}]]
+        one = self._fluency(batch_size=1)(texts)
+        many = self._fluency(batch_size=4)(texts)
+        self.assertIsNone(one[1])
+        self.assertIsNone(one[3])
+        for a, b in zip(one, many):
+            if a is None:
+                self.assertIsNone(b)
+            else:
+                self.assertIn(a, (0.0, -1.0))
+                self.assertEqual(a, b)
+
+    def test_args_checked(self):
+        unplaced = pathlib.Path(self.scratch.name) / "unplaced.prompt"
+        unplaced.write_text("is this prose", encoding="utf-8")
+        for change, error in (({"dtype": "floaty"}, "not a torch dtype"), ({"batch_size": 0}, "positive integer"),
+                              ({"extra": 1}, "unknown args"), ({"prompt_file": str(unplaced)}, "missing placeholders")):
+            with self.subTest(change=change), self.assertRaisesRegex(TrlxError, error):
+                self._fluency(**change)
+        with self.assertRaisesRegex(TrlxError, "missing args"):
+            rewards.fluency(WHERE, {"model": str(self.model_dir)})
+
+    # The CLI flag family builds the config entry.
+    def test_cli_entry(self):
+        from trlx import options
+
+        entries = options.reward_entries([
+            ("--reward-fluency", "scorer"), ("--reward-fluency-prompt-file", "prose.prompt"),
+            ("--reward-fluency-dtype", "bfloat16"), ("--reward-fluency-batch-size", 8)])
+        self.assertEqual(entries, [{"name": "fluency", "args": {"model": "scorer", "prompt_file": "prose.prompt",
+                                                                "dtype": "bfloat16", "batch_size": 8}}])
+        with self.assertRaisesRegex(TrlxError, "requires --reward-fluency-prompt-file"):
+            options.reward_entries([("--reward-fluency", "scorer"), ("--reward-fluency-dtype", "bfloat16"),
+                                    ("--reward-fluency-batch-size", 8)])
 
 
 # Stands in for GRPOTrainer: _calculate_rewards returns a fixed gathered matrix,

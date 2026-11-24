@@ -51,8 +51,11 @@ def _wrap(text, width):
 
 
 # Two text columns sharing `width`, then one line of scores, for each sample.
-# Flagged ranges are reverse video with `color`, bracketed without it.
-def render(step, samples, width, *, color):
+# Flagged ranges are reverse video with `color`, bracketed without it. A batch
+# not shown again (`skipped`, the step that showed it) renders as one line saying so.
+def render(step, samples, width, *, color, skipped=None):
+    if skipped is not None:
+        return f"Generations at step {step}: not shown; identical to the batch shown at step {skipped}"
     left = max(20, (width - 3) // 2)
     right = max(20, width - 3 - left)
     marks = ("\x1b[7m", "\x1b[27m") if color else ("⟦", "⟧")
@@ -91,7 +94,9 @@ def callback_class():
             self.events = events
             self.limit = limit
             self.trainer = None
+            # The last batch shown, as (prompts, completions), and the step it was shown at.
             self.sent = None
+            self.sent_step = None
 
         # trlx takes over from TRL's own table. The buffers are trainer internals,
         # not a public interface, so their absence is reported here, by name.
@@ -106,14 +111,22 @@ def callback_class():
             self.trainer = trainer
 
         # Runs inside Trainer.log, while the buffers still hold the batch just scored.
-        # A batch is sent once: the final summary log would otherwise repeat the last one.
+        # A batch is shown once, identified by its prompts and completions together:
+        # a collapsed policy can repeat identical completions for new prompts, and
+        # those are new batches. A repeat (the final summary log, or a batch reused
+        # across steps) is reported as not shown, so the gap is never silent.
         def on_log(self, args, state, control, logs=None, **kwargs):
             buffers = self.trainer._logs
             completions = list(buffers["completion"])
-            if not completions or completions == self.sent:
+            if not completions:
                 return
-            self.sent = completions
             prompts, advantages = list(buffers["prompt"]), list(buffers["advantages"])
+            if (prompts, completions) == self.sent:
+                self._send({"kind": "completions", "step": state.global_step, "samples": [],
+                            "skipped": self.sent_step,
+                            "message": render(state.global_step, [], LOG_WIDTH, color=False, skipped=self.sent_step)})
+                return
+            self.sent, self.sent_step = (prompts, completions), state.global_step
             rewards = {name: list(values) for name, values in buffers["rewards"].items()}
             extra = {name: list(values) for name, values in buffers["extra"].items()}
             weights = getattr(self.trainer, "reward_weights", None)
@@ -135,8 +148,11 @@ def callback_class():
                     "extra": {name: str(values[index]) for name, values in extra.items()
                               if not name.endswith(SPAN_SUFFIX) and index < len(values)},
                 })
-            event = {"kind": "completions", "step": state.global_step, "samples": samples,
-                     "message": render(state.global_step, samples, LOG_WIDTH, color=False)}
+            self._send({"kind": "completions", "step": state.global_step, "samples": samples,
+                        "message": render(state.global_step, samples, LOG_WIDTH, color=False)})
+
+        # Typed event to the supervisor, or plain text when running without one.
+        def _send(self, event):
             if self.events is not None:
                 self.events(event)
             else:

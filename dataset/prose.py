@@ -99,6 +99,16 @@ FOOTNOTE_NUMBERS = Check(_ranges(
 # Straight and curly quotation marks side by side.
 MIXED_QUOTES = Check(_ranges(re.compile(r"['\"][“”‘’]|[“”‘’]['\"]")))
 
+# Three or more quotation marks of any kind in a row. Prose nests at most two
+# ("’”"), so a longer run is never punctuation.
+QUOTE_RUNS = Check(_ranges(re.compile(r"['\"“”‘’]{3,}")))
+
+# A clause mark (, ; :) followed by another clause mark, by ? or !, or by a lone
+# full stop ("widows;, in", "term,. Laws"). A clause mark before an ellipsis
+# (",...") is elision and is left alone, as are ?/! before , ; : ("Mary!,”",
+# "Judge?: Overcoming"), which published prose uses for titles and lists.
+STACKED_PUNCTUATION = Check(_ranges(re.compile(r"[,;:][,;:?!]|[,;:]\.(?!\.)")))
+
 # Full stops separated by spaces (". . ."), written as three plain stops when fixed.
 # Any space before them is part of the defect, so the repair attaches the
 # ellipsis to the preceding word ("on . . . then" -> "on... then").

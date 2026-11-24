@@ -470,7 +470,8 @@ class View:
             # The event's `message` is the fixed-width plain form already written to
             # log.txt. The terminal gets its own rendering at the current width.
             self.write(completions.render(event["step"], event["samples"],
-                                          shutil.get_terminal_size().columns, color=sys.stderr.isatty()))
+                                          shutil.get_terminal_size().columns, color=sys.stderr.isatty(),
+                                          skipped=event.get("skipped")))
             return
         if kind in ("raw", "library", "metric_report"):
             # CLI TrlxError diagnostics use this exact command prefix on stderr;

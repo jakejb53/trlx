@@ -63,9 +63,11 @@ def stray_numbers(prompts, completions, **kwargs):
     return _penalty("stray_numbers", completions, kwargs, prose.FOOTNOTE_NUMBERS)
 
 
-# Straight and curly quotes mixed together, and a comma with no space after it.
+# Straight and curly quotes mixed together, runs of three or more quotes, a comma
+# with no space after it, and stacked punctuation such as ",," or ";.".
 def punctuation(prompts, completions, **kwargs):
-    return _penalty("punctuation", completions, kwargs, prose.MIXED_QUOTES, prose.COMMA_SPACE)
+    return _penalty("punctuation", completions, kwargs, prose.MIXED_QUOTES, prose.QUOTE_RUNS,
+                    prose.COMMA_SPACE, prose.STACKED_PUNCTUATION)
 
 
 # Spaced-out dots (". . .").

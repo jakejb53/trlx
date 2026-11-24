@@ -125,12 +125,20 @@ class PreflightSpec:
 # or module:function); `args` is set only for a table entry carrying args.
 # `weight` is this reward's factor in TRL's reward_weights (1.0 unless the
 # table entry's weight key says otherwise); it is not a factory argument.
+# `prompt_text` holds the reviewed contents of the entry's prompt file, for the
+# built-ins in REWARD_PROMPT_ARGS.
 @dataclasses.dataclass(frozen=True)
 class RewardEntry:
     spec: str
     args: dict | None
-    rubric_text: str | None = None
+    prompt_text: str | None = None
     weight: float = 1.0
+
+
+# Built-in rewards that read an operator prompt file: name -> (args key naming the
+# file, required/allowed placeholders, or None for literal text). The snapshot
+# rewrites that key to the run's copy.
+REWARD_PROMPT_ARGS = {"llm_judge": ("rubric_file", None), "fluency": ("prompt_file", ("text",))}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -276,14 +284,16 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
         })
     if reward_entries:
         for index, entry in enumerate(reward_entries):
-            if entry.spec == "llm_judge":
+            if entry.spec in REWARD_PROMPT_ARGS:
+                key, placeholders = REWARD_PROMPT_ARGS[entry.spec]
                 values = dict(entry.args or {})
-                if "rubric" in values:
+                if entry.spec == "llm_judge" and "rubric" in values:
                     raise TrlxError(f"{path}: llm_judge rubric was removed; save it in a .prompt file and set rubric_file")
-                name = _require(path, f"[rewards].funcs[{index}].args", values, "rubric_file", str)
-                text = _read_prompt(path, name, allowed=None)
+                name = _require(path, f"[rewards].funcs[{index}].args", values, key, str)
+                text = (_read_prompt(path, name, allowed=None) if placeholders is None
+                        else _read_prompt(path, name, required=placeholders, allowed=placeholders))
                 prompt_texts[f"reward_{index}"] = text
-                reward_entries[index] = dataclasses.replace(entry, rubric_text=text)
+                reward_entries[index] = dataclasses.replace(entry, prompt_text=text)
     return RunConfig(
         method=method,
         args=args,

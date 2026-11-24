@@ -340,6 +340,10 @@ REWARD_FLAGS = (
                 "--reward-judge-api-key": "api_key", "--reward-judge-max-tokens": "max_tokens"},
                required=("--reward-judge-url", "--reward-judge-model", "--reward-judge-timeout",
                          "--reward-judge-retries", "--reward-judge-concurrency")),
+    RewardFlag("--reward-fluency", "fluency", ("model",),
+               {"--reward-fluency-prompt-file": "prompt_file", "--reward-fluency-dtype": "dtype",
+                "--reward-fluency-batch-size": "batch_size"},
+               required=("--reward-fluency-prompt-file", "--reward-fluency-dtype", "--reward-fluency-batch-size")),
 )
 REWARD_DECLARING = {kind.flag: kind for kind in REWARD_FLAGS}
 # Built-in factory name -> its declaring flag, for rendering an entry back.
@@ -372,6 +376,11 @@ _REWARD_DECLARATIONS = {
                        "at RUBRIC_FILE, relative to the config directory. Requires --reward-judge-url, "
                        "--reward-judge-model, --reward-judge-timeout, --reward-judge-retries, "
                        "--reward-judge-concurrency; optional --reward-judge-api-key and --reward-judge-max-tokens."),
+    "--reward-fluency": ((str,), ("MODEL",),
+                         "fluency built-in: pass/fail gate, 0 when the frozen local chat model at MODEL (path or HF id), "
+                         "asked the question in --reward-fluency-prompt-file about the completion text, answers Yes "
+                         "(first answer token, Yes vs No), else -1. Requires --reward-fluency-prompt-file, "
+                         "--reward-fluency-dtype, --reward-fluency-batch-size."),
 }
 
 # Modifier flag -> (type, choices, metavar, help). Typed here so a malformed
@@ -396,6 +405,13 @@ _REWARD_MODIFIERS = {
                                "Environment variable holding the credential of the preceding --reward-judge; "
                                "never the key itself."),
     "--reward-judge-max-tokens": (int, None, "N", "Positive response token budget of the preceding --reward-judge."),
+    "--reward-fluency-prompt-file": (str, None, "PROMPT_FILE",
+                                     "Operator-authored .prompt file with one {text} placeholder for the completion, "
+                                     "relative to the config directory, for the preceding --reward-fluency."),
+    "--reward-fluency-dtype": (str, None, "DTYPE", "Torch dtype name of the preceding --reward-fluency's scorer model."),
+    "--reward-fluency-batch-size": (int, None, "N",
+                                    "Positive number of completions per scorer forward pass of the preceding "
+                                    "--reward-fluency."),
     WEIGHT_FLAG: (float, None, "W",
                   "Weight of the preceding reward in TRL's reward_weights; 1.0 when omitted; negative turns the "
                   "reward into a penalty. Config: the weight key of a [rewards].funcs table entry."),

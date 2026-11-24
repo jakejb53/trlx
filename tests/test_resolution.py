@@ -323,7 +323,7 @@ class Resolution(unittest.TestCase):
         with patch.object(config, "_read_prompt", return_value="Score the answer.") as read:
             cfg = self.load("grpo", extra=argv)
         read.assert_called_once_with("run.toml", "judge.prompt", allowed=None)
-        self.assertEqual(cfg.rewards[0].rubric_text, "Score the answer.")
+        self.assertEqual(cfg.rewards[0].prompt_text, "Score the answer.")
         self.assertEqual(cfg.rewards[0].args["timeout"], 5.0)
         self.assertEqual(cfg.prompts, {"reward_0": "Score the answer."})
         with patch.object(train, "write_many_text") as write_prompts:

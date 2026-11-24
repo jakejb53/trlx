@@ -816,7 +816,8 @@ def _write_snapshot(cfg, run_dir, physical, strategy, *, no_staging=False):
                 outputs.append((run_dir / relative, text))
                 if key.startswith("reward_"):
                     index = int(key.removeprefix("reward_"))
-                    document["rewards"]["funcs"][index]["args"]["rubric_file"] = relative
+                    entry = document["rewards"]["funcs"][index]
+                    entry["args"][config_mod.REWARD_PROMPT_ARGS[entry["name"]][0]] = relative
                 else:
                     document["prompts"][key] = relative
             write_many_text(outputs, no_staging=no_staging)

@@ -293,6 +293,107 @@ def llm_judge(where, args, *, progress=None, rubric_text=None):
     return reward
 
 
+# Prose judgement by a frozen local chat model: the operator's prompt (a
+# .prompt file with one {text} placeholder) goes in a user message, and the
+# model's answer, read from the first assistant token over its single "Yes" and
+# "No" tokens, is a pass/fail gate: 0 for Yes (P(Yes) >= P(No)), -1 for No. A
+# gate, not a grade, so fluency never outweighs the rule rewards' defects.
+# Deterministic, no endpoint.
+# Weights load at resolution, on CPU, so a bad model fails at startup; they move
+# to the calling rank's GPU on first use. An empty completion is unscored (None).
+def fluency(where, args, *, prompt_text=None):
+    _args(where, args, {"model": True, "prompt_file": True, "dtype": True, "batch_size": True})
+    from collections.abc import Mapping
+
+    import torch
+    from transformers import AutoTokenizer
+
+    from dataset.prompts import fill
+    from trlx import model as model_mod
+    from trlx.config import ModelSpec
+
+    if not isinstance(args["model"], str):
+        raise TrlxError(f"{where}: model must be a chat model path or HF id")
+    if not isinstance(args["prompt_file"], str) or not args["prompt_file"].strip():
+        raise TrlxError(f"{where}: prompt_file must name an operator-authored .prompt file with a {{text}} placeholder")
+    if not isinstance(args["dtype"], str) or not isinstance(getattr(torch, args["dtype"], None), torch.dtype):
+        raise TrlxError(f"{where}: dtype '{args['dtype']}' is not a torch dtype name (e.g. bfloat16, float32)")
+    batch_size = args["batch_size"]
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise TrlxError(f"{where}: batch_size must be a positive integer")
+    # Config preparation supplies the reviewed contents; direct callers load the file.
+    if prompt_text is None:
+        try:
+            prompt_text = load_prompt(args["prompt_file"], required=("text",), allowed=("text",))
+        except DatasetError as error:
+            raise TrlxError(f"{where}: {error}") from error
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(args["model"])
+        scorer = model_mod.load_model(ModelSpec(args["model"], args["dtype"], None, None), model_mod.CAUSAL)
+    except (OSError, ValueError) as e:
+        raise TrlxError(f"{where}: cannot load scorer model '{args['model']}': {e}")
+    except TrlxError as e:
+        raise TrlxError(f"{where}: {e}")
+    if not tokenizer.chat_template:
+        raise TrlxError(f"{where}: scorer '{args['model']}' has no chat template; choose an instruction-tuned chat model")
+    answers = [tokenizer.encode(word, add_special_tokens=False) for word in ("Yes", "No")]
+    if any(len(ids) != 1 for ids in answers) or answers[0] == answers[1]:
+        raise TrlxError(f"{where}: scorer tokenizer must encode Yes and No as single distinct tokens, got {answers}")
+    answer_ids = [ids[0] for ids in answers]
+    # Only the answer position's logits are needed: run the decoder for hidden
+    # states and apply the output head to that one position per row, instead of
+    # materialising batch x length x vocabulary logits.
+    decoder, head = scorer.get_decoder(), scorer.get_output_embeddings()
+    if decoder is None or head is None:
+        raise TrlxError(f"{where}: scorer '{args['model']}' exposes no decoder and output head; "
+                        "choose a causal chat model")
+    scorer.eval().requires_grad_(False)
+
+    # Token ids of the chat-templated question, ending where the answer starts.
+    def question_ids(text):
+        encoded = tokenizer.apply_chat_template([{"role": "user", "content": fill(prompt_text, text=text)}],
+                                                add_generation_prompt=True, tokenize=True)
+        return list(encoded["input_ids"] if isinstance(encoded, Mapping) else encoded)
+
+    # P(Yes) for each text, one right-padded batch at a time; each row's answer
+    # distribution is read at its own last real position.
+    def p_yes(texts):
+        device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+        if next(scorer.parameters()).device != device:
+            scorer.to(device)
+        pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else answer_ids[1]
+        results = []
+        for offset in range(0, len(texts), batch_size):
+            ids = [question_ids(text) for text in texts[offset:offset + batch_size]]
+            width = max(len(row) for row in ids)
+            input_ids = torch.tensor([row + [pad] * (width - len(row)) for row in ids], device=device)
+            mask = torch.tensor([[1] * len(row) + [0] * (width - len(row)) for row in ids], device=device)
+            last = torch.tensor([len(row) - 1 for row in ids], device=device)
+            with torch.inference_mode():
+                hidden = decoder(input_ids=input_ids, attention_mask=mask, use_cache=False).last_hidden_state
+                logits = head(hidden[torch.arange(len(ids), device=device), last])
+                # Any final logit transform a model applies (scaling, softcapping) is
+                # monotonic, so it cannot change which of Yes and No is larger.
+                pair = logits[:, answer_ids].float()
+                results.extend(torch.softmax(pair, dim=1)[:, 0].tolist())
+        return results
+
+    def reward(completions, **kwargs):
+        texts = [completion_text(c) for c in completions]
+        scored = [i for i, text in enumerate(texts) if text.strip()]
+        scores = [None] * len(texts)
+        for i, p in zip(scored, p_yes([texts[i] for i in scored])):
+            scores[i] = 0.0 if p >= 0.5 else -1.0
+        # A failed gate marks the whole completion in the completions display (SPEC 2.4).
+        report = kwargs.get("log_extra")
+        if report is not None:
+            report("fluency.spans", [[[0, len(text)]] if score == -1.0 else [] for text, score in zip(texts, scores)])
+        return scores
+
+    reward.__name__ = "fluency"
+    return reward
+
+
 EMPTY_COMPLETION = "empty_completion"
 
 
@@ -375,6 +476,7 @@ BUILTINS = {
     "json_valid": json_valid,
     "length_window": length_window,
     "llm_judge": llm_judge,
+    "fluency": fluency,
     EMPTY_COMPLETION: empty_completion,
 }
 
@@ -393,7 +495,9 @@ def resolve(entries, *, progress=None):
         name, args = entry.spec, entry.args
         # Only the endpoint-backed factory needs the worker's progress reporter.
         if name == "llm_judge":
-            funcs.append(llm_judge(where, args or {}, progress=progress, rubric_text=entry.rubric_text))
+            funcs.append(llm_judge(where, args or {}, progress=progress, rubric_text=entry.prompt_text))
+        elif name == "fluency":
+            funcs.append(fluency(where, args or {}, prompt_text=entry.prompt_text))
         elif name in BUILTINS:
             funcs.append(BUILTINS[name](where, args or {}))
         elif hasattr(trl.rewards, name):
