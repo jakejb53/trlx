@@ -46,7 +46,9 @@ class Cell:
 
 
 # One displayed row: the record's progress fields plus a Cell per [ranges]
-# metric, in [ranges] order.
+# metric, in [ranges] order. `discarded` and `warmup` mirror the record's
+# optional flags: this step's update was skipped by --discard-grad-norm-above,
+# or its logged learning rate was a warmup rate.
 @dataclasses.dataclass(frozen=True)
 class Row:
     step: int
@@ -55,6 +57,8 @@ class Row:
     num_train_epochs: float
     eval: bool
     cells: dict
+    discarded: bool = False
+    warmup: bool = False
 
 
 # Turns metric records (metrics.read) into Rows. The change column compares
@@ -76,5 +80,6 @@ def evaluate(records, ranges):
             change = value - previous[metric] if metric in previous else None
             previous[metric] = value
             cells[metric] = Cell(value, change, not low <= value <= high)
-        rows.append(Row(rec["step"], rec["max_steps"], rec["epoch"], rec["num_train_epochs"], rec["eval"], cells))
+        rows.append(Row(rec["step"], rec["max_steps"], rec["epoch"], rec["num_train_epochs"], rec["eval"], cells,
+                        rec.get("discarded", False), rec.get("warmup", False)))
     return rows

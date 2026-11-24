@@ -12,6 +12,10 @@ the call carried eval_-prefixed keys, which is how transformers reports an
 evaluation pass. Independent quality records also set `eval`, carry a `quality`
 context (phase, preset, series, status), and use `quality/` metric names; they do
 not call Trainer.log or change its scheduling. `time` correlates with log.txt.
+A training record whose own step's update was discarded by
+--discard-grad-norm-above also carries `"discarded": true`; `log` still holds
+that step's measured grad_norm. A training record whose logged learning_rate
+was applied inside the scheduler's warmup carries `"warmup": true`.
 
 The callback imports transformers lazily so `show` never pays for it.
 """
@@ -86,9 +90,10 @@ def activity_callback_class():
 
 
 # Builds one record from a Trainer.log call. Separated from the callback so it
-# can be tested with a fabricated state and without transformers.
-def record(state, logs, now):
-    return {
+# can be tested with a fabricated state and without transformers. `discarded`
+# and `warmup` appear only when true, so records without them are unchanged.
+def record(state, logs, now, *, discarded=False, warmup=False):
+    item = {
         "step": state.global_step,
         "max_steps": state.max_steps,
         # Trainer reports epoch as a float fraction; the state value is the
@@ -99,11 +104,35 @@ def record(state, logs, now):
         "time": now,
         "log": logs,
     }
+    if discarded:
+        item["discarded"] = True
+    if warmup:
+        item["warmup"] = True
+    return item
+
+
+# Whether the update about to run uses a warmup learning rate. The scheduler's
+# own counter is authoritative: LambdaLR evaluates its schedule at last_epoch,
+# which advances only when the scheduler steps (skipped fp16 updates do not
+# advance it) and which resume restores. Schedule functions without a
+# num_warmup_steps parameter (constant, reduce_lr_on_plateau, greedy) ignore
+# warmup; the rest warm up while the counter is below the count
+# Trainer.create_scheduler passes, args.get_warmup_steps(max_steps).
+def in_warmup(args, max_steps, lr_scheduler):
+    import inspect
+    from transformers.optimization import TYPE_TO_SCHEDULER_FUNCTION
+    from transformers.trainer_utils import SchedulerType
+
+    schedule = TYPE_TO_SCHEDULER_FUNCTION[SchedulerType(args.lr_scheduler_type)]
+    if "num_warmup_steps" not in inspect.signature(schedule).parameters:
+        return False
+    return lr_scheduler.last_epoch < args.get_warmup_steps(max_steps)
 
 
 # Returns the TrainerCallback class. A function rather than a module-level
-# class so importing this module does not import transformers.
+# class so importing this module does not import transformers or torch.
 def callback_class():
+    import torch
     from transformers import TrainerCallback
 
     # Rank 0 owns this file (SPEC 2.5): train.py attaches the callback on
@@ -121,12 +150,47 @@ def callback_class():
             self.events = events
             self.records = read(self.path) if assessment_settings is not None and self.path.exists() else []
             self._final_metrics_reported = False
+            self._trainer = None
+            self._warmup = False
+            self._warmup_unknown_reported = False
+
+        # The trainer owns the per-step discard decision; callbacks receive no
+        # trainer reference, so the worker binds it once the trainer exists.
+        def bind(self, trainer):
+            self._trainer = trainer
+
+        # Runs before every optimizer and scheduler step. The Trainer logs the
+        # learning rate read between those two steps, so the scheduler state
+        # seen here selects the rate the next training record reports.
+        # Transformers' warmup rules describe only its own torch schedulers; a
+        # scheduler owned elsewhere (a DeepSpeed config's "scheduler") follows
+        # its own settings, so its records carry no flag and the run says so once.
+        def on_pre_optimizer_step(self, args, state, control, lr_scheduler=None, **kwargs):
+            if isinstance(lr_scheduler, torch.optim.lr_scheduler.LRScheduler):
+                self._warmup = in_warmup(args, state.max_steps, lr_scheduler)
+                return
+            self._warmup = False
+            if not self._warmup_unknown_reported:
+                self._warmup_unknown_reported = True
+                message = (f"learning-rate warmup is not marked: the scheduler ({type(lr_scheduler).__name__}) "
+                           "is not a Transformers torch scheduler")
+                if self.events is not None:
+                    self.events({"kind": "note", "message": message, "visible": True})
+                else:
+                    print(message, flush=True)
 
         # Persist and flush each trainer record so live readers see progress immediately.
+        # Trainer.log follows the optimizer step in the same iteration, so the
+        # trainer's flags describe the step this training record logs. Only
+        # training records carry grad_norm and learning_rate; evaluation and
+        # summary records never describe an update.
         def on_log(self, args, state, control, logs=None, **kwargs):
             if logs is None:
                 return
-            self._append(record(state, logs, time.time()))
+            discarded = (self._trainer is not None and "grad_norm" in logs
+                         and getattr(self._trainer, "step_discarded", False))
+            warmup = "learning_rate" in logs and self._warmup
+            self._append(record(state, logs, time.time(), discarded=discarded, warmup=warmup))
 
         # Training registers the quality callback first, so its scheduled evidence
         # is already durable when this evaluation-level report runs.
@@ -242,6 +306,10 @@ def _parse(path, number, line):
         raise TrlxError(f"{path}: line {number}: record missing {', '.join(missing)}")
     if not isinstance(rec["log"], dict):
         raise TrlxError(f"{path}: line {number}: 'log' is not an object")
+    # The writer emits these keys only as true; anything else is not ours.
+    for flag in ("discarded", "warmup"):
+        if flag in rec and rec[flag] is not True:
+            raise TrlxError(f"{path}: line {number}: '{flag}' must be true when present")
     if "quality" in rec:
         context = rec["quality"]
         if not isinstance(context, dict):

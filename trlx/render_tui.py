@@ -119,6 +119,8 @@ def _metrics_pane(win, y, width, state, rows_fit):
         for metric, cell in row.cells.items():
             pair = f"{render_lines.format_value(cell):>{VALUE_WIDTH}} {render_lines.format_change(cell):>{CHANGE_WIDTH}}"
             line += " " + pair.rjust(_pair_width(metric))
+        if row.discarded:
+            line += "  " + render_lines.DISCARDED_MARK
         _put(win, y + 2 + i, 0, line)
     return y + 2 + rows_fit
 

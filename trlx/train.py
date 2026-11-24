@@ -95,6 +95,7 @@ def _supervise(args):
     with stage(progress, "validating trainer settings"):
         cfg = config_mod.from_document(document, args.command, path=source)
     config_mod.require_assessment(cfg, source)
+    _check_discard_supported(args, cfg)
     truncated = []
     assessment_report = _assess(cfg, len(physical), truncated=truncated, progress=progress)
     # Metadata and full data scans inform consent; weights and run mutation still wait.
@@ -120,6 +121,16 @@ def _supervise(args):
         except OSError as e:
             raise TrlxError(f"{e.filename or run_dir}: training supervisor I/O failed: {e}; "
                             "check available space and permissions") from e
+
+
+# The discard hook skips an update by clearing parameter gradients. DeepSpeed
+# keeps gradients inside its engine and steps from there, so under DeepSpeed a
+# "discarded" update would still be applied. Refuse before anything loads.
+def _check_discard_supported(args, cfg):
+    if getattr(args, "discard_grad_norm_above", None) is not None and getattr(cfg.args, "deepspeed", None):
+        raise TrlxError("--discard-grad-norm-above cannot be used with deepspeed: DeepSpeed applies updates from "
+                        "its own gradient copies, so discarded updates would still change the weights; remove "
+                        "--discard-grad-norm-above or the deepspeed setting")
 
 
 # Text-config facts are explicit metadata, not inferred capabilities or estimates of learning quality.
@@ -259,7 +270,8 @@ def _run_job(args, cfg, run_dir, physical, strategy, startup, *, assessment_repo
             on_display_error(error)
         with stage(progress, "starting training workers", total=len(physical), unit="workers") as activity:
             workers = launch.spawn(args.command, str(snapshot), strategy, physical, collector,
-                                   force=getattr(args, "force", False), no_staging=getattr(args, "no_staging", False))
+                                   force=getattr(args, "force", False), no_staging=getattr(args, "no_staging", False),
+                                   discard_grad_norm_above=getattr(args, "discard_grad_norm_above", None))
             activity.update(len(workers))
         start_verify = None
         if not args.no_verify:
@@ -543,9 +555,12 @@ def _train_worker(args):
     if rank == 0:
         # Completion quality must publish before this callback closes the sole metrics writer.
         callbacks.append(writer)
-    trainer = build_trainer(cfg, model, processor, train_set, eval_set, callbacks, progress=progress)
+    trainer = build_trainer(cfg, model, processor, train_set, eval_set, callbacks, progress=progress,
+                            discard_grad_norm_above=getattr(args, "discard_grad_norm_above", None))
     # Constructor-internal rank ordering must finish before any worker can leave.
     cancellation.checkpoint("trainer preparation end")
+    if writer is not None:
+        writer.bind(trainer)
     if completions_callback is not None:
         completions_callback.bind(trainer)
     if synthetic_callback is not None:
@@ -646,7 +661,10 @@ def check(args):
 
 # The method's trainer over loaded objects, as every worker and `check`
 # build it. Metrics remain in metrics.jsonl; operational feedback goes to the log.
-def build_trainer(cfg, model, processor, train_set, eval_set, callbacks, *, progress=None):
+# `discard_grad_norm_above` is the CLI-only spike threshold (None: disabled); see
+# diagnostics.trainer_class for how a discarded update is skipped.
+def build_trainer(cfg, model, processor, train_set, eval_set, callbacks, *, progress=None,
+                  discard_grad_norm_above=None):
     cfg.args.disable_tqdm = True
     # An explicit Jinja source owns both rendering and response parsing inside the trainer.
     if getattr(cfg.args, "chat_template_path", None):
@@ -695,6 +713,7 @@ def build_trainer(cfg, model, processor, train_set, eval_set, callbacks, *, prog
         # model (SPEC 2.6 fatal); reported against the config key.
         raise TrlxError(f"[peft].target_modules {cfg.peft.target_modules!r}: {e}")
     _remove_stock_reporters(trainer)
+    trainer.discard_grad_norm_above = discard_grad_norm_above
     return trainer
 
 

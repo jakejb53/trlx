@@ -549,6 +549,18 @@ and validation results. Inspect saved results with `trlx show RUN_DIR` or add `-
 `metrics.jsonl` is the authoritative metric history; `log.txt` retains full diagnostics
 with their sources. Display failure stops presentation while supervision continues.
 
+To skip optimizer updates whose gradient norm spikes, pass a threshold for the run:
+
+```sh
+trlx sft --model MODEL --dataset DATA --discard-grad-norm-above 2.0
+```
+
+An update whose pre-clip `grad_norm` is above the threshold, NaN, or infinite leaves
+the weights and optimizer state unchanged; the step still counts. Its `metrics.jsonl`
+record carries `"discarded": true` and its row is tagged `discarded`. The threshold is
+not saved in the run config, so pass it again on resume. It cannot be combined with
+`deepspeed`.
+
 Both tools report current operations, measured counts when available, retries, and
 final outcome with elapsed time. Opaque operations have no inferred percentage.
 After ten seconds without feedback, ordinary command waiting notices show elapsed
@@ -591,7 +603,8 @@ Training starts at the first logged loss, not the whole-run average. Accuracy ch
 Reports appear inline and in `log.txt` and add no evaluation passes. Ordinary terminal output omits rank
 prefixes; explicit diagnostics and log lines retain source attribution.
 Line-mode metric tables retain their column headers, use `Change` for differences, and omit repeated legend sentences.
-They show `training_loss`, the latest measured `eval_loss`, and its `eval_step` together, including on
+They show `train_loss`, the latest measured `eval_loss` and its `eval_step`, and `learning_rate`
+(six decimals, led by `(w)` during warmup) together, including on
 resume and in `trlx show`. Blank evaluation fields mean no evaluation has been recorded yet.
 
 When ordinary evaluation is enabled, fresh runs measure the starting model at step zero using the
@@ -800,6 +813,9 @@ are errors. No endpoint, separate model load, or cross-run cache is involved.
 LoRA is enabled by default: rank 8, alpha 16, dropout 0.05, and `all-linear` targets.
 It trains small adapters instead of all base weights. Higher rank adds trainable
 capacity and memory use. `all-linear` may include vision layers in multimodal models.
+A full fine-tune (`--no-lora`) of a multimodal model on text-only data leaves those
+layers without gradients; under `ddp`, which `auto` selects when the model fits one
+GPU, add `--ddp-find-unused-parameters` or the second step fails.
 
 ```sh
 trlx sft --model MODEL --dataset DATA --lora-r 16 --lora-alpha 32

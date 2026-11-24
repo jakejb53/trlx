@@ -6,6 +6,7 @@ anywhere else must be an error naming the line.
 """
 
 import json
+import math
 import pathlib
 import tempfile
 import types
@@ -102,6 +103,35 @@ class Record(MetricsCase):
         cb.on_train_end(None, self.state(step=2), None)
         records = metrics.read(self.path)
         self.assertEqual([(r["step"], r["eval"]) for r in records], [(1, False), (2, True)])
+
+    # The discard flag is top-level and present only when true; the trainer dict stays verbatim.
+    def test_discarded_record(self):
+        plain = metrics.record(self.state(), {"loss": 1.5, "grad_norm": 9.0}, 0.0)
+        self.assertNotIn("discarded", plain)
+        marked = metrics.record(self.state(), {"loss": 1.5, "grad_norm": 9.0}, 0.0, discarded=True)
+        self.assertIs(marked["discarded"], True)
+        self.assertEqual(marked["log"], {"loss": 1.5, "grad_norm": 9.0})
+
+    # The bound trainer's decision marks only training records, which carry grad_norm.
+    def test_callback_marks_discarded_training_record_only(self):
+        cb = metrics.callback_class()(self.dir)
+        trainer = types.SimpleNamespace(step_discarded=True)
+        cb.bind(trainer)
+        cb.on_log(None, self.state(step=1), None, logs={"loss": 2.0, "grad_norm": float("nan")})
+        cb.on_log(None, self.state(step=1), None, logs={"eval_loss": 1.0})
+        trainer.step_discarded = False
+        cb.on_log(None, self.state(step=2), None, logs={"loss": 1.9, "grad_norm": 0.3})
+        cb.on_train_end(None, self.state(step=2), None)
+        records = metrics.read(self.path)
+        self.assertEqual([r.get("discarded", False) for r in records], [True, False, False])
+        self.assertTrue(math.isnan(records[0]["log"]["grad_norm"]))
+
+    # Only the writer's own spelling is accepted.
+    def test_reader_rejects_non_true_discarded(self):
+        r = rec(1, {"loss": 1.0})
+        r["discarded"] = False
+        with self.assertRaisesRegex(TrlxError, "line 1: 'discarded' must be true"):
+            metrics.read(self.write(json.dumps(r) + "\n"))
 
     # A full disk after opening the log is still an actionable metrics-path error.
     def test_callback_write_failure_names_metrics(self):
@@ -233,6 +263,24 @@ class Lines(unittest.TestCase):
         # A metric absent from a record renders blank, never "None".
         self.assertNotIn("None", text)
 
+    # A discarded step's row carries the mark in fixed and streaming displays.
+    def test_discarded_row_marked(self):
+        table = {"loss": (0.0, 2.0), "eval_loss": (0.0, 2.0)}
+        discarded = rec(2, {"loss": 0.9})
+        discarded["discarded"] = True
+        records = [rec(1, {"loss": 1.0}), discarded]
+        rows = ranges.evaluate(records, table)
+        self.assertEqual([r.discarded for r in rows], [False, True])
+        lines = render_lines.render(rows, table).split("\n")
+        self.assertNotIn(render_lines.DISCARDED_MARK, lines[1])
+        self.assertTrue(lines[2].endswith(render_lines.DISCARDED_MARK))
+        output = []
+        stream = render_lines.Stream(table, output.append)
+        for record, row in zip(records, rows):
+            stream.record(record, row)
+        self.assertNotIn(render_lines.DISCARDED_MARK, output[1])
+        self.assertTrue(output[-1].endswith(render_lines.DISCARDED_MARK))
+
 
 class StreamingLines(unittest.TestCase):
     # Evaluate full history outside the renderer, as the supervisor does on resume: retained
@@ -257,7 +305,7 @@ class StreamingLines(unittest.TestCase):
         self.assertEqual(len(output), 4)
         heading = output[0].split()
         self.assertEqual(heading[:4], ["step", "epoch", "%", "eval_step"])
-        self.assertIn("training_loss", heading)
+        self.assertIn("train_loss", heading)
         self.assertIn("eval_loss", heading)
         self.assertIn("1/100", output[1])
         self.assertIn("1.000", output[1])
@@ -284,7 +332,7 @@ class StreamingLines(unittest.TestCase):
     def test_columns_change_repeats_headings(self):
         table = {"loss": (0, 2), "grad_norm": (0, 1)}
         _, output = self.display([rec(1, {"loss": 1.0}),
-                                  rec(2, {"loss": 0.5, "grad_norm": 0.1})], table)
+                                  rec(2, {"loss": 0.5, "grad_norm": 0.1})], table, width=160)
         self.assertEqual(len(output), 4)
         self.assertNotIn("grad_norm", output[0])
         self.assertNotIn("grad_norm", output[1])
@@ -303,13 +351,13 @@ class StreamingLines(unittest.TestCase):
         self.assertEqual(groups, [f"Training metrics ({index}/3):" for index in (1, 2, 3)])
         self.assertEqual(len(output), 9)
         text = "\n".join(output)
-        self.assertIn("mean_token_accuracy", text)
+        self.assertIn("tok_acc", text)
         self.assertIn("0.800", text)
         self.assertIn("0.125", text)
         self.assertEqual(sum("1/100" in line for line in output), 3)
         for line in output:
             self.assertLessEqual(len(line), 90)
-        self.assertEqual(output[7].split()[4:], ["mean_token_accuracy", "Change", "grad_norm", "Change"])
+        self.assertEqual(output[7].split()[4:], ["tok_acc", "Change", "grad_norm", "Change"])
         self.assertEqual(output[8].split()[3:], ["0.800", "0.125"])
 
     # Summary fields are useful even when none are configured as table metrics.

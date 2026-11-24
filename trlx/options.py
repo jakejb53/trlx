@@ -3,6 +3,7 @@
 import argparse
 import dataclasses
 import enum
+import math
 import re
 import textwrap
 import types
@@ -537,6 +538,19 @@ def removed_verification_prompts(value):
     raise argparse.ArgumentTypeError("prompt-based verification was removed; remove this option")
 
 
+# --discard-grad-norm-above threshold (SPEC-discard-updates.md). A norm is only
+# ever compared against a finite positive limit; NaN and infinity are what the
+# limit rejects, never a limit themselves.
+def discard_threshold(raw):
+    try:
+        value = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a finite positive number, got {raw!r}")
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"expected a finite positive number, got {raw!r}")
+    return value
+
+
 # Metavars for fixed tuples whose positions have conventional names.
 _TUPLE_METAVARS = {"reward_clip_range": ("LOW", "HIGH"), "layer_replication": ("START", "END")}
 
@@ -701,6 +715,14 @@ def add_training_options(parser, method_name):
     model.add_argument("--verify-prompts", type=removed_verification_prompts, help=argparse.SUPPRESS)
 
     common = parser.add_argument_group("Training settings")
+    # CLI only, never a config override: it is absent from config resolution and
+    # the snapshot, and the supervisor hands it to workers on their command line.
+    common.add_argument(
+        "--discard-grad-norm-above", type=discard_threshold, default=None, metavar="VALUE",
+        help="Discard any optimizer update whose pre-clip gradient norm (the logged grad_norm) is above VALUE, "
+             "NaN, or infinite: weights and optimizer state stay unchanged, the step still counts, and "
+             "metrics.jsonl marks it discarded. VALUE is a finite positive number. This run only; not saved "
+             "in the run config, so pass it again on resume. Default: disabled.")
     specific = parser.add_argument_group(f"{method_name} settings")
     shared_names = {field.name for field in dataclasses.fields(TrainingArguments)}
     hints = typing.get_type_hints(method.config_cls)

@@ -248,7 +248,8 @@ class Supervisor(unittest.TestCase):
         self.args.force = True
         self.args.no_staging = True
         self._assert_completed()
-        self.assertEqual(self.spawn.call_args.kwargs, {"force": True, "no_staging": True})
+        self.assertEqual(self.spawn.call_args.kwargs,
+                         {"force": True, "no_staging": True, "discard_grad_norm_above": None})
         self.assertEqual(self.spawn_verify.call_args.kwargs, {"force": True, "no_staging": True})
         self.assertEqual(self.snapshot.call_args.kwargs, {"no_staging": True})
 

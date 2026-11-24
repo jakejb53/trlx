@@ -142,7 +142,8 @@ def _child_env(**extra):
 # device no distributed variables are set, so accelerate runs single-process.
 # Complete the cohort before propagating Ctrl+C: a subset cannot rendezvous.
 @processes.defer_interrupt()
-def spawn(method, config_path, strategy, physical, collector, *, force=False, no_staging=False):
+def spawn(method, config_path, strategy, physical, collector, *, force=False, no_staging=False,
+          discard_grad_norm_above=None):
     world = len(physical)
     port = _free_port() if world > 1 else None
     procs = []
@@ -169,6 +170,10 @@ def spawn(method, config_path, strategy, physical, collector, *, force=False, no
             cmd.append("--force")
         if no_staging:
             cmd.append("--no-staging")
+        # CLI-only, so absent from the snapshot: workers learn it only from here.
+        # repr() round-trips the float exactly, so every rank compares the same limit.
+        if discard_grad_norm_above is not None:
+            cmd += ["--discard-grad-norm-above", repr(discard_grad_norm_above)]
         try:
             procs.append(collector.spawn(cmd, env, f"rank {rank}"))
         except OSError as e:

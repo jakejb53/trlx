@@ -257,6 +257,32 @@ class TrainerDiagnostics:
             return super()._save_checkpoint(model, trial, *args, **kwargs)
 
 
-# A common mixin covers all selected trainer classes, including the replay subclass.
+class SpikeDiscard:
+    # SPEC-discard-updates.md. build_trainer sets the threshold; None disables it.
+    # step_discarded describes the most recent optimizer step; the metrics writer
+    # reads it when that step is logged.
+    discard_grad_norm_above = None
+    step_discarded = False
+
+    # Transformers calls this once per optimizer step, after all accumulation
+    # passes and ranks, immediately before optimizer.step(). The returned value is
+    # the pre-clip global norm the Trainer logs, identical on every rank, so all
+    # ranks make the same decision without communicating.
+    def _get_grad_norm(self, model, grad_norm=None):
+        norm = super()._get_grad_norm(model, grad_norm=grad_norm)
+        limit = self.discard_grad_norm_above
+        # `not <=` is true for NaN and infinity as well as norms above the limit.
+        self.step_discarded = limit is not None and not float(norm) <= limit
+        if self.step_discarded:
+            # Torch optimizers skip parameters whose gradient is None: no weight,
+            # moment, step-count, or weight-decay change. The Trainer's
+            # optimizer.step() that follows is therefore a no-op, while the
+            # scheduler step, zero_grad, and global_step advance as usual.
+            for parameter in model.parameters():
+                parameter.grad = None
+        return norm
+
+
+# Common mixins cover all selected trainer classes, including the replay subclass.
 def trainer_class(base):
-    return type(f"Diagnostic{base.__name__}", (TrainerDiagnostics, base), {"__module__": __name__})
+    return type(f"Diagnostic{base.__name__}", (TrainerDiagnostics, SpikeDiscard, base), {"__module__": __name__})

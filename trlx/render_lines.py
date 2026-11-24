@@ -24,11 +24,23 @@ MIN_METRIC_WIDTH = 10
 # from the left; the eval mark is its own column so it never shifts metrics.
 OUT_OF_RANGE = "!"
 EVAL_MARK = "eval"
+# Trails a row whose update --discard-grad-norm-above skipped; appended after
+# the last column so no value moves.
+DISCARDED_MARK = "discarded"
 
 
-# Display names distinguish training loss without changing the stored metric key.
+# Leads the learning rate of an update made inside the scheduler's warmup.
+WARMUP_MARK = "(w)"
+# Shown on every streaming row after the losses, without a change column.
+RATE = "learning_rate"
+
+# Display names that shorten or distinguish a metric; other metrics show their key.
+LABELS = {"loss": "train_loss", "mean_token_accuracy": "tok_acc"}
+
+
+# Headings use display names; stored metric keys never change.
 def _metric_label(metric):
-    return "training_loss" if metric == "loss" else metric
+    return LABELS.get(metric, metric)
 
 
 # Metric column width: at least the name, at least the widest plausible value.
@@ -62,6 +74,8 @@ def line(row):
     for metric, cell in row.cells.items():
         parts.append(format_value(cell).rjust(_metric_width(metric)))
         parts.append(format_change(cell).rjust(CHANGE_WIDTH))
+    if row.discarded:
+        parts.append(DISCARDED_MARK)
     return "  ".join(parts).rstrip()
 
 
@@ -79,6 +93,15 @@ def format_change(cell):
     if cell.change is None:
         return ""
     return f"{cell.change:+.3f}"
+
+
+# Learning rates use six fixed decimals so small warmup values stay visible and
+# every row has the same width. The warmup mark leads, so digits stay aligned.
+def format_rate(cell, warmup):
+    if cell.value is None:
+        return ""
+    text = f"{cell.value:.6f}" + (OUT_OF_RANGE if cell.out_of_range else "")
+    return WARMUP_MARK + text if warmup else text
 
 
 # Whole display for a finished set of rows: header then every line.
@@ -149,11 +172,18 @@ class Stream:
         # carried forward, with eval_step showing its age; neither becomes zero when absent.
         loss = self._losses["loss"][0] if record["log"].get("loss") is not None else blank
         evaluation, eval_step = self._losses.get("eval_loss", (blank, None))
-        cells = {"loss": loss, "eval_loss": evaluation,
-                 **{name: cell for name, cell in row.cells.items() if name not in {"loss", "eval_loss"}}}
+        # The learning rate belongs to this training record only: blank on
+        # evaluation rows, never carried forward. A [ranges] entry still marks it.
+        rate = record["log"].get(RATE)
+        bounds = self.ranges.get(RATE)
+        rate_cell = blank if rate is None else Cell(
+            float(rate), None, bounds is not None and not bounds[0] <= float(rate) <= bounds[1])
+        fixed = {"loss", "eval_loss", RATE}
+        cells = {"loss": loss, "eval_loss": evaluation, RATE: rate_cell,
+                 **{name: cell for name, cell in row.cells.items() if name not in fixed}}
         row = dataclasses.replace(row, cells=cells)
-        names = ["loss", "eval_loss", *[name for name in self.ranges
-                  if name not in {"loss", "eval_loss"} and cells[name].value is not None]]
+        names = ["loss", "eval_loss", RATE, *[name for name in self.ranges
+                  if name not in fixed and cells[name].value is not None]]
         progress = [f"{row.step}/{row.max_steps}",
                     f"{row.epoch:.2f}/{row.num_train_epochs:.2f}",
                     f"{int(100 * row.step / row.max_steps) if row.max_steps else 0}%",
@@ -165,7 +195,9 @@ class Stream:
         for name in names:
             cell = row.cells[name]
             self._widths[(name, "value")] = max(
-                self._widths.get((name, "value"), 0), 5, len(_metric_label(name)), len(format_value(cell)))
+                self._widths.get((name, "value"), 0), 5, len(_metric_label(name)), len(self._value(name, row)))
+            if name == RATE:
+                continue  # The learning rate has no change column.
             self._widths[(name, "change")] = max(
                 self._widths.get((name, "change"), 0), 6, len(format_change(cell)))
             if name in ("loss", "eval_loss"):
@@ -185,7 +217,11 @@ class Stream:
                 self.emit(f"{phase} metrics ({index}/{len(groups)}):")
             if heading or len(groups) > 1:
                 self.emit(self._columns(labels, group))
-            self.emit(self._columns(progress, group, row))
+            text = self._columns(progress, group, row)
+            # Wrapped rows carry the mark once, on the row's final group.
+            if row.discarded and index == len(groups):
+                text += "  " + DISCARDED_MARK
+            self.emit(text)
         self._layout = layout
         self._rows += 1
 
@@ -195,7 +231,10 @@ class Stream:
         groups = [[]]
         length = prefix
         for name in names:
-            size = self._widths[(name, "value")] + self._widths[(name, "change")] + 4
+            if name == RATE:
+                size = self._widths[(name, "value")] + 2
+            else:
+                size = self._widths[(name, "value")] + self._widths[(name, "change")] + 4
             if name in ("loss", "eval_loss"):
                 size += self._widths[(name, "baseline")] + 2
             if groups[-1] and length + size > self.width:
@@ -212,15 +251,23 @@ class Stream:
             return ""
         return f"{cell.value - baseline:+.3f}"
 
+    # The learning rate has its own format and warmup mark; other metrics share format_value.
+    @staticmethod
+    def _value(name, row):
+        cell = row.cells[name]
+        return format_rate(cell, row.warmup) if name == RATE else format_value(cell)
+
     # The same width calculation formats headings and data, including wide values.
     def _columns(self, progress, names, row=None):
         parts = [value.rjust(self._widths[name])
                  for name, value in zip(("step", "epoch", "%", "eval_step"), progress)]
         for name in names:
-            value = _metric_label(name) if row is None else format_value(row.cells[name])
+            value = _metric_label(name) if row is None else self._value(name, row)
+            parts.append(value.rjust(self._widths[(name, "value")]))
+            if name == RATE:
+                continue
             change = "Change" if row is None else format_change(row.cells[name])
-            parts.extend([value.rjust(self._widths[(name, "value")]),
-                          change.rjust(self._widths[(name, "change")])])
+            parts.append(change.rjust(self._widths[(name, "change")]))
             if name in ("loss", "eval_loss"):
                 baseline = BASELINE_LABEL if row is None else self._baseline_change(name, row.cells[name])
                 parts.append(baseline.rjust(self._widths[(name, "baseline")]))

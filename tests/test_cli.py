@@ -99,6 +99,52 @@ class Interface(unittest.TestCase):
                 self.assertFalse(args.force)
                 self.assertNotIn("no_staging", options.overrides(args))
 
+    # The spike threshold is a plain per-run argument, never a config override.
+    def test_discard_threshold_is_cli_only(self):
+        commands = [[method] for method in cli.METHODS] + [["check", method] for method in cli.METHODS]
+        for command in commands:
+            with self.subTest(command=command):
+                args = cli.parse_args([*command, "--discard-grad-norm-above", "2.5"])
+                self.assertEqual(args.discard_grad_norm_above, 2.5)
+                self.assertFalse(any("discard" in key for key in options.overrides(args)))
+                self.assertIsNone(cli.parse_args(command).discard_grad_norm_above)
+
+    # Only finite positive limits are accepted; NaN or infinity is what a limit rejects.
+    def test_discard_threshold_rejects_invalid_values(self):
+        for value in ("0", "-1", "nan", "inf", "abc"):
+            with self.subTest(value=value):
+                error = io.StringIO()
+                with contextlib.redirect_stderr(error), self.assertRaises(SystemExit) as caught:
+                    cli.parse_args(["sft", "--discard-grad-norm-above", value])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("--discard-grad-norm-above", error.getvalue())
+                self.assertIn("finite positive number", error.getvalue())
+
+    # Workers read only the snapshot, so the supervisor must put the flag on each worker's command.
+    def test_spawn_passes_discard_threshold_to_workers(self):
+        from trlx import launch
+
+        for threshold, expected in ((None, None), (0.1, "0.1")):
+            with self.subTest(threshold=threshold):
+                collector = Mock()
+                launch.spawn("sft", "config.toml", "single", ["0"], collector, discard_grad_norm_above=threshold)
+                cmd = collector.spawn.call_args.args[0]
+                if expected is None:
+                    self.assertNotIn("--discard-grad-norm-above", cmd)
+                else:
+                    flag = cmd.index("--discard-grad-norm-above")
+                    self.assertEqual(float(cmd[flag + 1]), threshold)
+                    self.assertEqual(cli.parse_args(cmd[3:]).discard_grad_norm_above, threshold)
+
+    # DeepSpeed steps from its own gradient copies, so discarding cannot be honoured there.
+    def test_discard_threshold_rejected_with_deepspeed(self):
+        cfg = types.SimpleNamespace(args=types.SimpleNamespace(deepspeed="ds.json"))
+        with self.assertRaisesRegex(TrlxError, "--discard-grad-norm-above cannot be used with deepspeed"):
+            train._check_discard_supported(types.SimpleNamespace(discard_grad_norm_above=1.0), cfg)
+        train._check_discard_supported(types.SimpleNamespace(discard_grad_norm_above=None), cfg)
+        plain = types.SimpleNamespace(args=types.SimpleNamespace(deepspeed=None))
+        train._check_discard_supported(types.SimpleNamespace(discard_grad_norm_above=1.0), plain)
+
     # Every method supports the same minimal model/data invocation.
     def test_minimal_training_inputs(self):
         for method in cli.METHODS:

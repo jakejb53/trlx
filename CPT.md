@@ -296,7 +296,7 @@ call `/v1/completions` with the opening of a passage as the prompt.
 
 - `eval_loss` at step zero is the base model's loss on the held-out passages. It falls
   quickly in the first epoch and then flattens.
-- `training_loss` keeps falling after `eval_loss` stops. The step where `eval_loss`
+- `train_loss` keeps falling after `eval_loss` stops. The step where `eval_loss`
   turns upward is where the adapter starts memorizing passages; take the checkpoint at
   the minimum, not the last one.
 - Experience, not code: on a few thousand passages, a style adapter usually reaches its
@@ -343,6 +343,10 @@ trlx chooses data-parallel training when the model at its dtype fits one GPU wit
 headroom, and sharded training otherwise; the choice is printed at startup. If a run
 exhausts memory, halve B and double A to keep the same rows per step.
 
+A full fine-tune of a multimodal checkpoint on text rows leaves the vision tower
+without gradients. Under data-parallel training, add `--ddp-find-unused-parameters`,
+or the run fails at its second step.
+
 ### LoRA or full fine-tuning
 
 Experience, not code.
@@ -379,9 +383,9 @@ out-of-range values. The ones that matter for CPT:
 
 | Metric | Meaning | Healthy | Failure signature |
 | --- | --- | --- | --- |
-| `loss` (shown as `training_loss`) | Mean negative log-likelihood per token over the step, in nats | Noisy, trending down | Rising steadily after warmup: learning rate too high |
+| `loss` (shown as `train_loss`) | Mean negative log-likelihood per token over the step, in nats | Noisy, trending down | Rising steadily after warmup: learning rate too high |
 | `eval_loss` | The same on the evaluation set | Falls from the step-zero baseline, then flattens | Rising while `loss` falls: memorization; stop and take the earlier checkpoint. Above the baseline at the first evaluation: the run is damaging the model |
-| `mean_token_accuracy` | Fraction of tokens where the top prediction is the actual next token | Rising slowly | Flat with falling `loss` is normal; prose has many acceptable next tokens |
+| `mean_token_accuracy` (shown as `tok_acc`) | Fraction of tokens where the top prediction is the actual next token | Rising slowly | Flat with falling `loss` is normal; prose has many acceptable next tokens |
 | `entropy` | Mean entropy of the predicted distribution | Gradual change | Sharp drop: the model is becoming overconfident on memorized text |
 | `grad_norm` | Gradient norm before clipping | Mostly near or below 1 after warmup | Rising steadily together with `loss`: learning rate too high. Isolated spikes with an ordinary `loss` are clipped and cost one update each; see "Spikes: data or not" below |
 
@@ -438,6 +442,7 @@ ignored. A row with `messages`, or with `prompt` and `completion`, is not a CPT 
 | `--dataset-eval FILE` | `[dataset] dataset_eval` | A separate evaluation file, for example from `dataset eval-build` |
 | `--lora-r`, `--lora-alpha`, `--lora-target-modules` | `[peft]` | Adapter rank, scale, and target modules |
 | `--no-lora` | no `[peft]` block | Full fine-tuning |
+| `--ddp-find-unused-parameters` | `ddp_find_unused_parameters` (top level) | Allow parameters without gradients under data-parallel training; required for a full fine-tune of a multimodal checkpoint |
 
 **Dataset commands:** `dataset cpt INPUT --max-tokens N [--tokenizer MODEL] --out FILE`;
 `dataset fields FILE --rename text=NAME --out FILE`;

@@ -105,7 +105,7 @@ counts instead of changing Accelerate's batch protocol. Checkpoint failures iden
 
 Methods: `sft`, `dpo`, `grpo`, `kto`, `rloo`, `reward`, `distillation`. Stable TRL trainers only.
 
-Training options use hyphenated field names; LoRA fields use `--lora-*` (`lora_alpha` becomes `--lora-alpha`). The command line carries flat values only: the shell is the sole quoting layer, string values are literal, and `None` resets a nullable field. Boolean options have positive and negative forms. List fields repeat the flag, one element per occurrence, and replace the configured list; a lone occurrence on a `str | list[str]` field is the plain string. Fixed-size tuples take their elements as positional tokens on one flag. Table fields take `KEY VALUE`, repeatable, merged by key over the configured table; `VALUE` is typed as bool, int, float, or literal text, and `None` deletes `KEY`. `--ranges METRIC LOW HIGH` is repeatable and merged by metric over `[ranges]`. `deepspeed`, `fsdp_config`, and `accelerator_config` take a JSON file path on the CLI; their table forms are config-only. A TOML array or table argument is an error naming the flat form. `--no-lora` and `--no-replay` remove those features for one run; distillation exposes `--teacher`. Conflicting explicit options are errors.
+Training options use hyphenated field names; LoRA fields use `--lora-*` (`lora_alpha` becomes `--lora-alpha`). The command line carries flat values only: the shell is the sole quoting layer, string values are literal, and `None` resets a nullable field. Boolean options have positive and negative forms. List fields repeat the flag, one element per occurrence, and replace the configured list; a lone occurrence on a `str | list[str]` field is the plain string. Fixed-size tuples take their elements as positional tokens on one flag. Table fields take `KEY VALUE`, repeatable, merged by key over the configured table; `VALUE` is typed as bool, int, float, or literal text, and `None` deletes `KEY`. `--ranges METRIC LOW HIGH` is repeatable and merged by metric over `[ranges]`. `deepspeed`, `fsdp_config`, and `accelerator_config` take a JSON file path on the CLI; their table forms are config-only. A TOML array or table argument is an error naming the flat form. `--no-lora` and `--no-replay` remove those features for one run; distillation exposes `--teacher`. `--discard-grad-norm-above VALUE` is a CLI-only, per-run setting with no config key or snapshot entry, per `SPEC-discard-updates.md`. Conflicting explicit options are errors.
 
 Rewards (`grpo`, `rloo`) are a flag family. `--reward NAME`, `--reward-regex PATTERN`, `--reward-match COL`, `--reward-phrases`, `--reward-json`, `--reward-length LOW HIGH`, and `--reward-judge RUBRIC_FILE` each declare one entry; every other `--reward-*` flag is a modifier of the nearest preceding declaring flag, and `--reward-weight W` (default 1.0) applies to any of them. A modifier before any declaring flag, one the preceding reward does not accept, or a missing required modifier is an error naming the flags and the accepted modifiers. Any reward flag replaces the configured `[rewards].funcs` list. `reward_weights` has no CLI form; it is derived from entry weights. `trl.rewards` factories that take arguments are config-only.
 
@@ -245,7 +245,7 @@ at the continuation; `show` and the TUI retain access to historical metrics. Che
 
 ### 2.4 Display
 
-Values to three decimals. Each `[ranges]` metric has a change column: difference from the previous logged value of that metric. Out-of-range values per `[ranges]` are marked.
+Values to three decimals, except the learning rate (below). Each `[ranges]` metric has a change column: difference from the previous logged value of that metric. Out-of-range values per `[ranges]` are marked.
 
 Default: training and evaluation tables show step/total, epoch/total, percent complete,
 and present `[ranges]` metrics with change columns. Headings precede the first row,
@@ -253,9 +253,12 @@ repeat after interruptions or 20 rows, and change with the columns. Narrow termi
 use labelled column groups without dropping values. Final trainer statistics appear
 as named summary values. Output is plain text and safe to pipe.
 Change columns are named `Change`; no repeated legend sentence accompanies the headers.
-Line displays always include `training_loss` and the latest measured `eval_loss`, with `eval_step`
-identifying that measurement. Evaluation values remain blank until measured and are retained across
-subsequent training rows, resume, and `show`. Other metrics continue to follow `[ranges]`.
+Line displays always include `train_loss` (the trainer's `loss`), the latest measured `eval_loss`, with
+`eval_step` identifying that measurement, and `learning_rate`. Evaluation values remain blank until measured
+and are retained across subsequent training rows, resume, and `show`. The learning rate appears on training
+rows only, at six fixed decimals, without a change column; `(w)` leads a rate applied inside the scheduler's
+warmup, recorded as `"warmup": true` in `metrics.jsonl`. A scheduler Transformers did not build is reported
+once and its rates are unmarked. `mean_token_accuracy` is labelled `tok_acc`. Other metrics continue to follow `[ranges]`.
 Streaming line tables add `Baseline Δ` after each loss's `Change`: the signed three-decimal difference
 from its first finite logged value (normally step zero for evaluation, first training log for training).
 Baselines are reconstructed from retained history on resume and `show`. Missing/non-finite losses have
@@ -511,12 +514,13 @@ to −1 (three or more hits) and reports its ranges for the display (§2.4).
 
 ## 4. Tests
 
-`unittest`, standard library. Targeted at components that fail silently: config loader `None` and type rules, `heal`, `pairs`, metric reader, `lora_B` check, built-in rewards, replay trainer loss on a tiny model. `tests/test_authoring.py` covers the authoring scripts' silent-failure points: structural extraction, edit application, span location, hash-verified reuse, prompt and field reading, the review packet, verified saving, waste-label validation (including the answer-only beyond-prompt category) and removal edits, and single-row replacement and deletion.
+`unittest`, standard library. Targeted at components that fail silently: config loader `None` and type rules, `heal`, `pairs`, metric reader, `lora_B` check, built-in rewards, replay trainer loss on a tiny model, discarded updates leaving weights and optimizer state unchanged on a tiny model. `tests/test_authoring.py` covers the authoring scripts' silent-failure points: structural extraction, edit application, span location, hash-verified reuse, prompt and field reading, the review packet, verified saving, waste-label validation (including the answer-only beyond-prompt category) and removal edits, and single-row replacement and deletion.
 
 ## 5. Verified facts
 
 - Qwen3.8-27B is multimodal. The trainer loads it with the image-text-to-text class; adapter keys are `base_model.model.model.language_model.layers.*`. Loading with the causal-LM class silently builds zero adapters. Merge must use the class from the base config.
 - `all-linear` targets the vision tower too. Text-only target list: `q_proj k_proj v_proj o_proj gate_proj up_proj down_proj in_proj_qkv in_proj_a in_proj_b in_proj_z out_proj`.
+- Text-only training leaves a multimodal checkpoint's vision parameters without gradients. A full fine-tune under `ddp` then fails at the second step with "Expected to have finished reduction in the prior iteration" unless `--ddp-find-unused-parameters` is passed.
 - Adapter load check: compare count and max magnitude of `lora_B` tensors in `adapter_model.safetensors` against the loaded PeftModel. Zero in model with nonzero in file means key mismatch.
 - Trainer log fields: SFT emits `loss`, `eval_loss`, `mean_token_accuracy`; DPO emits `rewards/*`, `logps/chosen`, `logps/rejected` (summed over response tokens), `logits/*`; all emit `grad_norm`, `learning_rate`, `epoch`, `num_tokens`.
 - `assistant_only_loss` applies to SFT only.
