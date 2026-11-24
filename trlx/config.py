@@ -250,6 +250,8 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
     replay = _replay(path, blocks["replay"]) if "replay" in blocks else None
     reward_entries = _rewards(path, blocks["rewards"]) if "rewards" in blocks else None
     args = _build_args(path, method, top, dataset.eval_enabled, fsdp, replay, reward_entries)
+    if reward_entries:
+        _empty_completion_settings(path, method_name, args, reward_entries)
     if dataset.include_reasoning and (args.dataset_kwargs or {}).get("skip_prepare_dataset"):
         raise TrlxError(f"{path}: include_reasoning requires preparation of raw messages rows. "
                         "Set skip_prepare_dataset = false in dataset_kwargs so trlx can insert reasoning "
@@ -967,12 +969,37 @@ def _rewards(path, table):
             _check_keys(path, where, entry, ("name", "args", "weight"))
             name = _require(path, where, entry, "name", str)
             args = _require(path, where, entry, "args", dict) if "args" in entry else None
+            # The group, not a weight, defines empty_completion's value (SPEC 2.8).
+            if name == "empty_completion" and "weight" in entry:
+                raise TrlxError(f"{path}: {where} empty_completion takes no weight; its score is set so an "
+                                "empty completion ties the worst completion in its group. Remove --reward-weight "
+                                "after --reward empty_completion, or the weight key from this entry.")
             weight = float(_require(path, where, entry, "weight", (int, float))) if "weight" in entry else 1.0
             entries.append(RewardEntry(name, args, weight=weight))
         else:
             raise TrlxError(f"{path}: [rewards].funcs[{i}] must be a string or {{name, args, weight}}, "
                             f"got {type(entry).__name__}")
+    if sum(entry.spec == "empty_completion" for entry in entries) > 1:
+        raise TrlxError(f"{path}: [rewards].funcs declares empty_completion more than once; "
+                        "keep one --reward empty_completion entry.")
     return entries
+
+
+# Settings under which TRL adds to the reward after empty_completion's value is
+# set, so an empty completion could regain a positive advantage (SPEC 2.8).
+def _empty_completion_settings(path, method_name, args, entries):
+    if not any(entry.spec == "empty_completion" for entry in entries):
+        return
+    if method_name == "rloo" and args.beta != 0:
+        raise TrlxError(f"{path}: empty_completion requires --beta 0 with rloo; RLOO subtracts its KL penalty "
+                        f"from the reward after empty_completion is applied (beta is {args.beta}). "
+                        "Pass --beta 0, or remove --reward empty_completion.")
+    # Only GRPOConfig has this field; RLOO always sums weighted rewards.
+    if method_name == "grpo" and args.multi_objective_aggregation != "sum_then_normalize":
+        raise TrlxError(f"{path}: empty_completion requires multi_objective_aggregation = sum_then_normalize; "
+                        "normalize_then_sum rescales each reward separately, so the empty completion no longer "
+                        "ties the worst completion. Pass --multi-objective-aggregation sum_then_normalize, "
+                        "or remove --reward empty_completion.")
 
 
 # [replay]: `fraction` is the replay share of the mixed training set (SPEC

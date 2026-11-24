@@ -176,7 +176,7 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
 - `[peft]`: LoraConfig fields. Absent means full fine-tune.
 - `[ranges]`: expected interval per metric. Required. Missing block is a fatal error. Metrics named here are the display columns.
 - `[preflight]`: `offpolicy_logp_per_token`, the per-token log-prob threshold for the off-policy warning, and `rows`, how many train rows it scores. `dpo` and `kto` only.
-- `[rewards]`: `grpo` and `rloo`. `funcs`: list of entries, each a bare name from `trl.rewards` or trlx built-ins, `{name, args}` for factories, an HF model path, or `module:function` / `path.py:function`. Table entries accept an optional `weight` (default 1.0). TRL's `reward_weights` is derived from entry weights; an explicit `reward_weights` key is rejected.
+- `[rewards]`: `grpo` and `rloo`. `funcs`: list of entries, each a bare name from `trl.rewards` or trlx built-ins, `{name, args}` for factories, an HF model path, or `module:function` / `path.py:function`. Table entries accept an optional `weight` (default 1.0), except `empty_completion` (§2.8). TRL's `reward_weights` is derived from entry weights; an explicit `reward_weights` key is rejected.
 - `[replay]`: `sft` only. `dataset`, `fraction` (replay share of the mixed train set, in (0, 1)), `kl_coef`.
 - `[assessment]`: required for training and `check`; explicit independent quality-check
   settings per §2.11. Shared, method-specific, and CLI precedence applies. Missing required keys are errors.
@@ -351,6 +351,11 @@ Built into trlx, resolved by bare name alongside `trl.rewards`, each a factory t
   returned number is the reward, without clamping. A reply without a number is a rejected
   reply (§2.10): retried, then fatal with the reply text. No substitute score is used.
   The initialized `.prompt.example` is never used automatically. Batching, timeout, retry.
+- `empty_completion`: a completion blank after stripping gets the lowest weighted total among its
+  group's scorable non-empty completions, so it ties the worst and never gains a positive advantage;
+  a group without one scores its empty completions 0. The trainer sets this reward's value after all
+  rewards are computed. At most one entry, no weight. Rejected with `rloo` when `beta ≠ 0` and with
+  `grpo` `multi_objective_aggregation = "normalize_then_sum"`, which change rewards afterwards.
 
 ### 2.9 Replay (SFT)
 

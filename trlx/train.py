@@ -693,6 +693,9 @@ def build_trainer(cfg, model, processor, train_set, eval_set, callbacks, *, prog
             extra["reference_model"] = model_mod.load_model(cfg.model, cfg.method.model_kind, progress=progress)
     from peft.utils.error import NoMatchingPeftModuleError
 
+    if cfg.rewards is not None:
+        # An empty_completion entry needs the group-relative rule in the trainer (SPEC 2.8).
+        trainer_cls = rewards.with_empty_completion_rule(trainer_cls, cfg.rewards)
     trainer_cls = diagnostics.trainer_class(trainer_cls)
     try:
         with stage(progress, "constructing trainer and preparing datasets", visible=True), synthetic_eval.deferred_evaluation(

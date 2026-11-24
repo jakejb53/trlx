@@ -176,7 +176,8 @@ completion is the implicit thing being scored.
 | `phrases` | `--reward-phrases` with `--reward-required PHRASE` and/or `--reward-forbidden PHRASE`, repeatable | Fraction of required phrases present minus fraction of forbidden present, case-insensitive; range [−1, 1] |
 | `json_valid` | `--reward-json`; optional `--reward-key KEY`, repeatable | The whole stripped completion parses as JSON and, with keys, is an object holding every key. No extraction from prose; use `regex` for that |
 | `length_window` | `--reward-length LOW HIGH --reward-unit words\|tokens`, integers LOW < HIGH; `--reward-tokenizer PATH` (tokens only) | Length inside [LOW, HIGH]; outside, linear falloff reaching 0 one window-width away |
-| `llm_judge` | `--reward-judge RUBRIC_FILE` with `--reward-judge-url`, `--reward-judge-model`, `--reward-judge-timeout`, `--reward-judge-retries`, `--reward-judge-concurrency`; optional `--reward-judge-api-key ENVVAR`, `--reward-judge-max-tokens N` | The first number in the judge's reply, unclamped. Rubric file is the system message; prompt and completion are the user message. A reply with no number scores 0 and is logged. Inline `rubric` is rejected |
+| `llm_judge` | `--reward-judge RUBRIC_FILE` with `--reward-judge-url`, `--reward-judge-model`, `--reward-judge-timeout`, `--reward-judge-retries`, `--reward-judge-concurrency`; optional `--reward-judge-api-key ENVVAR`, `--reward-judge-max-tokens N` | The first number in the judge's reply, unclamped. Rubric file is the system message; prompt and completion are the user message. A reply with no number is retried, then fails the run with the reply text. Inline `rubric` is rejected |
+| `empty_completion` | `--reward empty_completion`; no `--reward-weight`; at most once; `rloo` needs `--beta 0`; `grpo` needs `sum_then_normalize` aggregation | Never scores 1. A completion blank after stripping takes the lowest weighted total among the non-empty completions of its group, so it ties the worst and never gains a positive advantage; a group with no non-empty completion scores its empty ones 0. The trainer sets the value once every reward is known |
 
 For a conversational completion, every built-in scores the content of the last
 assistant message.
@@ -234,10 +235,11 @@ marks what it matched in the generation display.
 | --- | --- |
 | `tags` | Markup tags and `<<<` / `>>>` |
 | `malformed_words` | Seven or more of one letter in a row; letter runs over 30 |
-| `empty` | A blank completion (−1) |
 | `stray_numbers` | Footnote digits fused to text (`others.8.`) |
-| `punctuation` | Adjacent straight and curly quotes, `. . .`, a comma with no space after it |
-| `non_prose_chars` | Bullets, ©, emoji, and similar symbols |
+| `punctuation` | Adjacent straight and curly quotes, a comma with no space after it |
+| `spaced_dots` | `. . .` |
+| `non_prose_chars` | Bullets, ©, emoji, and similar symbols, one hit per visible symbol |
+| `markup` | Runs of `*` `#` `_` `\|` `~` `\`, one hit per run (`* * *` is one) |
 | `ellipsis_char` | The `…` character |
 | `bare_numbers` | A line holding only a number |
 | `urls` | Web addresses |

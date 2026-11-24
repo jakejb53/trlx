@@ -16,7 +16,6 @@ import difflib
 import importlib
 import importlib.util
 import json
-import logging
 import os
 import pathlib
 import re
@@ -25,8 +24,6 @@ import string
 from dataset.endpoint import DatasetError, Endpoint
 from dataset.prompts import load as load_prompt
 from trlx import TrlxError
-
-_log = logging.getLogger("trlx.rewards")
 
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 _PUNCTUATION = str.maketrans("", "", string.punctuation)
@@ -232,9 +229,9 @@ def length_window(where, args):
 
 # Scores from an OpenAI-compatible endpoint. The rubric is the system
 # message; the user message carries the prompt and the completion. The first
-# number in the reply is the score. A reply with no number scores 0 and is
-# logged with its text, so a misbehaving judge is visible in log.txt rather
-# than fatal mid-run.
+# number in the reply is the score. A reply with no number is rejected by the
+# endpoint client and retried; exhausted retries fail the batch with the reply
+# text (SPEC 2.8). No substitute score is used.
 def llm_judge(where, args, *, progress=None, rubric_text=None):
     if "rubric" in args:
         raise TrlxError(f"{where}: rubric was removed; save it in a .prompt file and set rubric_file")
@@ -285,22 +282,90 @@ def llm_judge(where, args, *, progress=None, rubric_text=None):
             for p, c in zip(prompts, completions)
         ]
         try:
-            replies = endpoint.complete_many(requests, concurrency, max_tokens,
-                                             progress=progress, label=f"{where} judge requests")
+            replies = endpoint.complete_many(requests, concurrency, max_tokens, progress=progress,
+                                             label=f"{where} judge requests", accept=_judge_number)
         except DatasetError as e:
             raise TrlxError(f"{where}: {e}")
-        scores = []
-        for reply in replies:
-            m = _NUMBER.search(reply)
-            if m is None:
-                _log.warning("%s: judge reply has no number, scoring 0: %r", where, reply)
-                scores.append(0.0)
-            else:
-                scores.append(float(m.group()))
-        return scores
+        # Every reply passed _judge_number, so each holds a number.
+        return [float(_NUMBER.search(reply).group()) for reply in replies]
 
     reward.__name__ = "llm_judge"
     return reward
+
+
+EMPTY_COMPLETION = "empty_completion"
+
+
+# Placeholder column for the empty-completion rule. The function itself scores
+# 0.0 everywhere; EmptyCompletionRule overwrites the column once every reward in
+# the group is known, so the value TRL logs and sums is the penalty applied.
+def empty_completion(where, args):
+    _args(where, args, {})
+
+    def reward(completions, **kwargs):
+        return [0.0] * len(completions)
+
+    reward.__name__ = EMPTY_COMPLETION
+    return reward
+
+
+# Trainer mixin for GRPO and RLOO. An empty completion (blank after stripping)
+# takes the lowest weighted total among the scorable non-empty completions of
+# its group, so its advantage is never positive and it never scores below that
+# worst sibling. A group with no such sibling puts its empty completions at 0,
+# giving them equal totals. Exactness depends on the advantage being computed
+# from these weighted totals with nothing added afterwards; config rejects the
+# settings where TRL adds a term later (RLOO beta, normalize_then_sum).
+class EmptyCompletionRule:
+    # Position of the empty_completion entry in reward_funcs, set by with_empty_completion_rule.
+    _empty_completion_index = None
+
+    def _calculate_rewards(self, inputs, prompts, completions, completion_ids_list):
+        import torch
+        from accelerate.utils import gather
+
+        # TRL returns rewards gathered from every process, so whole groups are
+        # present; gathering the local empty flags the same way keeps rows aligned.
+        rewards_per_func = super()._calculate_rewards(inputs, prompts, completions, completion_ids_list)
+        device = rewards_per_func.device
+        local = torch.tensor([not completion_text(c).strip() for c in completions], dtype=torch.int32, device=device)
+        empty = gather(local).bool()
+
+        column = self._empty_completion_index
+        weights = self.reward_weights.to(device)
+        group_size = self.num_generations if self.model.training else self.num_generations_eval
+        # Every other reward's weighted total, formed as TRL forms it (nansum: a
+        # None score counts 0). A row is scorable when some other reward scored
+        # it; the placeholder column must not make TRL's unscorable rows scorable.
+        others = [i for i in range(rewards_per_func.shape[1]) if i != column]
+        scores = rewards_per_func[:, others]
+        totals = (scores * weights[others].unsqueeze(0)).nansum(dim=1)
+        unscorable = torch.isnan(scores).all(dim=1)
+        candidates = (~unscorable & ~empty).view(-1, group_size)
+        lowest = torch.where(candidates, totals.view(-1, group_size), torch.inf).min(dim=1).values
+        target = torch.where(torch.isinf(lowest), 0.0, lowest).repeat_interleave(group_size)
+        # Empty rows: the value that brings their total to the target. Other rows:
+        # 0, or NaN where TRL would treat the row as unscorable (zero advantage).
+        rest = torch.where(unscorable, torch.nan, 0.0)
+        rewards_per_func[:, column] = torch.where(empty, (target - totals) / weights[column], rest)
+        return rewards_per_func
+
+
+# `trainer_cls` with the empty-completion rule when `entries` declare it.
+# Config admits at most one such entry, at its default weight.
+def with_empty_completion_rule(trainer_cls, entries):
+    positions = [i for i, entry in enumerate(entries) if entry.spec == EMPTY_COMPLETION]
+    if not positions:
+        return trainer_cls
+    return type(f"EmptyCompletion{trainer_cls.__name__}", (EmptyCompletionRule, trainer_cls),
+                {"__module__": __name__, "_empty_completion_index": positions[0]})
+
+
+# Endpoint reply check for llm_judge: a reply must contain a number to score.
+def _judge_number(reply):
+    if _NUMBER.search(reply.content) is None:
+        return f"judge reply has no number: {reply.content[:200]!r}"
+    return None
 
 
 BUILTINS = {
@@ -310,6 +375,7 @@ BUILTINS = {
     "json_valid": json_valid,
     "length_window": length_window,
     "llm_judge": llm_judge,
+    EMPTY_COMPLETION: empty_completion,
 }
 
 

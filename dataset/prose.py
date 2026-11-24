@@ -38,6 +38,38 @@ def _characters(wanted):
     return lambda text: [[index, index + 1] for index, ch in enumerate(text) if wanted(ch)]
 
 
+# Emoji skin-tone modifiers and regional indicators (two of which form a flag).
+_EMOJI_MODIFIERS = range(0x1F3FB, 0x1F400)
+_REGIONAL_INDICATORS = range(0x1F1E6, 0x1F200)
+
+
+# Ranges of visible symbols whose first character satisfies `wanted`. Attached
+# skin-tone modifiers, combining marks and variation selectors (Mn, Me), tag
+# characters, and zero-width-joined symbols belong to the same symbol, and a
+# regional-indicator pair is one flag, so 👍🏽 and 👨‍👩‍👧 are one hit each.
+def _symbols(wanted):
+    def find(text):
+        found, i = [], 0
+        while i < len(text):
+            if not wanted(text[i]):
+                i += 1
+                continue
+            start, i = i, i + 1
+            if ord(text[start]) in _REGIONAL_INDICATORS and i < len(text) and ord(text[i]) in _REGIONAL_INDICATORS:
+                i += 1
+            while i < len(text):
+                code = ord(text[i])
+                if code in _EMOJI_MODIFIERS or 0xE0020 <= code <= 0xE007F or unicodedata.category(text[i]) in ("Mn", "Me"):
+                    i += 1
+                elif text[i] == "‍" and i + 1 < len(text) and wanted(text[i + 1]):
+                    i += 2
+                else:
+                    break
+            found.append([start, i])
+        return found
+    return find
+
+
 _BULLET_CHARACTERS = set("•·‣⁃†‡§¶")
 
 # Markup tags and navigation arrows such as <em>, </strong>, <<<, >>>. Deleting
@@ -88,10 +120,15 @@ ELLIPSIS_SPACE = Check(_ranges(re.compile(r"[^\S\n]+(?=\.{3})")), lambda text: "
 # symbol-category test does not catch them.
 BULLETS = Check(_characters(lambda ch: ch in _BULLET_CHARACTERS), lambda text: "")
 
-# Characters that do not occur in prose: bullets plus other-symbol, modifier-symbol,
-# private-use, and unassigned code points (©, emoji, and similar).
-NON_PROSE_CHARACTERS = Check(_characters(
+# Symbols that do not occur in prose, one hit per visible symbol: bullets plus
+# other-symbol, modifier-symbol, private-use, and unassigned code points (©, emoji, and similar).
+NON_PROSE_CHARACTERS = Check(_symbols(
     lambda ch: ch in _BULLET_CHARACTERS or unicodedata.category(ch) in {"So", "Sk", "Co", "Cn"}))
+
+# Runs of ASCII markup characters ("* * *" breaks, *emphasis*, # headings, | tables).
+# Unicode classes these as punctuation or math symbols, so NON_PROSE_CHARACTERS
+# misses them. A run, spaces and tabs included, is one defect; a newline ends it.
+MARKUP = Check(_ranges(re.compile(r"[*#_|~\\](?:[ \t]*[*#_|~\\])*")))
 
 # A line holding nothing but a number, signed or not ("9", "-18").
 BARE_NUMBERS = Check(_ranges(re.compile(r"^[ \t]*[-–—+]?\d[\d,.]*[ \t]*$", re.M)))

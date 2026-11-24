@@ -17,11 +17,23 @@ def _text(completion):
     return completion if isinstance(completion, str) else completion[-1]["content"]
 
 
+# One function's hits in one text: every check's ranges in reading order, with
+# overlapping ranges merged so a defect two checks both match counts once.
+def _hits(text, checks):
+    merged = []
+    for start, end in sorted(found for check in checks for found in check.find(text)):
+        if merged and start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
 # Shared scoring. Each check reports the [start, end] ranges it objects to; the
 # score falls with their number. The ranges are also reported under
 # "<name>.spans" so trlx can mark them in the displayed completion.
 def _penalty(name, completions, kwargs, *checks):
-    spans = [[found for check in checks for found in check.find(_text(c))] for c in completions]
+    spans = [_hits(_text(c), checks) for c in completions]
     report = kwargs.get("log_extra")
     if report is not None:
         report(f"{name}.spans", spans)
@@ -46,29 +58,32 @@ def malformed_words(prompts, completions, **kwargs):
     return _penalty("malformed_words", completions, kwargs, prose.REPEATED_LETTERS, prose.LONG_WORDS)
 
 
-# A blank completion. There is no text to mark.
-def empty(prompts, completions, **kwargs):
-    return [-1.0 if not _text(c).strip() else 0.0 for c in completions]
-
-
 # Stray reference numbers such as "others.8." or "roof3.".
 def stray_numbers(prompts, completions, **kwargs):
     return _penalty("stray_numbers", completions, kwargs, prose.FOOTNOTE_NUMBERS)
 
 
-# Straight and curly quotes mixed together, spaced-out dots (". . ."), and a
-# comma with no space after it.
+# Straight and curly quotes mixed together, and a comma with no space after it.
 def punctuation(prompts, completions, **kwargs):
-    return _penalty("punctuation", completions, kwargs, prose.MIXED_QUOTES, prose.SPACED_DOTS, prose.COMMA_SPACE)
+    return _penalty("punctuation", completions, kwargs, prose.MIXED_QUOTES, prose.COMMA_SPACE)
 
 
-# Symbols that do not occur in prose: ©, bullets, emoji, and similar.
+# Spaced-out dots (". . .").
+def spaced_dots(prompts, completions, **kwargs):
+    return _penalty("spaced_dots", completions, kwargs, prose.SPACED_DOTS)
+
+
+# Symbols that do not occur in prose: ©, bullets, emoji, and similar, one hit per visible symbol.
 def non_prose_chars(prompts, completions, **kwargs):
     return _penalty("non_prose_chars", completions, kwargs, prose.NON_PROSE_CHARACTERS)
 
 
-# The single-character ellipsis "…", one hit per occurrence. Unwanted in output;
-# meant to be applied mildly, with a --reward-weight below 1.
+# Runs of markup characters such as "* * *" or *emphasis*, one hit per run.
+def markup(prompts, completions, **kwargs):
+    return _penalty("markup", completions, kwargs, prose.MARKUP)
+
+
+# The single-character ellipsis "…", one hit per occurrence.
 def ellipsis_char(prompts, completions, **kwargs):
     return _penalty("ellipsis_char", completions, kwargs, prose.ELLIPSIS_CHARACTER)
 

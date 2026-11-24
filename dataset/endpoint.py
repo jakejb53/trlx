@@ -173,8 +173,10 @@ class Endpoint:
     # One chat completion as a Reply. Raises DatasetError with the URL and last
     # failure when retries are exhausted. Strict callers
     # require explicit completion metadata; legacy callers retain their behavior.
+    # `accept(reply)` returns None to accept or a reason to reject; a rejected
+    # reply is retried like a malformed one and its reason ends the retry error.
     def complete_full(self, messages, max_tokens=None, *, progress=None, request="request", require_stop=False,
-                      _status=None, sampling=None):
+                      _status=None, sampling=None, accept=None):
         try:
             # Direct callers may supply a reporter; retry notices belong to a stage.
             # Reuse caller-owned stages so batch waiting details remain authoritative.
@@ -182,7 +184,8 @@ class Endpoint:
                         if isinstance(progress, Progress) else nullcontext(progress))
             with activity as request_progress:
                 return self._complete_full(messages, max_tokens, progress=request_progress, request=request,
-                                           require_stop=require_stop, _status=_status, sampling=sampling)
+                                           require_stop=require_stop, _status=_status, sampling=sampling,
+                                           accept=accept)
         except Exception as error:
             # Preserve causes and traceback, applying the boundary's redaction to the whole report.
             failures.redact(error, self._diagnostic)
@@ -191,7 +194,7 @@ class Endpoint:
 
     # Execute the existing retry policy beneath the single diagnostic-redaction boundary.
     def _complete_full(self, messages, max_tokens=None, *, progress=None, request="request", require_stop=False,
-                       _status=None, sampling=None):
+                       _status=None, sampling=None, accept=None):
         body = {"model": self.model, "messages": messages}
         # Only explicit overrides travel to the server; connection and message fields
         # cannot be replaced through sampling. Provider-specific support stays explicit.
@@ -256,6 +259,12 @@ class Endpoint:
                                 f"{self.display_url}: expected finish_reason='stop', got {detail}; {remedy}; "
                                 f"response saved to {response_path}"
                             )
+                    # Caller rejection is retryable, like a malformed reply above.
+                    reason = accept(reply) if accept is not None else None
+                    if reason is not None:
+                        last_error = None
+                        last = f"{self._diagnostic(reason)}; response saved to {response_path}"
+                        continue
                     return reply
             except urllib.error.HTTPError as e:
                 last_error = e
@@ -318,10 +327,12 @@ class Endpoint:
         reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
         return Reply(content, reasoning)
 
-    # Assistant texts for many message lists, in request order.
-    def complete_many(self, message_lists, concurrency, max_tokens=None, *, progress=None, label="requests"):
+    # Assistant texts for many message lists, in request order. `accept` is
+    # complete_full's reply check, applied to every request.
+    def complete_many(self, message_lists, concurrency, max_tokens=None, *, progress=None, label="requests",
+                      accept=None):
         return [r.content for r in self.complete_many_full(
-            message_lists, concurrency, max_tokens, progress=progress, label=label)]
+            message_lists, concurrency, max_tokens, progress=progress, label=label, accept=accept)]
 
     # Runs complete_full() over many message lists with `concurrency` threads.
     # Observe completion order but store input order. Report failure before the
@@ -329,7 +340,7 @@ class Endpoint:
     # on_complete(index, reply) runs serially in the collecting thread, once per
     # successful request; callback failures use the same batch cancellation path.
     def complete_many_full(self, message_lists, concurrency, max_tokens=None, *, progress=None,
-                           label="requests", require_stop=False, on_complete=None):
+                           label="requests", require_stop=False, on_complete=None, accept=None):
         if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
             raise DatasetError("concurrency (--concurrency in dataset commands) must be an integer at least 1; use 1 "
                                "for sequential requests or a larger number for simultaneous requests")
@@ -351,7 +362,8 @@ class Endpoint:
                 try:
                     reply = self.complete_full(messages, max_tokens, progress=activity,
                         request=f"request {index + 1}", _status=status,
-                        **({"require_stop": True} if require_stop else {}))
+                        **({"require_stop": True} if require_stop else {}),
+                        **({"accept": accept} if accept is not None else {}))
                 except BaseException:
                     tracker.update(index, "failed")
                     raise
