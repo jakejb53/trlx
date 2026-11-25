@@ -27,7 +27,11 @@ RANGES = {
         "loss": [0, 5], "eval_loss": [0, 5], "rewards/chosen": [-10, 10], "rewards/rejected": [-10, 10],
         "kl": [0, 1], "grad_norm": [0, 10],
     },
-    "grpo": {"reward": [-10, 10], "reward_std": [0, 10], "kl": [0, 1], "completions/mean_length": [0, 4096], "grad_norm": [0, 10]},
+    "grpo": {
+        "reward": [-10, 10], "reward_std": [0, 10], "kl": [0, 1], "completions/mean_length": [0, 4096], "grad_norm": [0, 10],
+        # vLLM train-inference health: a falling ratio or rising mismatch means rewards stop reaching the gradient.
+        "sampling/importance_sampling_ratio/mean": [0.5, 1.5], "sampling/sampling_logp_difference/mean": [0, 0.08],
+    },
     "rloo": {"reward": [-10, 10], "reward_std": [0, 10], "kl": [0, 1], "completions/mean_length": [0, 4096], "grad_norm": [0, 10]},
     "reward": {"loss": [0, 5], "eval_loss": [0, 5], "accuracy": [0, 1], "grad_norm": [0, 10]},
     "distillation": {"loss": [0, 5], "eval_loss": [0, 5], "grad_norm": [0, 10]},
