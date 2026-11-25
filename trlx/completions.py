@@ -65,9 +65,13 @@ def render(step, samples, width, *, color, skipped=None):
         completion = _wrap(_mark(sample["completion"], sample["spans"]), right)
         out.append("-" * width)
         out.append(f"{'Prompt':<{left}} | Completion {number}")
-        for index in range(max(len(prompt), len(completion))):
-            a = prompt[index] if index < len(prompt) else ""
-            b = completion[index] if index < len(completion) else ""
+        # Both columns are bottom-aligned: the shorter one is padded with blank lines
+        # at the top, so the prompt's ending sits beside the completion it leads into
+        # and the completion's last line sits just above the scores.
+        height = max(len(prompt), len(completion))
+        prompt = [""] * (height - len(prompt)) + prompt
+        completion = [""] * (height - len(completion)) + completion
+        for a, b in zip(prompt, completion):
             out.append(f"{a:<{left}} | {b}".replace(_OPEN, marks[0]).replace(_CLOSE, marks[1]).rstrip())
         scores = [f"{name} {value:+.2f}" if value is not None else f"{name} n/a" for name, value in sample["scores"].items()]
         for key in ("total", "advantage"):
