@@ -33,6 +33,25 @@ def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+# Each method's (training, evaluation) headline pair, each as (metric key, recap
+# label): line displays always show it with Baseline Δ, and evaluation reports
+# chart it. RL losses are mostly beta × KL and rise as the policy moves, so grpo
+# and rloo report reward instead. Kept here, not on trainers.Method, because
+# `trlx show` must not import trl.
+_LOSS_HEADLINE = (("loss", "Training loss"), ("eval_loss", "Evaluation loss"))
+_REWARD_HEADLINE = (("reward", "Training reward"), ("eval_reward", "Evaluation reward"))
+_HEADLINES = {"grpo": _REWARD_HEADLINE, "rloo": _REWARD_HEADLINE}
+
+
+def headline(method):
+    return _HEADLINES.get(method, _LOSS_HEADLINE)
+
+
+# The headline pair's metric keys alone, as render_lines.Stream takes them.
+def headline_keys(method):
+    return tuple(key for key, _ in headline(method))
+
+
 # One metric's display cell for one record. `value` is None when the record
 # does not carry the metric (an eval record has no `loss`, a train record no
 # `eval_loss`). `change` is the difference from the previous record that

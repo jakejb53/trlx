@@ -110,23 +110,26 @@ def render(rows, ranges):
 
 
 class Stream:
-    # Loss history comes from observed records, including retained records on resume.
-    def __init__(self, range_table, emit, width=120):
+    # `headline` is the method's (training key, evaluation key) pair, always shown
+    # with Baseline Δ (ranges.headline_keys). Its history comes from observed
+    # records, including retained records on resume.
+    def __init__(self, range_table, emit, headline, width=120):
         self.ranges = range_table
         self.emit = emit
         self.width = width
+        self._pair = tuple(headline)
         self._layout = None
         self._rows = 0
         self._widths = {}
         self._losses = {}
         self._loss_baselines = {}
 
-    # Cache only measured losses. Resume seeds this state from retained records
+    # Cache only measured headline values. Resume seeds this state from retained records
     # without printing history; carried evaluation values keep their original step.
     def observe(self, record):
         if "quality" in record or "train_runtime" in record["log"]:
             return
-        for name in ("loss", "eval_loss"):
+        for name in self._pair:
             raw = record["log"].get(name)
             if raw is None:
                 continue
@@ -165,24 +168,25 @@ class Stream:
             self.interrupt()
             return
 
-        if not any(record["log"].get(name) is not None for name in {*self.ranges, "loss", "eval_loss"}):
+        train_key, eval_key = self._pair
+        if not any(record["log"].get(name) is not None for name in {*self.ranges, *self._pair}):
             return  # A bookkeeping-only metric event supplies no new table value.
         blank = Cell(None, None, False)
-        # Training loss belongs to this log record. Evaluation loss is explicitly
+        # The training value belongs to this log record. The evaluation value is explicitly
         # carried forward, with eval_step showing its age; neither becomes zero when absent.
-        loss = self._losses["loss"][0] if record["log"].get("loss") is not None else blank
-        evaluation, eval_step = self._losses.get("eval_loss", (blank, None))
+        loss = self._losses[train_key][0] if record["log"].get(train_key) is not None else blank
+        evaluation, eval_step = self._losses.get(eval_key, (blank, None))
         # The learning rate belongs to this training record only: blank on
         # evaluation rows, never carried forward. A [ranges] entry still marks it.
         rate = record["log"].get(RATE)
         bounds = self.ranges.get(RATE)
         rate_cell = blank if rate is None else Cell(
             float(rate), None, bounds is not None and not bounds[0] <= float(rate) <= bounds[1])
-        fixed = {"loss", "eval_loss", RATE}
-        cells = {"loss": loss, "eval_loss": evaluation, RATE: rate_cell,
+        fixed = {train_key, eval_key, RATE}
+        cells = {train_key: loss, eval_key: evaluation, RATE: rate_cell,
                  **{name: cell for name, cell in row.cells.items() if name not in fixed}}
         row = dataclasses.replace(row, cells=cells)
-        names = ["loss", "eval_loss", RATE, *[name for name in self.ranges
+        names = [train_key, eval_key, RATE, *[name for name in self.ranges
                   if name not in fixed and cells[name].value is not None]]
         progress = [f"{row.step}/{row.max_steps}",
                     f"{row.epoch:.2f}/{row.num_train_epochs:.2f}",
@@ -200,7 +204,7 @@ class Stream:
                 continue  # The learning rate has no change column.
             self._widths[(name, "change")] = max(
                 self._widths.get((name, "change"), 0), 6, len(format_change(cell)))
-            if name in ("loss", "eval_loss"):
+            if name in self._pair:
                 self._widths[(name, "baseline")] = max(
                     self._widths.get((name, "baseline"), 0), len(BASELINE_LABEL), len(self._baseline_change(name, cell)))
 
@@ -235,7 +239,7 @@ class Stream:
                 size = self._widths[(name, "value")] + 2
             else:
                 size = self._widths[(name, "value")] + self._widths[(name, "change")] + 4
-            if name in ("loss", "eval_loss"):
+            if name in self._pair:
                 size += self._widths[(name, "baseline")] + 2
             if groups[-1] and length + size > self.width:
                 groups.append([])
@@ -244,7 +248,7 @@ class Stream:
             length += size
         return groups
 
-    # Missing/non-finite losses cannot supply a meaningful baseline difference.
+    # Missing/non-finite headline values cannot supply a meaningful baseline difference.
     def _baseline_change(self, name, cell):
         baseline = self._loss_baselines.get(name)
         if baseline is None or cell.value is None or not math.isfinite(cell.value):
@@ -268,7 +272,7 @@ class Stream:
                 continue
             change = "Change" if row is None else format_change(row.cells[name])
             parts.append(change.rjust(self._widths[(name, "change")]))
-            if name in ("loss", "eval_loss"):
+            if name in self._pair:
                 baseline = BASELINE_LABEL if row is None else self._baseline_change(name, row.cells[name])
                 parts.append(baseline.rjust(self._widths[(name, "baseline")]))
         return "  ".join(parts).rstrip()

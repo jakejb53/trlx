@@ -292,8 +292,8 @@ def _run_job(args, cfg, run_dir, physical, strategy, startup, *, assessment_repo
                 elif args.tui:
                     failure = _supervise_tui(run_dir, job, on_display_error)
                 else:
-                    failure = _supervise_lines(run_dir, cfg.ranges, log_path, job, on_display_error,
-                                               printed=retained)
+                    failure = _supervise_lines(run_dir, cfg.ranges, ranges.headline_keys(cfg.method.name),
+                                               log_path, job, on_display_error, printed=retained)
             if failure is not None:
                 label, code = failure
                 # Final diagnostics are display work too: a broken stream or
@@ -355,7 +355,7 @@ def _report_display_error(error, log_file, log_path):
 # Line mode: render failures disable only this callback. Job.wait and its
 # process polling stay outside the presentation exception boundary. The collector
 # supplies only current output; retained metrics still supply resume change columns.
-def _supervise_lines(run_dir, range_table, log_path, job, on_display_error, printed=0):
+def _supervise_lines(run_dir, range_table, headline, log_path, job, on_display_error, printed=0):
     metrics_path = run_dir / metrics.FILENAME
     active = True
     primed = False
@@ -364,7 +364,7 @@ def _supervise_lines(run_dir, range_table, log_path, job, on_display_error, prin
     def metric_line(text):
         print(text, flush=True)
 
-    stream = render_lines.Stream(range_table, metric_line, width=shutil.get_terminal_size().columns)
+    stream = render_lines.Stream(range_table, metric_line, headline, width=shutil.get_terminal_size().columns)
 
     # One renderer owns both streams, so messages cannot bisect a metric row.
     def message(text):
@@ -444,7 +444,7 @@ def _supervise_tui(run_dir, job, on_display_error):
     try:
         from trlx import render_tui
 
-        name, range_table = show.load_config(run_dir)
+        name, range_table, _ = show.load_config(run_dir)
         render_tui.run(load)
     except Exception as error:
         if poll_error is not None:

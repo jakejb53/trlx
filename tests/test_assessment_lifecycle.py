@@ -104,7 +104,7 @@ class AssessmentLifecycleTests(unittest.TestCase):
     # and each score keeps its denominator instead of printing bookkeeping alone.
     def test_line_display_quality_summary_and_denominators(self):
         emitted = []
-        stream = render_lines.Stream({"loss": (0, 10)}, emitted.append)
+        stream = render_lines.Stream({"loss": (0, 10)}, emitted.append, ("loss", "eval_loss"))
         stream.record(record(20, quality=quality_context(20)), None)
         self.assertIn("Independent quality: scheduled, step 20, classification", emitted)
         self.assertIn("  accuracy: 0.75 (4 rows)", emitted)

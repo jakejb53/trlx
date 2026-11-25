@@ -57,8 +57,8 @@ class RunState:
     phase: str
 
 
-# Reads [ranges] and run_name from the config.toml snapshot with tomllib alone.
-# config.load is not used: it needs the method name and imports torch.
+# Reads [ranges], run_name, and [launch].method from the config.toml snapshot with
+# tomllib alone. config.load is not used: it needs the method name and imports torch.
 def load_config(run_dir):
     path = pathlib.Path(run_dir) / CONFIG_FILENAME
     try:
@@ -77,7 +77,11 @@ def load_config(run_dir):
     name = doc.get("run_name")
     if not isinstance(name, str):
         raise TrlxError(f"{path}: missing 'run_name'")
-    return name, ranges.parse(path, doc["ranges"])
+    # The supervisor writes [launch] into every snapshot; the method selects the headline pair.
+    method = doc.get("launch", {}).get("method") if isinstance(doc.get("launch"), dict) else None
+    if not isinstance(method, str):
+        raise TrlxError(f"{path}: missing [launch].method")
+    return name, ranges.parse(path, doc["ranges"]), method
 
 
 # Reads the whole run directory. `log_lines` bounds the tail kept. A missing
@@ -177,11 +181,12 @@ def _read_json(path):
 # finished run without it has nothing to show and saying so is the answer.
 def show_lines(run_dir, *, progress=None):
     with stage(progress, f"reading run artifacts from {run_dir}") as activity:
-        _, range_table = load_config(run_dir)
+        _, range_table, method = load_config(run_dir)
         records = metrics.read(pathlib.Path(run_dir) / metrics.FILENAME)
         activity.note(f"read {len(records)} metric records")
     with stage(progress, "rendering saved metrics"):
-        stream = render_lines.Stream(range_table, print, width=shutil.get_terminal_size().columns)
+        stream = render_lines.Stream(range_table, print, ranges.headline_keys(method),
+                                     width=shutil.get_terminal_size().columns)
         for record, row in zip(records, ranges.evaluate(records, range_table)):
             stream.record(record, row)
 
@@ -191,7 +196,7 @@ def show_tui(run_dir, *, progress=None):
     from trlx import render_tui
 
     with stage(progress, f"opening run display for {run_dir}"):
-        name, range_table = load_config(run_dir)
+        name, range_table, _ = load_config(run_dir)
     # The existing TUI owns the terminal and continuously displays artifact updates.
     with progress.suspended() if progress is not None else contextlib.nullcontext():
         render_tui.run(lambda log_lines: load(run_dir, name, range_table, log_lines))

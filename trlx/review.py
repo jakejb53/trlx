@@ -824,25 +824,26 @@ def _loss_panel(points, completed_steps):
 
 
 # Both panels retain the full run; each Y axis spans only that curve's observed finite range.
-def _loss_charts(curves, completed_steps):
+# `labels` titles the method's headline pair (training, evaluation).
+def _loss_charts(curves, completed_steps, labels):
     left = _loss_panel(curves["training"], completed_steps)
     right = _loss_panel(curves["evaluation"], completed_steps)
     panel_width = _AXIS_COLUMNS + _CHART_COLUMNS + 3
-    lines = ["TRAINING LOSS".center(panel_width) + "  " + "EVALUATION LOSS".center(panel_width)]
+    lines = [labels[0].upper().center(panel_width) + "  " + labels[1].upper().center(panel_width)]
     lines.extend(a + "  " + b for a, b in zip(left, right))
     lines.append("Optimizer step".center(100))
     lines.append("* recorded value; dots connect observations; independent Y scales.")
     return lines
 
 
-# Every evaluation and completion shows factual comparisons and full-history loss charts.
+# Every evaluation and completion shows factual comparisons and full-history headline charts.
 def render_metrics_report(report, *, final=False):
     title = "Final metrics" if final else "Metrics"
     lines = [f"{title} — step {report['completed_steps']}/{report['planned_steps']}"]
     rows = report["recap"] if final else report["recent_recap"]
     lines.extend(_recap_lines(rows, final=final, width=100))
     lines.append("")
-    lines.extend(_loss_charts(report["curves"], report["completed_steps"]))
+    lines.extend(_loss_charts(report["curves"], report["completed_steps"], report["curve_labels"]))
     for notice in report["notices"]:
         lines.extend(_assessment_paragraph(notice, 100))
     return "\n".join(lines) + "\n"

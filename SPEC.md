@@ -253,16 +253,17 @@ repeat after interruptions or 20 rows, and change with the columns. Narrow termi
 use labelled column groups without dropping values. Final trainer statistics appear
 as named summary values. Output is plain text and safe to pipe.
 Change columns are named `Change`; no repeated legend sentence accompanies the headers.
-Line displays always include `train_loss` (the trainer's `loss`), the latest measured `eval_loss`, with
-`eval_step` identifying that measurement, and `learning_rate`. Evaluation values remain blank until measured
-and are retained across subsequent training rows, resume, and `show`. The learning rate appears on training
+Line displays always include the method's headline pair — `train_loss` (the trainer's `loss`) and the latest
+measured `eval_loss`, or `reward` and `eval_reward` for `grpo` and `rloo` — with `eval_step` identifying the
+evaluation measurement, and `learning_rate`. The pair's evaluation value remains blank until measured
+and is retained across subsequent training rows, resume, and `show`. The learning rate appears on training
 rows only, at six fixed decimals, without a change column; `(w)` leads a rate applied inside the scheduler's
 warmup, recorded as `"warmup": true` in `metrics.jsonl`. A scheduler Transformers did not build is reported
 once and its rates are unmarked. `mean_token_accuracy` is labelled `tok_acc`. Other metrics continue to follow `[ranges]`.
-Streaming line tables add `Baseline Δ` after each loss's `Change`: the signed three-decimal difference
+Streaming line tables add `Baseline Δ` after the `Change` of each of the pair: the signed three-decimal difference
 from its first finite logged value (normally step zero for evaluation, first training log for training).
-Baselines are reconstructed from retained history on resume and `show`. Missing/non-finite losses have
-no baseline difference; the baseline measurement itself shows zero. Each loss and both changes stay
+Baselines are reconstructed from retained history on resume and `show`. Missing/non-finite values have
+no baseline difference; the baseline measurement itself shows zero. Each of the pair and both changes stay
 together when columns wrap.
 
 With `log_completions`, `grpo` and `rloo` show the latest generation batch at each log step, replacing
@@ -403,8 +404,8 @@ measurements, retaining steps and absolute/relative changes (accuracy in percent
 starts at its first logged value when no earlier comparison exists, never the whole-run average;
 evaluation starts at the step-zero baseline. Missing/non-finite values remain unavailable and non-finite
 observations remain explicit after recovery.
-Every report contains training-loss and evaluation-loss ASCII charts spanning step zero through the
-current step, including retained resume history. The pair is fixed at 100 columns with 13 plot rows.
+Every report contains training and evaluation ASCII charts of the headline pair (§2.4) spanning step zero
+through the current step, including retained resume history. The pair is fixed at 100 columns with 13 plot rows.
 Each Y axis fits its observed finite range; empty and constant series are explicit. Optimizer-step
 spacing determines X coordinates; compression preserves plotted extrema. Invalid values break lines.
 Fresh runs with ordinary evaluation enabled first evaluate at step zero, before any optimizer update,

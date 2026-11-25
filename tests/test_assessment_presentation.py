@@ -28,7 +28,7 @@ class Presentation(unittest.TestCase):
             self.assertIn("1.25", text)
             self.assertNotIn("Continue", text)
             self.assertNotIn("interpretation", text.lower())
-        chart = "\n".join(review._loss_charts(report["curves"], 32))
+        chart = "\n".join(review._loss_charts(report["curves"], 32, report["curve_labels"]))
         self.assertIn(chart, live)
         self.assertIn(chart, final)
 
@@ -43,7 +43,8 @@ class Presentation(unittest.TestCase):
 class LossCharts(unittest.TestCase):
     # Extract plot interiors without coupling tests to numeric label precision.
     def panels(self, training, evaluation, step):
-        lines = review._loss_charts({"training": training, "evaluation": evaluation}, step)
+        lines = review._loss_charts({"training": training, "evaluation": evaluation}, step,
+                                    ("Training loss", "Evaluation loss"))
         rows = [line for line in lines if line.count("|") == 4]
         self.assertEqual(len(rows), 13)
         self.assertTrue(all(len(line) == 100 for line in rows))

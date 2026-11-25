@@ -8,6 +8,8 @@ recorded measurements without interpreting learning or recommending settings.
 import copy
 import math
 
+from trlx import ranges as ranges_mod
+
 
 # Keep the persisted contract shared by static and runtime observations.
 def _finding(code, severity, basis, summary, evidence, recommendation=None):
@@ -145,7 +147,9 @@ def run_metrics_report(method, records, *, completed_steps, planned_steps, range
     if quality and quality[-1]["quality"].get("status") != "complete":
         notices.append(f"Independent quality check at step {quality[-1]['step']} was incomplete or failed.")
     curves = {}
-    for name, key, evaluation in (("training", "loss", False), ("evaluation", "eval_loss", True)):
+    # The charts follow the method's headline pair (loss, or reward for grpo and rloo).
+    (train_key, train_label), (eval_key, eval_label) = ranges_mod.headline(method)
+    for name, key, evaluation in (("training", train_key, False), ("evaluation", eval_key, True)):
         # A non-finite observation is a gap, not permission to connect across a failed measurement.
         # Last recorded value wins at repeated steps, as it does in the metric recap.
         points = {r["step"]: r["log"][key] if _finite(r["log"][key]) else None
@@ -153,7 +157,8 @@ def run_metrics_report(method, records, *, completed_steps, planned_steps, range
                   and key in r.get("log", {})}
         curves[name] = sorted(points.items())
     return dict(method=method, completed_steps=completed_steps, planned_steps=planned_steps,
-                recap=recap, recent_recap=recent, curves=curves, notices=notices)
+                recap=recap, recent_recap=recent, curves=curves, curve_labels=(train_label, eval_label),
+                notices=notices)
 
 
 # A recap preserves the actual first/last records, including failed endpoints.
@@ -192,8 +197,9 @@ def _metric_comparisons(method, records, ranges):
     evaluation = [r for r in records if r.get("eval") and not r.get("quality")]
     eval_steps = sorted({r["step"] for r in evaluation if _finite(r.get("step"))})
     previous = eval_steps[-2] if len(eval_steps) > 1 else None
-    definitions = [("loss", "Training loss", training, False),
-                   ("eval_loss", "Evaluation loss", evaluation, False)]
+    (train_key, train_label), (eval_key, eval_label) = ranges_mod.headline(method)
+    definitions = [(train_key, train_label, training, False),
+                   (eval_key, eval_label, evaluation, False)]
     extras = {
         "sft": [("mean_token_accuracy", "Training token accuracy", True),
                 ("eval_mean_token_accuracy", "Evaluation token accuracy", True)],
@@ -204,10 +210,9 @@ def _metric_comparisons(method, records, ranges):
                 ("rewards/rejected", "Rejected reward", False), ("kl", "KL", False)],
         "reward": [("eval_accuracy", "Evaluation accuracy", True),
                    ("accuracy", "Training accuracy", True)],
-        "grpo": [("reward", "Training reward", False), ("reward_std", "Reward spread", False),
-                 ("kl", "KL", False)],
-        "rloo": [("reward", "Training reward", False), ("reward_std", "Reward spread", False),
-                 ("kl", "KL", False)],
+        # Reward itself is the headline pair for these methods.
+        "grpo": [("reward_std", "Reward spread", False), ("kl", "KL", False)],
+        "rloo": [("reward_std", "Reward spread", False), ("kl", "KL", False)],
         "distillation": [],
     }
     for key, label, percentage in extras[method]:

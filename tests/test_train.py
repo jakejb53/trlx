@@ -108,7 +108,7 @@ class Supervisor(unittest.TestCase):
             "step": 1, "max_steps": 2, "epoch": 0.5, "num_train_epochs": 1,
             "eval": False, "log": {"loss": 1.0},
         }])
-        self._patch("trlx.show.load_config", return_value=("memory", cfg.ranges))
+        self._patch("trlx.show.load_config", return_value=("memory", cfg.ranges, cfg.method.name))
         self.load = self._patch("trlx.show.load", return_value=types.SimpleNamespace(log_tail=[]))
         self.tui = self.enterContext(patch.object(render_tui, "run", side_effect=lambda load: load(4)))
 
@@ -319,7 +319,7 @@ class Supervisor(unittest.TestCase):
         job = types.SimpleNamespace(feedback=collector, wait=wait)
         failed = Mock()
         train._supervise_lines(pathlib.Path("memory-run"), {"loss": (0, 5), "eval_loss": (0, 5)},
-                               pathlib.Path("memory-run/log.txt"), job, failed)
+                               ("loss", "eval_loss"), pathlib.Path("memory-run/log.txt"), job, failed)
         text = self.stdout.getvalue()
         # The current renderer labels columns; one heading per phase survives waits.
         self.assertEqual(text.count("eval_step"), 2)

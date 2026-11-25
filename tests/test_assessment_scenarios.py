@@ -3,7 +3,7 @@
 import copy
 import unittest
 
-from trlx import assessment, review
+from trlx import assessment, ranges, review
 
 
 # Use callback-shaped records with explicit optimizer steps, including step-zero baselines.
@@ -123,10 +123,14 @@ class MetricsScenarios(unittest.TestCase):
             self.assertTrue(names.isdisjoint({"quality/rows", "quality/tokens", "quality/metric_rows/accuracy"}))
 
     # Different objectives retain the same factual reporting contract without inferred diagnoses.
-    def test_all_methods_report_losses_without_objective_diagnoses(self):
+    # Each method's evaluation curve is its headline metric: loss, or reward for grpo and rloo.
+    def test_all_methods_report_headline_without_objective_diagnoses(self):
         for method in ("sft", "dpo", "kto", "reward", "grpo", "rloo", "distillation"):
             with self.subTest(method=method):
-                result = self.report(losses([2., 1., 1.5], [0, 5, 10]), method)
+                key = ranges.headline(method)[1][0]
+                records = [{"step": r["step"], "eval": True, "log": {key: r["log"]["eval_loss"]}}
+                           for r in losses([2., 1., 1.5], [0, 5, 10])]
+                result = self.report(records, method)
                 self.assertEqual(result["method"], method)
                 self.assertEqual(result["curves"]["evaluation"][-1], (10, 1.5))
                 self.assertNotIn("findings", result)

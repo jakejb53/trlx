@@ -275,7 +275,7 @@ class Lines(unittest.TestCase):
         self.assertNotIn(render_lines.DISCARDED_MARK, lines[1])
         self.assertTrue(lines[2].endswith(render_lines.DISCARDED_MARK))
         output = []
-        stream = render_lines.Stream(table, output.append)
+        stream = render_lines.Stream(table, output.append, ("loss", "eval_loss"))
         for record, row in zip(records, rows):
             stream.record(record, row)
         self.assertNotIn(render_lines.DISCARDED_MARK, output[1])
@@ -287,7 +287,7 @@ class StreamingLines(unittest.TestCase):
     # records are observed for deltas and baselines but never rendered again.
     def display(self, records, table, width=120, skip=0):
         output = []
-        stream = render_lines.Stream(table, output.append, width=width)
+        stream = render_lines.Stream(table, output.append, ("loss", "eval_loss"), width=width)
         for record in records[:skip]:
             stream.observe(record)
         rows = ranges.evaluate(records, table)
