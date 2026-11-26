@@ -5,7 +5,8 @@ one inside the run directory, in stages that each publish a file when they
 finish:
 
   kto-samples.jsonl    n completions per prompt from the /completions endpoint
-  kto-labelled.jsonl   the samples plus label, the rules that fired, the judge verdict and its reply
+  kto-labelled.jsonl   the samples plus label, the rules that fired, the judge verdict, reply, and reasoning
+  kto-labelled.txt     the same rows rendered prompt beside completion, appended as each label is decided
   kto-train.jsonl      prompt/completion/label rows for training
   kto-eval.jsonl       the same for evaluation; no prompt is on both sides
 
@@ -18,6 +19,7 @@ functions here read no run config and never start training.
 
 import copy
 import dataclasses
+import inspect
 import math
 import pathlib
 import random
@@ -28,10 +30,11 @@ from dataset import prompts as prompt_files
 from dataset.endpoint import Endpoint
 from dataset.io import DatasetError, write_rows
 from dataset.progress import stage
-from trlx import TrlxError, config as config_mod, data_load
+from trlx import TrlxError, completions, config as config_mod, data_load
 
 SAMPLES = "kto-samples.jsonl"
 LABELLED = "kto-labelled.jsonl"
+RENDERED = "kto-labelled.txt"
 TRAIN = "kto-train.jsonl"
 EVAL = "kto-eval.jsonl"
 
@@ -195,17 +198,38 @@ def resolve_rules(rules, resolver, progress=None):
     return functions
 
 
+# True when `function` can be called with log_extra=: it names the parameter or
+# takes **kwargs. A callable whose signature cannot be read is not given it.
+def _takes_log_extra(function):
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "log_extra" or p.kind is p.VAR_KEYWORD for p in parameters)
+
+
 # Stage 2a: for each row, the specs of the rules scoring its completion below
 # zero. `functions` is resolve_rules' result, one callable per rule. A rule sees
 # all prompts and completions in one call, as a reward function does in
-# training; None (unscored) and non-negative scores pass.
-def fired_rules(rules, functions, rows):
+# training; None (unscored) and non-negative scores pass. `spans`, when given,
+# is one list per row and receives the character ranges the rules report through
+# log_extra("<name>.spans", ranges), as the grpo display does (SPEC 2.4). Only a
+# rule whose signature takes log_extra is given it; other log_extra columns are unused.
+def fired_rules(rules, functions, rows, spans=None):
     prompts = [row["prompt"] for row in rows]
-    completions = [row["completion"] for row in rows]
+    texts = [row["completion"] for row in rows]
     fired = [[] for _ in rows]
+
+    # The log_extra a rule calls: keeps span columns, one list of ranges per completion.
+    def collect(name, values):
+        if spans is not None and name.endswith(completions.SPAN_SUFFIX):
+            for row_spans, ranges in zip(spans, values):
+                row_spans.extend(ranges)
+
     for entry, function in zip(rules, functions):
+        extra = {"log_extra": collect} if _takes_log_extra(function) else {}
         try:
-            scores = list(function(prompts=prompts, completions=completions))
+            scores = list(function(prompts=prompts, completions=texts, **extra))
         except TrlxError:
             raise
         except Exception as error:  # noqa: BLE001 - operator code; report, do not trace
@@ -232,9 +256,10 @@ def fired_rules(rules, functions, rows):
 
 
 # Stage 2b: one judge request per rule-clean, non-blank completion. Returns
-# {row index: reply content}; rows absent from it were not judged. Every
-# returned reply holds a verdict, because _accept rejected those without one.
-def _judge(spec, rows, fired, progress):
+# {row index: Reply}; rows absent from it were not judged. Every returned
+# reply holds a verdict, because _accept rejected those without one.
+# `on_reply(row index, Reply)` runs once per accepted reply, as replies arrive.
+def _judge(spec, rows, fired, progress, on_reply=None):
     indices = [index for index, row in enumerate(rows) if not fired[index] and row["completion"].strip()]
     if not indices:
         return {}
@@ -243,24 +268,30 @@ def _judge(spec, rows, fired, progress):
                         save_responses=False)
     messages = [[{"role": "user", "content": prompt_files.fill(spec.judge_prompt, text=rows[index]["completion"])}]
                 for index in indices]
-    contents = endpoint.complete_many(messages, spec.judge.concurrency, spec.judge.max_tokens, progress=progress,
-                                      label="judging completions", accept=_accept)
-    return dict(zip(indices, contents))
+    # The client numbers requests by position in `messages`; on_reply takes the row index.
+    on_complete = None if on_reply is None else lambda position, reply: on_reply(indices[position], reply)
+    replies = endpoint.complete_many_full(messages, spec.judge.concurrency, spec.judge.max_tokens, progress=progress,
+                                          label="judging completions", accept=_accept, on_complete=on_complete)
+    return dict(zip(indices, replies))
 
 
 # The label rule: desirable only when no rule fired and the judge answered Yes.
 # A blank or rule-flagged completion was not judged and is undesirable.
-# `replies` is _judge's result. Each row keeps the verdict in `judge` and the
-# judge's whole reply in `judge_reply` (both None when not judged), so a
+# `fired` is the row's fired rule specs and `reply` its judge Reply, None when
+# not judged. The row keeps the verdict in `judge`, the judge's whole reply in
+# `judge_reply`, and the endpoint's reasoning field in `judge_reasoning` (all
+# None when not judged; reasoning "" when the endpoint returned none), so a
 # doubtful verdict can be checked against what the judge actually wrote.
+def label_row(row, fired, reply):
+    answer = None if reply is None else verdict(reply.content)
+    return {**row, "label": answer == "Yes", "rules": fired, "judge": answer,
+            "judge_reply": None if reply is None else reply.content,
+            "judge_reasoning": None if reply is None else reply.reasoning}
+
+
+# label_row over every row. `replies` is _judge's result.
 def label_rows(rows, fired, replies):
-    labelled = []
-    for index, row in enumerate(rows):
-        reply = replies.get(index)
-        answer = None if reply is None else verdict(reply)
-        labelled.append({**row, "label": answer == "Yes", "rules": fired[index], "judge": answer,
-                         "judge_reply": reply})
-    return labelled
+    return [label_row(row, fired[index], replies.get(index)) for index, row in enumerate(rows)]
 
 
 # How many of `count` distinct prompts evaluate: ceil(count * eval_fraction).
@@ -305,6 +336,14 @@ def _counts(rows):
             "undesirable": len(rows) - desirable}
 
 
+# Opens kto-labelled.txt for the labelling stage; the run directory is new, so nothing is replaced.
+def _open_rendered(path):
+    try:
+        return open(path, "w", encoding="utf-8")
+    except OSError as error:
+        raise TrlxError(f"{path}: cannot create the labelled-completions file: {error}") from error
+
+
 # Publishes one stage's rows; the run directory is new, so nothing is replaced.
 def _write(path, rows, no_staging, progress):
     try:
@@ -327,11 +366,35 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
         # No stage is complete, so the error names no files.
         raise TrlxError(str(error)) from error
     _write(directory / SAMPLES, rows, no_staging, progress)
+    rendered_path = directory / RENDERED
+    spans = [[] for _ in rows]
     try:
         with stage(progress, "applying rule gate", visible=True) as activity:
-            fired = fired_rules(spec.rules, functions, rows)
+            fired = fired_rules(spec.rules, functions, rows, spans)
             activity.note(f"{sum(map(bool, fired))} of {len(rows)} completions flagged by {len(spec.rules)} rules")
-        replies = _judge(spec, rows, fired, progress)
+            activity.note(f"each completion is written to {rendered_path} when its label is decided")
+        # kto-labelled.txt is appended directly, never staged: it exists to be read
+        # while judging runs. After a failed judge stage it is the only record of the
+        # replies received, because kto-labelled.jsonl is published only on completion.
+        with _open_rendered(rendered_path) as rendered:
+
+            # Appends the block of row `index`; `reply` is its judge Reply, None when not judged.
+            def show(index, reply=None):
+                # Rows are in prompt-file order with spec.n samples per prompt (_sample).
+                heading = (f"Completion {index + 1} of {len(rows)} "
+                           f"(prompt {index // spec.n + 1}, sample {index % spec.n + 1})")
+                try:
+                    rendered.write(completions.render_labelled(
+                        heading, label_row(rows[index], fired[index], reply), spans[index]))
+                    rendered.flush()
+                except OSError as error:
+                    raise TrlxError(f"{rendered_path}: cannot write labelled completions: {error}") from error
+
+            # Rule-flagged and blank completions are decided now; the rest when judged.
+            for index, row in enumerate(rows):
+                if fired[index] or not row["completion"].strip():
+                    show(index)
+            replies = _judge(spec, rows, fired, progress, show)
     except DatasetError as error:
         raise TrlxError(f"{error}; the sampled completions remain in {directory / SAMPLES}") from error
     labelled = label_rows(rows, fired, replies)

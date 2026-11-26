@@ -11,7 +11,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from dataset.endpoint import Endpoint, Sample
+from dataset.endpoint import Endpoint, Reply, Sample
 from dataset.io import DatasetError
 from trlx import TrlxError, config, kto_data, train
 
@@ -36,11 +36,13 @@ class Labels(unittest.TestCase):
     # Desirable needs both gates: no rule fired and an explicit Yes.
     def test_label_requires_clean_rules_and_yes(self):
         rows = [{"prompt": "p", "completion": text} for text in (" good", " flagged", "  ", " judged no")]
-        labelled = kto_data.label_rows(rows, [[], ["rule"], [], []], {0: "Yes, it reads well.", 3: "No."})
+        labelled = kto_data.label_rows(rows, [[], ["rule"], [], []],
+                                       {0: Reply("Yes, it reads well.", "It flows."), 3: Reply("No.", "")})
         self.assertEqual([row["label"] for row in labelled], [True, False, False, False])
         self.assertEqual([row["judge"] for row in labelled], ["Yes", None, None, "No"])
         # The whole reply is kept beside the verdict; unjudged rows have neither.
         self.assertEqual([row["judge_reply"] for row in labelled], ["Yes, it reads well.", None, None, "No."])
+        self.assertEqual([row["judge_reasoning"] for row in labelled], ["It flows.", None, None, ""])
         self.assertEqual(labelled[1]["rules"], ["rule"])
 
     # Only a standalone word is a verdict; the first one wins.
@@ -207,13 +209,17 @@ class Build(unittest.TestCase):
         samples = [[Sample(texts[(index + offset) % 4], "length") for offset in range(2)] for index in range(4)]
         judged = []
 
-        def judge(messages, concurrency, max_tokens, **kwargs):
+        # Stands in for the client: one Reply per message, each reported through on_complete.
+        def judge(messages, concurrency, max_tokens, *, on_complete, **kwargs):
             judged.extend(message[0]["content"] for message in messages)
-            return ["No" if "refused" in message[0]["content"] else "Yes" for message in messages]
+            replies = [Reply("No" if "refused" in message[0]["content"] else "Yes", "") for message in messages]
+            for position, reply in enumerate(replies):
+                on_complete(position, reply)
+            return replies
 
         rule = lambda completions, **kwargs: [-1.0 if "flagged" in text else 0.0 for text in completions]  # noqa: E731
         with patch.object(Endpoint, "sample_many", return_value=samples) as sample_many, \
-                patch.object(Endpoint, "complete_many", side_effect=judge):
+                patch.object(Endpoint, "complete_many_full", side_effect=judge):
             summary = kto_data.build(self.spec, kto_data.Plan(0.25, False), self.run, 7, [rule],
                                      kto_data.load_prompts(self.spec.prompts, None))
         self.assertEqual(sample_many.call_args.kwargs["sampling"], None)
@@ -231,7 +237,8 @@ class Build(unittest.TestCase):
     def test_single_class_is_fatal(self):
         samples = [[Sample(" clean", "stop"), Sample(" clean", "stop")] for _ in range(4)]
         with patch.object(Endpoint, "sample_many", return_value=samples), \
-                patch.object(Endpoint, "complete_many", side_effect=lambda messages, *args, **kwargs: ["Yes"] * len(messages)):
+                patch.object(Endpoint, "complete_many_full",
+                             side_effect=lambda messages, *args, **kwargs: [Reply("Yes", "")] * len(messages)):
             with self.assertRaisesRegex(TrlxError, "no undesirable"):
                 kto_data.build(self.spec, kto_data.Plan(0.25, False), self.run, 7, [],
                                kto_data.load_prompts(self.spec.prompts, None))

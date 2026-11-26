@@ -662,14 +662,15 @@ def _add_generation_options(parser):
         "Generated data",
         "Give --prompt-file instead of a dataset: trlx samples completions, labels them with the rule gate and "
         "the judge, splits them by prompt, then shows the review. Requires --eval-fraction and every option "
-        "below except --sample-temperature and --sample-top-p.")
+        "below except --sample-model, --judge-model, --sample-temperature, and --sample-top-p.")
     for flag, key, hint, description in (
         ("--prompt-file", "sampling.prompts", str,
          "Dataset with a string prompt column; each prompt is sent raw, without a chat template. "
          "Conflicts with every dataset source option."),
         ("--sample-endpoint", "sampling.endpoint", str,
          "OpenAI-compatible API base serving the model being trained, e.g. http://host:8000/v1; /completions is appended."),
-        ("--sample-model", "sampling.model", str, "Served model name sent to the sampling endpoint."),
+        ("--sample-model", "sampling.model", str,
+         "Served model name; sent only when set, otherwise the endpoint answers with the model it serves."),
         ("--n-samples-per-prompt", "sampling.n", int, "Completions requested per prompt; positive."),
         ("--sample-max-tokens", "sampling.max_tokens", int, "Token limit of each sampled completion; positive."),
         ("--sample-concurrency", "sampling.concurrency", int, "Sampling requests in flight at once; positive."),
@@ -681,7 +682,8 @@ def _add_generation_options(parser):
          "Nucleus sampling mass in (0, 1]; sent only when set, otherwise the server's default applies."),
         ("--judge-endpoint", "judge.endpoint", str,
          "OpenAI-compatible chat API base of the judge, e.g. http://host:8000/v1."),
-        ("--judge-model", "judge.model", str, "Served judge model name."),
+        ("--judge-model", "judge.model", str,
+         "Served judge model name; sent only when set, otherwise the endpoint answers with the model it serves."),
         ("--judge-prompt", "judge.prompt", str,
          "Operator-authored .prompt file with one {text} placeholder for the completion, relative to the config "
          "directory; sent as the only user message. The verdict is the first standalone Yes or No in the reply."),

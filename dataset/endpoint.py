@@ -137,6 +137,7 @@ class Endpoint:
     # save_responses writes every received body to RESPONSE_DIR before it is parsed,
     # for callers whose only copy of a reply is the one in memory. A caller that
     # stores its own results turns it off; errors then quote the reply instead of a path.
+    # model None sends no `model` field: the endpoint answers with the model it serves.
     def __init__(self, url, model, api_key, timeout, retries, *, route="chat/completions", save_responses=True):
         if route not in ROUTES:
             raise DatasetError(f"endpoint route must be one of {', '.join(ROUTES)}, got {route!r}")
@@ -219,11 +220,15 @@ class Endpoint:
             failures.annotate(error, context={"endpoint": self.display_url, "operation": "endpoint request"})
             raise
 
+    # Start a request body. `model` is present only when the caller named one.
+    def _body(self, **fields):
+        return fields if self.model is None else {"model": self.model, **fields}
+
     # Execute the existing retry policy beneath the single diagnostic-redaction boundary.
     def _complete_full(self, messages, max_tokens=None, *, progress=None, request="request", require_stop=False,
                        _status=None, sampling=None, accept=None):
         self._require_route("chat/completions")
-        body = {"model": self.model, "messages": messages}
+        body = self._body(messages=messages)
         self._apply_sampling(body, sampling)
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
@@ -391,7 +396,7 @@ class Endpoint:
     def sample(self, prompt, n, max_tokens, *, sampling=None, progress=None, request="request", _status=None):
         try:
             self._require_route("completions")
-            body = {"model": self.model, "prompt": prompt, "n": n, "max_tokens": max_tokens}
+            body = self._body(prompt=prompt, n=n, max_tokens=max_tokens)
             self._apply_sampling(body, sampling)
             activity = (stage(progress, f"request to {self.display_url}")
                         if isinstance(progress, Progress) else nullcontext(progress))
@@ -452,7 +457,8 @@ class Endpoint:
     # The batch runner behind complete_many_full and sample_many. `one(item, activity,
     # request, status)` performs a single request and returns its result.
     def _many(self, items, concurrency, one, *, progress=None, label="requests", on_complete=None):
-        with stage(progress, f"{label} from {self.model} at {self.display_url}",
+        source = self.display_url if self.model is None else f"{self.model} at {self.display_url}"
+        with stage(progress, f"{label} from {source}",
                    total=len(items), unit="requests") as activity:
             tracker = _BatchRequests(len(items), self.retries + 1, self.timeout,
                                      activity.reporter.clock if activity.reporter is not None else time.monotonic)

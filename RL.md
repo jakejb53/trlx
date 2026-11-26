@@ -45,7 +45,10 @@ desirable or undesirable using the same `--reward` functions plus an LLM judge, 
 trains on those labels. It needs no TRL vLLM server, weight sync, or importance
 sampling, and any `/v1/completions` endpoint can do the sampling. The cost is that the
 samples come from the starting model only: the policy does not see its own improved
-output until you sample again from the trained model and run another round. See
+output until you sample again from the trained model and run another round. Each
+training row is a prompt plus its sampled completion, so set `--max-length` to at least
+the token count of the longest prompt plus `--sample-max-tokens`; a smaller value
+truncates rows after they were labelled. See
 [generated KTO data](README.md#tutorial-generated-kto-data).
 
 Two methods are available, `grpo` and `rloo`. Both are critic-free policy gradients

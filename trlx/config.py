@@ -150,7 +150,7 @@ DATASET_SOURCE_KEYS = ("dataset", "dataset_train", "dataset_eval")
 @dataclasses.dataclass(frozen=True)
 class EndpointSpec:
     url: str
-    model: str
+    model: str | None   # None: requests carry no model name (SPEC 2.12)
     max_tokens: int
     concurrency: int
     timeout: float
@@ -1072,7 +1072,8 @@ def _endpoint_spec(path, where, table, prefix):
     if retries < 0:
         raise TrlxError(f"{path}: {where}.retries ({prefix}-retries) must be 0 or more, got {retries}")
     url = _require(path, where, table, "endpoint", str)
-    model = _require(path, where, table, "model", str)
+    # Optional: without a name the requests carry no `model` field (SPEC 2.12).
+    model = _typed(path, where, table, "model", str) if "model" in table else None
     # Examine the URL now, without a request, as [assessment.judge] does: a
     # malformed URL must not stop the job after sampling.
     try:
@@ -1100,7 +1101,7 @@ def _generation(path, blocks, rules):
                                 f"Supply --prompt-file and the --sample-* settings, or remove [{block}].")
         return None
     if "judge" not in blocks:
-        raise TrlxError(f"{path}: [sampling] requires [judge]; supply --judge-endpoint, --judge-model, --judge-prompt, "
+        raise TrlxError(f"{path}: [sampling] requires [judge]; supply --judge-endpoint, --judge-prompt, "
                         "--judge-max-tokens, --judge-concurrency, --judge-timeout, and --judge-retries.")
     sampling, judge = blocks["sampling"], blocks["judge"]
     _check_keys(path, "[sampling]", sampling, ("prompts", "endpoint", "model", "n", "max_tokens", "concurrency",

@@ -1019,18 +1019,31 @@ the model.
 
 ```sh
 trlx kto --model MODEL --prompt-file prompts.jsonl --eval-fraction 0.1 --max-length 2048 \
-  --sample-endpoint http://HOST:8000/v1 --sample-model SERVED_NAME \
+  --sample-endpoint http://HOST:8000/v1 \
   --n-samples-per-prompt 8 --sample-max-tokens 1024 \
   --sample-concurrency 8 --sample-timeout 120 --sample-retries 2 \
-  --judge-endpoint http://JUDGE_HOST:8000/v1 --judge-model JUDGE_NAME \
+  --judge-endpoint http://JUDGE_HOST:8000/v1 \
   --judge-prompt judge.prompt --judge-max-tokens 2048 \
   --judge-concurrency 4 --judge-timeout 120 --judge-retries 2 \
   --reward ./rewards.py:tags --reward ./rewards.py:urls
 ```
 
 `prompts.jsonl` holds one string column, `prompt`. Each prompt is sent as raw text,
-without a chat template. `--max-length` counts prompt plus completion tokens, so set it
-to at least the longest prompt plus `--sample-max-tokens`.
+without a chat template.
+
+Set `--max-length` from the prompts and the sampling limit:
+
+```
+--max-length >= tokens in the longest prompt + --sample-max-tokens
+```
+
+Each training row is one prompt followed by one sampled completion, and `--max-length`
+limits the two together. The example leaves 2048 − 1024 = 1024 tokens for each prompt.
+A longer row is truncated after it was labelled. The review reports such rows as rows
+that "will lose tokens", and it appears only after sampling and judging are finished.
+
+`--sample-model` and `--judge-model` are optional. Without one, the request names no
+model and the endpoint answers with the model it serves.
 
 A completion is labelled desirable only when it passes two gates:
 
@@ -1055,8 +1068,12 @@ stop; either way the run directory keeps the data:
 | File | Contents |
 | --- | --- |
 | `kto-samples.jsonl` | `prompt`, `completion`, `finish_reason` for every sample |
-| `kto-labelled.jsonl` | The same rows with `label`, `rules` (those that fired), `judge`, and `judge_reply` |
+| `kto-labelled.jsonl` | The same rows with `label`, `rules` (those that fired), `judge`, `judge_reply`, and `judge_reasoning` |
+| `kto-labelled.txt` | The labelled rows for reading: prompt beside completion, flagged text between `⟦ ⟧`, then the label, the fired rules, and the judge's full reasoning and reply |
 | `kto-train.jsonl`, `kto-eval.jsonl` | `prompt`, `completion`, `label` |
+
+`kto-labelled.txt` grows while the run labels: each completion is appended when its label
+is decided, so `tail -f RUN_DIR/kto-labelled.txt` follows the rule gate and the judge live.
 
 To train again on data already generated, with different settings or after editing
 labels, name the files instead of the prompt file:

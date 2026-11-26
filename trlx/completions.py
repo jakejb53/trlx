@@ -16,6 +16,8 @@ from trlx import TrlxError
 SPAN_SUFFIX = ".spans"
 # Width of the plain rendering kept in log.txt, where no terminal exists to measure.
 LOG_WIDTH = 160
+# What replaces the placeholders where reverse video is unavailable.
+_BRACKETS = ("⟦", "⟧")
 # Private-use placeholders for a flagged range. Each occupies one column while
 # wrapping, exactly like the brackets that replace it when colour is unavailable.
 _OPEN, _CLOSE = "", ""
@@ -50,29 +52,54 @@ def _wrap(text, width):
     return lines
 
 
+# The side-by-side body of one sample: a heading row, then the prompt and the
+# completion wrapped into two columns sharing `width`. `marks` is the pair of
+# strings that open and close a flagged range of the completion.
+def _columns(prompt, completion, spans, heading, width, marks):
+    left = max(20, (width - 3) // 2)
+    right = max(20, width - 3 - left)
+    prompt = _wrap(prompt, left)
+    completion = _wrap(_mark(completion, spans), right)
+    out = [f"{'Prompt':<{left}} | {heading}"]
+    # Both columns are bottom-aligned: the shorter one is padded with blank lines
+    # at the top, so the prompt's ending sits beside the completion it leads into
+    # and the completion's last line sits just above the result line.
+    height = max(len(prompt), len(completion))
+    prompt = [""] * (height - len(prompt)) + prompt
+    completion = [""] * (height - len(completion)) + completion
+    for a, b in zip(prompt, completion):
+        out.append(f"{a:<{left}} | {b}".replace(_OPEN, marks[0]).replace(_CLOSE, marks[1]).rstrip())
+    return out
+
+
+# One generated-KTO completion (SPEC 2.12) once its label is decided, as plain
+# text for kto-labelled.txt: the two columns, one line with the gate results,
+# then the judge's whole reasoning and reply. `row` is a kto-labelled.jsonl row;
+# `spans` are the ranges the rules reported for its completion.
+def render_labelled(heading, row, spans, width=LOG_WIDTH):
+    out = ["-" * width]
+    out.extend(_columns(row["prompt"], row["completion"], spans, heading, width, _BRACKETS))
+    out.append(f"label {'desirable' if row['label'] else 'undesirable'}  finish {row['finish_reason']}  "
+               f"rules {', '.join(row['rules']) or 'none'}  judge {row['judge'] or 'not asked'}")
+    for name, text in (("Judge reasoning", row["judge_reasoning"]), ("Judge reply", row["judge_reply"])):
+        if text:
+            out.append(f"{name}:")
+            out.extend("  " + line for line in _wrap(text, width - 2))
+    return "\n".join(out) + "\n"
+
+
 # Two text columns sharing `width`, then one line of scores, for each sample.
 # Flagged ranges are reverse video with `color`, bracketed without it. A batch
 # not shown again (`skipped`, the step that showed it) renders as one line saying so.
 def render(step, samples, width, *, color, skipped=None):
     if skipped is not None:
         return f"Generations at step {step}: not shown; identical to the batch shown at step {skipped}"
-    left = max(20, (width - 3) // 2)
-    right = max(20, width - 3 - left)
-    marks = ("\x1b[7m", "\x1b[27m") if color else ("⟦", "⟧")
+    marks = ("\x1b[7m", "\x1b[27m") if color else _BRACKETS
     out = [f"Generations at step {step}: {len(samples)} shown"]
     for number, sample in enumerate(samples, 1):
-        prompt = _wrap(sample["prompt"], left)
-        completion = _wrap(_mark(sample["completion"], sample["spans"]), right)
         out.append("-" * width)
-        out.append(f"{'Prompt':<{left}} | Completion {number}")
-        # Both columns are bottom-aligned: the shorter one is padded with blank lines
-        # at the top, so the prompt's ending sits beside the completion it leads into
-        # and the completion's last line sits just above the scores.
-        height = max(len(prompt), len(completion))
-        prompt = [""] * (height - len(prompt)) + prompt
-        completion = [""] * (height - len(completion)) + completion
-        for a, b in zip(prompt, completion):
-            out.append(f"{a:<{left}} | {b}".replace(_OPEN, marks[0]).replace(_CLOSE, marks[1]).rstrip())
+        out.extend(_columns(sample["prompt"], sample["completion"], sample["spans"], f"Completion {number}",
+                            width, marks))
         scores = [f"{name} {value:+.2f}" if value is not None else f"{name} n/a" for name, value in sample["scores"].items()]
         for key in ("total", "advantage"):
             if sample.get(key) is not None:

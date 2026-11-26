@@ -222,7 +222,7 @@ by `-`; leading/trailing punctuation is removed. Exact inputs remain in the snap
   assessment.json  full pre-run scan, metadata, and recommendation evidence
   quality.jsonl    independent evaluation rounds with individual inputs, outputs, and scores
   synthetic-eval.jsonl  optional run-owned CPT summaries, retained across resume
-  kto-samples.jsonl, kto-labelled.jsonl, kto-train.jsonl, kto-eval.jsonl  generated KTO data (§2.12)
+  kto-samples.jsonl, kto-labelled.jsonl, kto-labelled.txt, kto-train.jsonl, kto-eval.jsonl  generated KTO data (§2.12)
   verify.json
   checkpoint-N/    TRL checkpoint
 ```
@@ -448,11 +448,13 @@ the snapshot.
 | Config | CLI |
 |---|---|
 | `[sampling] prompts` | `--prompt-file` |
-| `[sampling] endpoint`, `model` | `--sample-endpoint`, `--sample-model` |
+| `[sampling] endpoint` | `--sample-endpoint` |
+| `[sampling] model` (optional) | `--sample-model` |
 | `[sampling] n` | `--n-samples-per-prompt` |
 | `[sampling] max_tokens`, `concurrency`, `timeout`, `retries` | `--sample-max-tokens`, `--sample-concurrency`, `--sample-timeout`, `--sample-retries` |
 | `[sampling] temperature`, `top_p` (optional) | `--sample-temperature`, `--sample-top-p` |
-| `[judge] endpoint`, `model`, `prompt` | `--judge-endpoint`, `--judge-model`, `--judge-prompt` |
+| `[judge] endpoint`, `prompt` | `--judge-endpoint`, `--judge-prompt` |
+| `[judge] model` (optional) | `--judge-model` |
 | `[judge] max_tokens`, `concurrency`, `timeout`, `retries` | `--judge-max-tokens`, `--judge-concurrency`, `--judge-timeout`, `--judge-retries` |
 
 Order: validate settings and prompt files, allocate the run directory, sample, label, split,
@@ -466,7 +468,7 @@ then assessment and review (§2.1), then training. `check` validates without gen
 - Judge gate: each remaining non-blank completion is judged once. `[judge].prompt` follows
   `rubric_file`'s path and snapshot rules, requires `{text}`, and is the only user message.
   The verdict is the first standalone Yes or No in the reply content; a reply with neither
-  is a rejected reply (§2.10).
+  is a rejected reply (§2.10). `[judge].model` is sent only when set.
 - Label: desirable only when no rule fires and the judge answers Yes. A blank completion is
   undesirable and not judged.
 - Split: the final `ceil(prompts × eval_fraction)` prompts evaluate, or a random set under
@@ -477,9 +479,18 @@ then assessment and review (§2.1), then training. `check` validates without gen
   The review shows the derived weights. A class with no training rows is fatal.
 
 The run directory keeps `kto-samples.jsonl` (`prompt`, `completion`, `finish_reason`),
-`kto-labelled.jsonl` (adds `label`, `rules`, `judge`, `judge_reply`), `kto-train.jsonl`, and
-`kto-eval.jsonl`, each written when its stage completes. These files are the only record of
-endpoint replies; no per-response files are written. The snapshot records `split = false`, both files as
+`kto-labelled.jsonl` (adds `label`, `rules`, `judge`, `judge_reply`, `judge_reasoning`),
+`kto-train.jsonl`, and `kto-eval.jsonl`, each written when its stage completes. These files are
+the only record of endpoint replies; no per-response files are written.
+
+`kto-labelled.txt` renders the labelled rows for reading: prompt beside completion at 160
+columns with rule-reported ranges between `⟦ ⟧` (§2.4), then label, finish reason, fired rules,
+verdict, and the judge's whole reasoning and reply. One block is appended, unstaged, when a
+completion's label is decided: rule-flagged and blank completions after the rule gate, the rest
+as judge replies arrive. The console names the file and shows no completions. A rule receives
+`log_extra` when its signature accepts it.
+
+The snapshot records `split = false`, both files as
 `dataset_train` and `dataset_eval`, and the weights used; resume reuses them and never
 regenerates. Cancelling at the review keeps the run directory.
 
