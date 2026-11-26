@@ -534,8 +534,8 @@ def _import_function(where, spec):
     else:
         try:
             module = importlib.import_module(target)
-        except ImportError as e:
-            raise TrlxError(f"{where}: cannot import module {target}: {e}")
+        except Exception as e:  # noqa: BLE001 - operator code; report, do not trace
+            raise TrlxError(f"{where}: cannot import module {target}: {type(e).__name__}: {e}")
     func = getattr(module, attr, None)
     if not callable(func):
         raise TrlxError(f"{where}: {target} has no function {attr}")

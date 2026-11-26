@@ -168,7 +168,7 @@ def _method_block(w, method, dtype):
     w.key("output_dir", "runs/" + method.name)
     learning_rate = 1e-4 if method.name in {"sft", "reward", "distillation"} else _default(fields["learning_rate"])
     w.key("learning_rate", learning_rate)
-    if "rewards" in method.blocks:
+    if method.trains_on_rewards:
         w.comment("Training generations must divide the effective generation batch; "
                   "evaluation uses one generation so a single-prompt batch works.")
         w.key("num_generations", _default(fields["num_generations"]))
@@ -191,7 +191,7 @@ def _method_block(w, method, dtype):
     if "teacher" in method.blocks:
         w.comment("Distillation requires a teacher: supply --teacher or set its path here.")
         _model_block(w, ("methods", method.name, "teacher"), dtype)
-    if "rewards" in method.blocks:
+    if method.trains_on_rewards:
         w.comment("Supply an explicit reward objective via CLI or funcs here. "
                   "Entries accept reward names, factories, model paths, or Python callables.")
         w.table_path("methods", method.name, "rewards")

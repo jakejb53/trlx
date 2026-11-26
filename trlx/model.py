@@ -115,12 +115,16 @@ def load_model(spec, kind, device_map=None, *, progress=None):
 
 # Tokenizer or processor for the model. Architecture metadata selects any
 # registered Python encoder before the processor reaches trainers or utilities.
-def load_processor(spec, *, progress=None):
+# `config_path` names the model whose config describes the architecture, when
+# spec.path has no config.json: a LoRA checkpoint holds tokenizer files only,
+# and its base model has the config.
+def load_processor(spec, *, config_path=None, progress=None):
     try:
         with failures.context(model=spec.path, operation="loading tokenizer/processor"), stage(progress, f"loading processor {spec.path}", visible=True):
             kwargs = _pretrained_kwargs(spec)
-            config = AutoConfig.from_pretrained(spec.path, **kwargs)
-            processor = AutoProcessor.from_pretrained(spec.path, **kwargs)
+            config = AutoConfig.from_pretrained(config_path or spec.path, **kwargs)
+            # AutoProcessor reads config.json itself unless it is given the config.
+            processor = AutoProcessor.from_pretrained(spec.path, config=config, **kwargs)
             return chat_encoding.adapt_processor(processor, config)
     except (OSError, ValueError, TypeError, ImportError) as e:
         raise TrlxError(f"[model].path '{spec.path}': cannot load tokenizer or processor: {e}")

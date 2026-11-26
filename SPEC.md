@@ -6,7 +6,7 @@ Design rule: do what makes sense, not what the HF/ML ecosystem does.
 
 Design rule: general-purpose. No model family, architecture, module name, path, device, or machine fact is assumed in source or tests. Model facts come from explicit inputs or model metadata; `init` obtains environment facts from hardware inspection. Section 5 records one test model, not assumptions the tools rely on.
 
-Project-specific runtime-default exceptions: absent trainer settings use TRL dataclass defaults; `run_name` uses the output directory's name; checkpoints follow evaluation or save only at completion when evaluation is disabled (§2.2). Flat configs without `[run]` retain the original CLI defaults: all visible GPUs, automatic strategy, line display, and verification enabled. A present `[run]` requires all its keys. Further exceptions: default file paths (`run.toml`, §2.1; dataset prompt files, §3), reward entry weight 1.0 (§2.2), and `dataset` endpoint concurrency, timeout, and retries (§3). Other `trlx` operational defaults are written explicitly by `init`.
+Project-specific runtime-default exceptions: absent trainer settings use TRL dataclass defaults; `run_name` uses the output directory's name; checkpoints follow evaluation or save only at completion when evaluation is disabled (§2.2). Flat configs without `[run]` retain the original CLI defaults: all visible GPUs, automatic strategy, line display, and verification enabled. A present `[run]` requires all its keys. Further exceptions: default file paths (`run.toml`, §2.1; dataset prompt files, §3), reward entry weight 1.0 (§2.2), KTO class weights derived for generated data (§2.12), and `dataset` endpoint concurrency, timeout, and retries (§3). Other `trlx` operational defaults are written explicitly by `init`.
 
 ## 1. Repository
 
@@ -222,6 +222,7 @@ by `-`; leading/trailing punctuation is removed. Exact inputs remain in the snap
   assessment.json  full pre-run scan, metadata, and recommendation evidence
   quality.jsonl    independent evaluation rounds with individual inputs, outputs, and scores
   synthetic-eval.jsonl  optional run-owned CPT summaries, retained across resume
+  kto-samples.jsonl, kto-labelled.jsonl, kto-train.jsonl, kto-eval.jsonl  generated KTO data (§2.12)
   verify.json
   checkpoint-N/    TRL checkpoint
 ```
@@ -435,6 +436,53 @@ distributed ranks coordinate forwards, while rank zero scores and publishes resu
 Aggregate quality metrics use `metrics.jsonl`; `quality.jsonl` retains individual and partial failure evidence.
 Reports use staged publication by default, with `--no-staging` selecting direct writing.
 
+### 2.12 Generated KTO data
+
+`trlx kto` builds its dataset when `[sampling]` is present, instead of reading one.
+`[sampling]`, `[judge]`, and `[rewards]` are `kto` blocks; `[sampling]` requires `[judge]`
+and excludes every `[dataset]` source key; `[judge]` and `[rewards]` require `[sampling]`.
+`eval_fraction` is required. An explicit CLI `--dataset` or `--dataset-train` trains a fresh
+run on the named files: the configured generation blocks are not used and are omitted from
+the snapshot.
+
+| Config | CLI |
+|---|---|
+| `[sampling] prompts` | `--prompt-file` |
+| `[sampling] endpoint`, `model` | `--sample-endpoint`, `--sample-model` |
+| `[sampling] n` | `--n-samples-per-prompt` |
+| `[sampling] max_tokens`, `concurrency`, `timeout`, `retries` | `--sample-max-tokens`, `--sample-concurrency`, `--sample-timeout`, `--sample-retries` |
+| `[sampling] temperature`, `top_p` (optional) | `--sample-temperature`, `--sample-top-p` |
+| `[judge] endpoint`, `model`, `prompt` | `--judge-endpoint`, `--judge-model`, `--judge-prompt` |
+| `[judge] max_tokens`, `concurrency`, `timeout`, `retries` | `--judge-max-tokens`, `--judge-concurrency`, `--judge-timeout`, `--judge-retries` |
+
+Order: validate settings and prompt files, allocate the run directory, sample, label, split,
+then assessment and review (§2.1), then training. `check` validates without generating.
+
+- Sampling: each string `prompt` row is sent raw to the endpoint's `/completions` for `n`
+  completions through the shared client (§2.10). Optional settings are sent only when set.
+- Rule gate: `[rewards].funcs` entries (§2.2), optional. A completion any entry scores below
+  zero is undesirable and is not judged. `weight`, `empty_completion`, `fluency`, and
+  reward-model paths are rejected.
+- Judge gate: each remaining non-blank completion is judged once. `[judge].prompt` follows
+  `rubric_file`'s path and snapshot rules, requires `{text}`, and is the only user message.
+  The verdict is the first standalone Yes or No in the reply content; a reply with neither
+  is a rejected reply (§2.10).
+- Label: desirable only when no rule fires and the judge answers Yes. A blank completion is
+  undesirable and not judged.
+- Split: the final `ceil(prompts × eval_fraction)` prompts evaluate, or a random set under
+  `shuffle_eval_data`; all completions of a prompt stay on one side. Each side's rows are
+  then shuffled with the split seed.
+- Weights: when neither `desirable_weight` nor `undesirable_weight` is set, the minority
+  class's weight becomes the majority count divided by the minority count, over training rows.
+  The review shows the derived weights. A class with no training rows is fatal.
+
+The run directory keeps `kto-samples.jsonl` (`prompt`, `completion`, `finish_reason`),
+`kto-labelled.jsonl` (adds `label`, `rules`, `judge`, `judge_reply`), `kto-train.jsonl`, and
+`kto-eval.jsonl`, each written when its stage completes. These files are the only record of
+endpoint replies; no per-response files are written. The snapshot records `split = false`, both files as
+`dataset_train` and `dataset_eval`, and the weights used; resume reuses them and never
+regenerates. Cancelling at the review keeps the run directory.
+
 ## 3. dataset
 
 Dataset transforms read inputs and write output files; `split` writes two and `stats` only reports.
@@ -528,7 +576,7 @@ to −1 (three or more hits) and reports its ranges for the display (§2.4).
 
 ## 4. Tests
 
-`unittest`, standard library. Targeted at components that fail silently: config loader `None` and type rules, `heal`, `pairs`, metric reader, `lora_B` check, built-in rewards, replay trainer loss on a tiny model, discarded updates leaving weights and optimizer state unchanged on a tiny model. `tests/test_authoring.py` covers the authoring scripts' silent-failure points: structural extraction, edit application, span location, hash-verified reuse, prompt and field reading, the review packet, verified saving, waste-label validation (including the answer-only beyond-prompt category) and removal edits, and single-row replacement and deletion.
+`unittest`, standard library. Targeted at components that fail silently: config loader `None` and type rules, `heal`, `pairs`, metric reader, `lora_B` check, built-in rewards, replay trainer loss on a tiny model, discarded updates leaving weights and optimizer state unchanged on a tiny model, generated KTO labels, by-prompt split, and derived weights. `tests/test_authoring.py` covers the authoring scripts' silent-failure points: structural extraction, edit application, span location, hash-verified reuse, prompt and field reading, the review packet, verified saving, waste-label validation (including the answer-only beyond-prompt category) and removal edits, and single-row replacement and deletion.
 
 ## 5. Verified facts
 

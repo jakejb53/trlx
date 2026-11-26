@@ -46,6 +46,7 @@ from trlx import (
     data_profile,
     diagnostics,
     feedback,
+    kto_data,
     launch,
     metrics,
     model as model_mod,
@@ -92,6 +93,8 @@ def _supervise(args):
     # From here the supervisor sees only the selected devices: config.load
     # initializes CUDA, and the memory query in choose_strategy indexes them.
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(physical)
+    if kto_data.requested(document):
+        return _supervise_generated(args, document, source, physical, strategy_flag)
     with stage(progress, "validating trainer settings"):
         cfg = config_mod.from_document(document, args.command, path=source)
     config_mod.require_assessment(cfg, source)
@@ -117,6 +120,84 @@ def _supervise(args):
     # rewind files while this job's workers or verification are still using them.
     with stage(progress, f"acquiring run ownership: {run_dir}"), run_dirs.locked(run_dir):
         try:
+            return _run_job(args, cfg, run_dir, physical, strategy, startup, assessment_report=assessment_report)
+        except OSError as e:
+            raise TrlxError(f"{e.filename or run_dir}: training supervisor I/O failed: {e}; "
+                            "check available space and permissions") from e
+
+
+# Generated KTO data (SPEC 2.12). The usual order is review, then run directory;
+# here the rows do not exist until sampling and judging finish, and their files
+# need the run directory. So: validate every setting against the planned file
+# names, allocate, generate, then assess and review the real data before any
+# weights load. Cancelling at the review keeps the directory and its data.
+def _supervise_generated(args, document, source, physical, strategy_flag):
+    from trlx import rewards
+
+    progress = getattr(args, "progress", None)
+    no_staging = getattr(args, "no_staging", False)
+    plan = kto_data.plan(document, source)
+    with stage(progress, "validating trainer settings"):
+        planned = config_mod.from_document(
+            kto_data.training_document(document, kto_data.TRAIN, kto_data.EVAL), args.command, path=source)
+    config_mod.require_assessment(planned, source)
+    _check_discard_supported(args, planned)
+    # Config-only fatal checks run now as well as after the review: a setting that
+    # would stop the job must not be discovered after hours of sampling and judging.
+    preflight.check_config(planned, source, None, progress=progress)
+    # Rules resolve and prompts load before allocation, so a bad rule or prompt
+    # file leaves no run directory.
+    functions = kto_data.resolve_rules(planned.generation.rules, rewards.resolve, progress=progress)
+    prompts = kto_data.load_prompts(planned.generation.prompts, progress)
+    # A fraction that empties one side of the split is refused before any request.
+    kto_data.held_out(len(set(prompts)), plan.eval_fraction)
+    # The fit rule reads the model, the adapter setting, and the GPUs. Generation changes
+    # none of them, so a model that cannot fit is refused before any request is sent.
+    with stage(progress, "estimating model memory and selecting strategy"):
+        strategy, why = launch.choose_strategy(strategy_flag, planned, physical)
+    with stage(progress, "allocating run directory"):
+        # The run is labelled by its prompt file, the only dataset the operator named.
+        run_dir = run_dirs.allocate(planned.args.output_dir, planned.model.path, planned.generation.prompts)
+    with stage(progress, f"acquiring run ownership: {run_dir}"), run_dirs.locked(run_dir):
+        try:
+            seed = planned.args.data_seed if planned.args.data_seed is not None else planned.args.seed
+            summary = kto_data.build(planned.generation, plan, run_dir, seed, functions, prompts,
+                                     no_staging=no_staging, progress=progress)
+            final = kto_data.training_document(document, summary.train_path, summary.eval_path)
+            weights = kto_data.apply_weights(final, summary)
+            # As _create_run_dir: the snapshot's output_dir is the run, not the operator's parent.
+            final["output_dir"] = str(run_dir)
+            cfg = config_mod.from_document(final, args.command, path=source)
+            truncated = []
+            assessment_report = _assess(cfg, len(physical), truncated=truncated, progress=progress)
+            # The weights must balance the rows that train. Preparation can remove rows
+            # (--exclude-truncated-rows, a prompt at or over max_length), so when the
+            # assessment's retained label counts differ from the file's, derive again
+            # from them and assess once more: the report then describes the weights used.
+            # Operator weights, an empty class, or scan errors leave the first weights.
+            profile = assessment_report["profile"]["train"]
+            retained = profile.get("label_counts")
+            file_counts = {label: summary.train[label] for label in ("desirable", "undesirable")}
+            if weights is not None and retained and not profile.get("errors") and all(retained.values()) \
+                    and retained != file_counts:
+                weights = kto_data.derive_weights(retained["desirable"], retained["undesirable"])
+                final["desirable_weight"], final["undesirable_weight"] = weights
+                cfg = config_mod.from_document(final, args.command, path=source)
+                truncated = []
+                assessment_report = _assess(cfg, len(physical), truncated=truncated, progress=progress)
+            else:
+                retained = None
+            if not review.confirm(cfg, progress=progress, assessment=assessment_report, truncated=truncated,
+                                  preface=kto_data.render_summary(summary, weights, retained)):
+                # The reporter must not write while this message is printed (as review.confirm).
+                with progress.suspended() if progress is not None else contextlib.nullcontext():
+                    print(f"generated data kept in {run_dir}; train on it with --dataset-train {summary.train_path} "
+                          f"--dataset-eval {summary.eval_path}", file=sys.stderr, flush=True)
+                if progress is not None:
+                    progress.finish("cancelled")
+                return 0
+            preflight.check_config(cfg, source, strategy, progress=progress)
+            startup = f"strategy: {strategy} ({why}); GPUs {','.join(physical)}"
             return _run_job(args, cfg, run_dir, physical, strategy, startup, assessment_report=assessment_report)
         except OSError as e:
             raise TrlxError(f"{e.filename or run_dir}: training supervisor I/O failed: {e}; "
@@ -617,6 +698,24 @@ def check(args):
         gpus, count = launch.select_gpus(gpu_flag)
         physical = launch.physical_ids(gpus[:1], count)
     os.environ["CUDA_VISIBLE_DEVICES"] = physical[0]
+    if kto_data.requested(document):
+        # check generates nothing (SPEC 2.12): every setting and prompt file is validated
+        # against the planned file names, and the data-dependent checks have no data to read.
+        plan = kto_data.plan(document, source)
+        with stage(progress, "validating trainer settings"):
+            planned = config_mod.from_document(
+                kto_data.training_document(document, kto_data.TRAIN, kto_data.EVAL), args.method, path=source)
+        config_mod.require_assessment(planned, source)
+        preflight.check_config(planned, source, None, progress=progress)
+        # As the run does before sampling: an unknown rule, bad rule arguments, a bad
+        # prompt file, or a fraction that empties one side of the split fail here.
+        from trlx import rewards
+        kto_data.resolve_rules(planned.generation.rules, rewards.resolve, progress=progress)
+        prompts = kto_data.load_prompts(planned.generation.prompts, progress)
+        kto_data.held_out(len(set(prompts)), plan.eval_fraction)
+        print("preflight: config checks passed; generated data is built by trlx "
+              f"{args.method}, so the assessment and model checks were not run", file=sys.stderr)
+        return 0
     with stage(progress, "validating trainer settings"):
         cfg = config_mod.from_document(document, args.method, path=source)
     config_mod.require_assessment(cfg, source)
@@ -818,6 +917,9 @@ def _write_snapshot(cfg, run_dir, physical, strategy, *, no_staging=False):
                     index = int(key.removeprefix("reward_"))
                     entry = document["rewards"]["funcs"][index]
                     entry["args"][config_mod.REWARD_PROMPT_ARGS[entry["name"]][0]] = relative
+                elif key == "judge":
+                    # The generated-data judge prompt belongs to [judge], not [prompts] (SPEC 2.12).
+                    document["judge"]["prompt"] = relative
                 else:
                     document["prompts"][key] = relative
             write_many_text(outputs, no_staging=no_staging)

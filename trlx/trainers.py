@@ -29,15 +29,20 @@ class Method:
     dataset_format: str
     # Method-specific config blocks allowed beyond UNIVERSAL_BLOCKS.
     blocks: frozenset
+    # True when the trainer takes reward functions as its objective (grpo, rloo):
+    # [rewards] is then required and its weights become reward_weights. kto also
+    # accepts [rewards], but only as the rule gate of generated data (SPEC 2.12).
+    trains_on_rewards: bool
 
 
 # Blocks every method accepts.
 UNIVERSAL_BLOCKS = frozenset({"model", "dataset", "peft", "ranges", "verify", "assessment", "prompts"})
 
 
-def _method(name, config_cls, trainer_cls, dataset_format, blocks=(), model_kind="causal"):
+def _method(name, config_cls, trainer_cls, dataset_format, blocks=(), model_kind="causal", trains_on_rewards=False):
     task_type = "SEQ_CLS" if model_kind == "sequence_classification" else "CAUSAL_LM"
-    return Method(name, config_cls, trainer_cls, model_kind, task_type, dataset_format, frozenset(blocks))
+    return Method(name, config_cls, trainer_cls, model_kind, task_type, dataset_format, frozenset(blocks),
+                  trains_on_rewards)
 
 
 # Order is the order shown in --help and by init.
@@ -46,9 +51,10 @@ METHODS = {
     for m in (
         _method("sft", trl.SFTConfig, trl.SFTTrainer, "language modeling or prompt-completion", {"replay"}),
         _method("dpo", trl.DPOConfig, trl.DPOTrainer, "preference", {"preflight"}),
-        _method("grpo", trl.GRPOConfig, trl.GRPOTrainer, "prompt-only", {"rewards"}),
-        _method("kto", trl.KTOConfig, trl.KTOTrainer, "unpaired preference", {"preflight"}),
-        _method("rloo", trl.RLOOConfig, trl.RLOOTrainer, "prompt-only", {"rewards"}),
+        _method("grpo", trl.GRPOConfig, trl.GRPOTrainer, "prompt-only", {"rewards"}, trains_on_rewards=True),
+        _method("kto", trl.KTOConfig, trl.KTOTrainer, "unpaired preference",
+                {"preflight", "sampling", "judge", "rewards"}),
+        _method("rloo", trl.RLOOConfig, trl.RLOOTrainer, "prompt-only", {"rewards"}, trains_on_rewards=True),
         _method("reward", trl.RewardConfig, trl.RewardTrainer, "preference", model_kind="sequence_classification"),
         _method("distillation", DistillationConfig, trl.DistillationTrainer, "prompt-only", {"teacher"}),
     )

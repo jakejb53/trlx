@@ -143,7 +143,8 @@ def _applicable(key, cfg, controls):
     if key.startswith("preflight."):
         return cfg.preflight is not None
     if key.startswith("rewards."):
-        return cfg.rewards is not None
+        # For kto the [rewards] block is the rule gate of generated data (SPEC 2.12).
+        return cfg.rewards is not None or (cfg.generation is not None and bool(cfg.generation.rules))
     if key == "dataset.dataset_train":
         return False  # --dataset already addresses the primary source in either mode.
     if key in {"dataset.eval_fraction", "dataset.shuffle_eval_data"}:
@@ -918,12 +919,17 @@ def _truncated_entry(entries, selector):
 # startup, unlike a display failure after workers are already owned by the supervisor.
 # `truncated` holds the scan's display entries for rows that will lose tokens; when
 # present the prompt offers to list and print them, which never starts the run.
-def confirm(cfg, *, progress=None, assessment=None, truncated=()):
+# `preface` is text shown above the settings, for facts the review depends on
+# that are not settings (the generated-data summary).
+def confirm(cfg, *, progress=None, assessment=None, truncated=(), preface=None):
     suspended = progress.suspended() if progress is not None else contextlib.nullcontext()
     with suspended:
         try:
             if sys.stdout is None or sys.stdin is None:
                 raise TrlxError("settings review requires readable stdin and writable stdout; training was not started")
+            # Generated data (SPEC 2.12) is summarised first: its counts explain the weights below.
+            if preface is not None:
+                sys.stdout.write(preface)
             sys.stdout.write(render(cfg))
             if assessment is not None:
                 sys.stdout.write(render_assessment(assessment, cfg))

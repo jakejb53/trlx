@@ -622,8 +622,18 @@ def _option(group, flag, key, hint, help_text, *, choices=None):
 # one destination so reward_entries() sees them in command-line order; the
 # review's Setting hangs on --reward, the one option that stands for the
 # [rewards].funcs list as a whole.
-def _add_reward_options(parser):
-    group = parser.add_argument_group("Rewards (grpo, rloo; any reward flag replaces the configured [rewards].funcs list)")
+def _add_reward_options(parser, method):
+    # kto does not train on rewards: there the same flags declare the rule gate of generated data.
+    # argparse does not wrap a group title, so the kto explanation is the group's description.
+    if method.trains_on_rewards:
+        group = parser.add_argument_group(
+            "Rewards (grpo, rloo; any reward flag replaces the configured [rewards].funcs list)")
+    else:
+        group = parser.add_argument_group(
+            "Rule gate for generated data (optional)",
+            "A completion any of these rewards scores below zero is undesirable and is not judged. "
+            "--reward-weight, empty_completion, and --reward-fluency are rejected. Any reward flag replaces the configured "
+            "[rewards].funcs list.")
     kwargs = {"action": _RewardAction, "dest": "reward_tokens", "default": argparse.SUPPRESS}
     for kind in REWARD_FLAGS:
         types_, metavar, help_text = _REWARD_DECLARATIONS[kind.flag]
@@ -642,6 +652,46 @@ def _add_reward_options(parser):
     for flag, (type_, choices, metavar, help_text) in _REWARD_MODIFIERS.items():
         extra = {"choices": choices} if choices is not None else {"metavar": metavar}
         group.add_argument(flag, type=type_, help=help_text.replace("%", "%%"), **kwargs, **extra)
+
+
+# Generated KTO data (SPEC 2.12): [sampling] and [judge] as flat options. Giving
+# --prompt-file instead of a dataset makes trlx sample, label, and split the data
+# before the settings review.
+def _add_generation_options(parser):
+    group = parser.add_argument_group(
+        "Generated data",
+        "Give --prompt-file instead of a dataset: trlx samples completions, labels them with the rule gate and "
+        "the judge, splits them by prompt, then shows the review. Requires --eval-fraction and every option "
+        "below except --sample-temperature and --sample-top-p.")
+    for flag, key, hint, description in (
+        ("--prompt-file", "sampling.prompts", str,
+         "Dataset with a string prompt column; each prompt is sent raw, without a chat template. "
+         "Conflicts with every dataset source option."),
+        ("--sample-endpoint", "sampling.endpoint", str,
+         "OpenAI-compatible API base serving the model being trained, e.g. http://host:8000/v1; /completions is appended."),
+        ("--sample-model", "sampling.model", str, "Served model name sent to the sampling endpoint."),
+        ("--n-samples-per-prompt", "sampling.n", int, "Completions requested per prompt; positive."),
+        ("--sample-max-tokens", "sampling.max_tokens", int, "Token limit of each sampled completion; positive."),
+        ("--sample-concurrency", "sampling.concurrency", int, "Sampling requests in flight at once; positive."),
+        ("--sample-timeout", "sampling.timeout", float, "Seconds allowed per sampling request; positive."),
+        ("--sample-retries", "sampling.retries", int, "Extra attempts per sampling request; 0 or more."),
+        ("--sample-temperature", "sampling.temperature", float,
+         "Sampling temperature; sent only when set, otherwise the server's default applies."),
+        ("--sample-top-p", "sampling.top_p", float,
+         "Nucleus sampling mass in (0, 1]; sent only when set, otherwise the server's default applies."),
+        ("--judge-endpoint", "judge.endpoint", str,
+         "OpenAI-compatible chat API base of the judge, e.g. http://host:8000/v1."),
+        ("--judge-model", "judge.model", str, "Served judge model name."),
+        ("--judge-prompt", "judge.prompt", str,
+         "Operator-authored .prompt file with one {text} placeholder for the completion, relative to the config "
+         "directory; sent as the only user message. The verdict is the first standalone Yes or No in the reply."),
+        ("--judge-max-tokens", "judge.max_tokens", int, "Token limit of each judge reply, reasoning included; positive."),
+        ("--judge-concurrency", "judge.concurrency", int, "Judge requests in flight at once; positive."),
+        ("--judge-timeout", "judge.timeout", float, "Seconds allowed per judge request; positive."),
+        ("--judge-retries", "judge.retries", int,
+         "Extra attempts per judge request, including replies with no verdict; 0 or more."),
+    ):
+        _option(group, flag, key, hint, description)
 
 
 # These controls are shared by the launch parser and its pre-launch review.
@@ -743,7 +793,7 @@ def add_training_options(parser, method_name):
     shared_names = {field.name for field in dataclasses.fields(TrainingArguments)}
     hints = typing.get_type_hints(method.config_cls)
     owned = set(config.MODEL_LOADING_FIELDS) | config.STRATEGY_FIELDS | config.BASELINE_FIELDS
-    if "rewards" in method.blocks:
+    if method.trains_on_rewards:
         # reward_weights is derived from the entries' weights (--reward-weight), not an option.
         owned |= set(config.VLLM_FORCED) | config.REWARD_DERIVED
     # These fields are resolved by the supervisor before TRL sees their values.
@@ -783,8 +833,10 @@ def add_training_options(parser, method_name):
     if "preflight" in method.blocks:
         _option(extra, "--preflight-rows", "preflight.rows", int, "Train rows to score for off-policy warnings; positive integer.")
         _option(extra, "--offpolicy-logp-per-token", "preflight.offpolicy_logp_per_token", float, "Off-policy warning threshold.")
+    if "sampling" in method.blocks:
+        _add_generation_options(parser)
     if "rewards" in method.blocks:
-        _add_reward_options(parser)
+        _add_reward_options(parser, method)
     if "replay" in method.blocks:
         _option(extra, "--replay-dataset", "replay.dataset", str, "Replay source with the same columns as training data.")
         _option(extra, "--replay-fraction", "replay.fraction", float, "Replay share of mixed training rows, strictly between 0 and 1.")

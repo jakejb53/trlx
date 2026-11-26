@@ -55,7 +55,7 @@ class InitDefaults(unittest.TestCase):
                 fields = {field.name: field for field in dataclasses.fields(method.config_cls)}
                 expected_rate = 1e-4 if name in {"sft", "reward", "distillation"} else fields["learning_rate"].default
                 self.assertEqual(section["learning_rate"], expected_rate)
-                if "rewards" in method.blocks:
+                if method.trains_on_rewards:
                     self.assertEqual(section["rewards"], {})
                     self.assertEqual(section["num_generations_eval"], 1)
                     self.assertGreater(section["num_generations"], 1)

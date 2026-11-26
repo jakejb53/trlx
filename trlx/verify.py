@@ -155,7 +155,9 @@ def _checkpoint_kind(ckpt_spec, *, progress=None):
 # rather than passing it silently.
 def _chat_template_equal(spec, ckpt, base_processor, failures, *, progress=None):
     try:
-        ckpt_processor = model_mod.load_processor(dataclasses.replace(spec, path=str(ckpt)), progress=progress)
+        # The base's config describes the checkpoint's architecture; a LoRA checkpoint has no config.json.
+        ckpt_processor = model_mod.load_processor(dataclasses.replace(spec, path=str(ckpt)),
+                                                  config_path=spec.path, progress=progress)
     except TrlxError as e:
         failures.append(f"chat template: checkpoint has no loadable tokenizer ({e})")
         return False

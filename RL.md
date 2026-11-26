@@ -39,6 +39,15 @@ few epochs is cheaper and more direct. It is also the only method here that need
 second process: a TRL vLLM server generating completions on GPUs the trainer does not
 use.
 
+When the reward is a pass/fail gate rather than a graded score, there is an offline
+alternative: `trlx kto` with `--prompt-file` samples completions once, labels each as
+desirable or undesirable using the same `--reward` functions plus an LLM judge, and
+trains on those labels. It needs no TRL vLLM server, weight sync, or importance
+sampling, and any `/v1/completions` endpoint can do the sampling. The cost is that the
+samples come from the starting model only: the policy does not see its own improved
+output until you sample again from the trained model and run another round. See
+[generated KTO data](README.md#tutorial-generated-kto-data).
+
 Two methods are available, `grpo` and `rloo`. Both are critic-free policy gradients
 that use a group of sampled completions per prompt as the baseline. Section 5 covers
 the differences; the rest of this document applies to both.
@@ -255,6 +264,11 @@ marks what it matched in the generation display.
 The defects are defined in `dataset/prose.py`, which `scripts/clean_text.py` also uses to
 clean a corpus, so what is removed from training text and what is penalized in
 generations stay the same.
+
+The same functions serve as the rule gate of
+[generated KTO data](README.md#tutorial-generated-kto-data). There only the sign of the
+score matters: any hit makes the completion undesirable, and `--reward-weight` is
+rejected.
 
 ## 4. Worked example: a surgical penalty
 

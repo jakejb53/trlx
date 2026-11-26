@@ -141,6 +141,41 @@ class RewardEntry:
 REWARD_PROMPT_ARGS = {"llm_judge": ("rubric_file", None), "fluency": ("prompt_file", ("text",))}
 
 
+# [dataset] keys that name data to read. Generated KTO data (SPEC 2.12) excludes
+# them in operator input; trlx writes dataset_train and dataset_eval once built.
+DATASET_SOURCE_KEYS = ("dataset", "dataset_train", "dataset_eval")
+
+
+# One endpoint's connection settings, as [sampling] and [judge] both carry them.
+@dataclasses.dataclass(frozen=True)
+class EndpointSpec:
+    url: str
+    model: str
+    max_tokens: int
+    concurrency: int
+    timeout: float
+    retries: int
+
+
+# Generated KTO data (SPEC 2.12): the [sampling] and [judge] blocks plus the
+# [rewards] entries used as the rule gate. In a run snapshot these blocks are the
+# record of how the run's dataset files were built; nothing regenerates from them.
+@dataclasses.dataclass(frozen=True)
+class GenerationSpec:
+    prompts: DatasetRef
+    sampler: EndpointSpec
+    # Completions requested per prompt.
+    n: int
+    # Optional temperature/top_p; only keys the operator set, so the server's
+    # own defaults apply to the rest.
+    sampling: dict
+    judge: EndpointSpec
+    # Reviewed contents of [judge].prompt, with its {text} placeholder.
+    judge_prompt: str
+    # RewardEntry list; empty when no [rewards] block was given.
+    rules: list
+
+
 @dataclasses.dataclass(frozen=True)
 class ReplaySpec:
     dataset: DatasetRef
@@ -183,6 +218,8 @@ class RunConfig:
     assessment: AssessmentSpec | None = None
     # Loaded once before review; publication uses these contents, never a second source read.
     prompts: dict = dataclasses.field(default_factory=dict)
+    # kto only: how this run's dataset was generated, or None for a dataset that was supplied.
+    generation: GenerationSpec | None = None
 
 
 # Loads and validates a run config for `method_name`. `fsdp` is the value for
@@ -232,13 +269,18 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
     # Blocks a method cannot run without: the trainer needs the teacher and
     # the reward functions as constructor arguments.
     for needed in ("teacher", "rewards"):
-        if needed in method.blocks and needed not in blocks:
+        required = method.trains_on_rewards if needed == "rewards" else needed in method.blocks
+        if required and needed not in blocks:
             raise TrlxError(f"{path}: {method.name} requires a [{needed}] block; "
                             + ("supply --teacher MODEL --teacher-dtype DTYPE (for example float32), "
                                "or configure [teacher] with path and dtype."
                                if needed == "teacher" else
                                "supply at least one --reward entry or configure [rewards].funcs with the reward objective."))
 
+    if "sampling" in blocks and not set(blocks["dataset"]) & set(DATASET_SOURCE_KEYS):
+        # train.py builds the data and records its files before any config is instantiated.
+        raise TrlxError(f"{path}: [sampling] is set but its data has not been generated; "
+                        f"generated data is built by trlx {method_name}, which then records dataset_train and dataset_eval")
     dataset = _dataset(path, blocks["dataset"])
     if dataset.include_reasoning and method_name != "sft":
         raise TrlxError(f"{path}: include_reasoning is supported only for sft. "
@@ -257,9 +299,11 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
     # and the reward entries' weights become its reward_weights.
     replay = _replay(path, blocks["replay"]) if "replay" in blocks else None
     reward_entries = _rewards(path, blocks["rewards"]) if "rewards" in blocks else None
-    args = _build_args(path, method, top, dataset.eval_enabled, fsdp, replay, reward_entries)
-    if reward_entries:
-        _empty_completion_settings(path, method_name, args, reward_entries)
+    # Only grpo and rloo hand rewards to the trainer; kto's entries are its rule gate.
+    objective = reward_entries if method.trains_on_rewards else None
+    args = _build_args(path, method, top, dataset.eval_enabled, fsdp, replay, objective)
+    if objective:
+        _empty_completion_settings(path, method_name, args, objective)
     if dataset.include_reasoning and (args.dataset_kwargs or {}).get("skip_prepare_dataset"):
         raise TrlxError(f"{path}: include_reasoning requires preparation of raw messages rows. "
                         "Set skip_prepare_dataset = false in dataset_kwargs so trlx can insert reasoning "
@@ -294,6 +338,9 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
                         else _read_prompt(path, name, required=placeholders, allowed=placeholders))
                 prompt_texts[f"reward_{index}"] = text
                 reward_entries[index] = dataclasses.replace(entry, prompt_text=text)
+    generation = None if method.trains_on_rewards else _generation(path, blocks, reward_entries)
+    if generation is not None:
+        prompt_texts["judge"] = generation.judge_prompt
     return RunConfig(
         method=method,
         args=args,
@@ -303,11 +350,12 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
         peft=_peft(path, method, blocks["peft"]) if "peft" in blocks else None,
         ranges=ranges.parse(path, blocks["ranges"]),
         preflight=_preflight(path, blocks["preflight"]) if "preflight" in blocks else None,
-        rewards=reward_entries,
+        rewards=objective,
         replay=replay,
         document=doc,
         assessment=assessment,
         prompts=prompt_texts,
+        generation=generation,
     )
 
 
@@ -414,6 +462,15 @@ def resolve(path, method_name, overrides=None, resolved=False):
             )
         doc["output_dir"] = str(checkpoint.parent)
         overrides["resume_from_checkpoint"] = str(checkpoint)
+    # An explicit CLI training source selects file mode for a fresh run (SPEC 2.12).
+    # The configured generation blocks are not used, and they leave the document so
+    # the snapshot does not record them as the origin of the named files.
+    blocks = ("sampling", "judge", "rewards")
+    explicit_source = any(key in overrides for key in ("dataset.source", "dataset.dataset_train"))
+    explicit_generation = any(key.split(".")[0] in blocks for key in overrides)
+    if resume in (None, "None", "") and "sampling" in doc and explicit_source and not explicit_generation:
+        for block in blocks:
+            doc.pop(block, None)
     return _apply_overrides(doc, overrides, path)
 
 
@@ -633,10 +690,10 @@ def _build_args(path, method, top, eval_enabled, fsdp, replay, rewards):
             raise TrlxError(f"{path}: '{key}' is managed by trlx; fresh runs automatically evaluate the starting model "
                             f"when evaluation is enabled. Remove '{key}' from the config; use --eval-strategy "
                             "to control subsequent evaluations.")
-        if key in VLLM_FORCED and "rewards" in method.blocks:
+        if key in VLLM_FORCED and method.trains_on_rewards:
             raise TrlxError(f"{path}: '{key}' is not accepted at top level; {method.name} always uses the TRL vLLM server. "
                             f"Remove '{key}' from the config and use --vllm-server-base-url to select the TRL server.")
-        if key in REWARD_DERIVED and "rewards" in method.blocks:
+        if key in REWARD_DERIVED and method.trains_on_rewards:
             raise TrlxError(f"{path}: '{key}' is not accepted at top level; trlx derives it from each reward's weight. "
                             f"Remove '{key}' and give the weight with the reward: --reward-weight W after the reward's "
                             "flag on the CLI, or a weight key on the [rewards].funcs table entry "
@@ -687,7 +744,7 @@ def _build_args(path, method, top, eval_enabled, fsdp, replay, rewards):
         kwargs["run_name"] = pathlib.Path(kwargs["output_dir"]).name
     if fsdp is not None:
         kwargs["fsdp"] = fsdp
-    if "rewards" in method.blocks:
+    if method.trains_on_rewards:
         kwargs.update(VLLM_FORCED)
         # One weight per entry, in entry order: TRL pairs reward_weights with reward_funcs by position.
         kwargs["reward_weights"] = [entry.weight for entry in rewards]
@@ -993,6 +1050,100 @@ def _rewards(path, table):
         raise TrlxError(f"{path}: [rewards].funcs declares empty_completion more than once; "
                         "keep one --reward empty_completion entry.")
     return entries
+
+
+# A positive integer setting of [sampling] or [judge]; the error names its CLI flag.
+def _positive(path, where, table, key, flag):
+    value = _require(path, where, table, key, int)
+    if value <= 0:
+        raise TrlxError(f"{path}: {where}.{key} ({flag}) must be a positive integer, got {value}")
+    return value
+
+
+# The connection settings shared by [sampling] and [judge]. `prefix` is the CLI
+# flag prefix, used so errors name the option the operator typed.
+def _endpoint_spec(path, where, table, prefix):
+    from dataset.endpoint import Endpoint
+
+    timeout = _require(path, where, table, "timeout", (int, float))
+    if not 0 < timeout < float("inf"):
+        raise TrlxError(f"{path}: {where}.timeout ({prefix}-timeout) must be finite positive seconds, got {timeout}")
+    retries = _require(path, where, table, "retries", int)
+    if retries < 0:
+        raise TrlxError(f"{path}: {where}.retries ({prefix}-retries) must be 0 or more, got {retries}")
+    url = _require(path, where, table, "endpoint", str)
+    model = _require(path, where, table, "model", str)
+    # Examine the URL now, without a request, as [assessment.judge] does: a
+    # malformed URL must not stop the job after sampling.
+    try:
+        Endpoint(url, model, None, timeout, retries)
+    except DatasetError as error:
+        raise TrlxError(f"{path}: {where}.endpoint ({prefix}-endpoint): {error}") from error
+    return EndpointSpec(
+        url=url,
+        model=model,
+        max_tokens=_positive(path, where, table, "max_tokens", f"{prefix}-max-tokens"),
+        concurrency=_positive(path, where, table, "concurrency", f"{prefix}-concurrency"),
+        timeout=float(timeout),
+        retries=retries,
+    )
+
+
+# [sampling], [judge], and the [rewards] rule gate (SPEC 2.12). Returns None when
+# the run reads a supplied dataset. `rules` is the parsed [rewards] list or None.
+# The judge prompt is read here so a missing or malformed file fails before any request.
+def _generation(path, blocks, rules):
+    if "sampling" not in blocks:
+        for block in ("judge", "rewards"):
+            if block in blocks:
+                raise TrlxError(f"{path}: [{block}] applies only to generated data and requires [sampling]. "
+                                f"Supply --prompt-file and the --sample-* settings, or remove [{block}].")
+        return None
+    if "judge" not in blocks:
+        raise TrlxError(f"{path}: [sampling] requires [judge]; supply --judge-endpoint, --judge-model, --judge-prompt, "
+                        "--judge-max-tokens, --judge-concurrency, --judge-timeout, and --judge-retries.")
+    sampling, judge = blocks["sampling"], blocks["judge"]
+    _check_keys(path, "[sampling]", sampling, ("prompts", "endpoint", "model", "n", "max_tokens", "concurrency",
+                                               "timeout", "retries", "temperature", "top_p"))
+    _check_keys(path, "[judge]", judge, ("endpoint", "model", "prompt", "max_tokens", "concurrency", "timeout",
+                                         "retries"))
+    optional = {}
+    if "temperature" in sampling:
+        optional["temperature"] = _typed(path, "[sampling]", sampling, "temperature", (int, float))
+        if not 0 <= optional["temperature"] < float("inf"):
+            raise TrlxError(f"{path}: [sampling].temperature (--sample-temperature) must be finite and 0 or more, "
+                            f"got {optional['temperature']}")
+    if "top_p" in sampling:
+        optional["top_p"] = _typed(path, "[sampling]", sampling, "top_p", (int, float))
+        if not 0 < optional["top_p"] <= 1:
+            raise TrlxError(f"{path}: [sampling].top_p (--sample-top-p) must be above 0 and at most 1, "
+                            f"got {optional['top_p']}")
+    # The gate reads only the sign of each score, so a weight would be dead config,
+    # and empty_completion is defined by a trainer's generation groups (SPEC 2.8).
+    for index, entry in enumerate(blocks.get("rewards", {}).get("funcs", [])):
+        if isinstance(entry, dict) and "weight" in entry:
+            raise TrlxError(f"{path}: [rewards].funcs[{index}] sets a weight, which the rule gate does not use: "
+                            "a completion fails when any rule scores below zero. Remove --reward-weight or the weight key.")
+    for index, entry in enumerate(rules or []):
+        if entry.spec == "empty_completion":
+            raise TrlxError(f"{path}: [rewards].funcs[{index}] empty_completion is a grpo/rloo rule; generated data "
+                            "always labels a blank completion undesirable. Remove this entry.")
+        # fluency loads a local scorer model. Generation runs in the supervisor, which
+        # loads no model (SPEC 2.5); model judgement here goes through an endpoint.
+        if entry.spec == "fluency":
+            raise TrlxError(f"{path}: [rewards].funcs[{index}] fluency loads a local scorer model, which generated "
+                            "data does not use; the [judge] gate asks a model about each completion through an "
+                            "endpoint. Remove this entry (--reward-fluency).")
+    prompt_name = _require(path, "[judge]", judge, "prompt", str)
+    return GenerationSpec(
+        prompts=dataset_ref(path, "[sampling].prompts", _require(path, "[sampling]", sampling, "prompts", str)),
+        sampler=_endpoint_spec(path, "[sampling]", sampling, "--sample"),
+        n=_positive(path, "[sampling]", sampling, "n", "--n-samples-per-prompt"),
+        sampling=optional,
+        judge=_endpoint_spec(path, "[judge]", judge, "--judge"),
+        judge_prompt=_read_prompt(path, prompt_name, required=("text",), allowed=("text",)),
+        rules=list(rules or []),
+    )
 
 
 # Settings under which TRL adds to the reward after empty_completion's value is

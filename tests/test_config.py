@@ -279,7 +279,7 @@ class InitRoundTrip(ConfigCase):
                 overrides = {"model.path": "some/model", "dataset.source": "data/train.jsonl", "use_cpu": True}
                 if "teacher" in trainers.get(name).blocks:
                     overrides["teacher.path"] = "some/teacher"
-                if "rewards" in trainers.get(name).blocks:
+                if trainers.get(name).trains_on_rewards:
                     overrides["rewards.funcs"] = ["think_format_reward"]
                 cfg = config.load(str(path), name, overrides=overrides)
                 self.assertEqual(cfg.method.name, name)

@@ -1,9 +1,11 @@
 """OpenAI-compatible chat completions client over urllib.
 
 Shared by dataset chat and, per the import rule, by trlx (llm_judge,
-replay-build). Concurrency is a thread pool; order of results matches order
-of requests. Retries cover connection errors, timeouts, retryable HTTP statuses,
-and malformed response encoding/JSON/fields with exponential backoff.
+replay-build, generated KTO data). An Endpoint built with route="completions"
+posts raw text prompts to /completions instead; both routes share one retry
+loop. Concurrency is a thread pool; order of results matches order of requests.
+Retries cover connection errors, timeouts, retryable HTTP statuses, and
+malformed response encoding/JSON/fields with exponential backoff.
 Other HTTP statuses and explicit incomplete-generation results are final errors.
 """
 
@@ -31,6 +33,13 @@ from dataset import failures
 # or the server was started without a reasoning parser and left the reasoning
 # inline in `content` (dataset chat rejects that case).
 Reply = collections.namedtuple("Reply", "content reasoning")
+
+# One sampled continuation from the /completions route, with the server's own
+# finish_reason ("length" marks a continuation cut by max_tokens).
+Sample = collections.namedtuple("Sample", "text finish_reason")
+
+# Request paths below the API base. Chat takes message lists; completions takes raw text.
+ROUTES = ("chat/completions", "completions")
 
 _RETRY_STATUSES = {429, 500, 502, 503, 504}
 RESPONSE_DIR = pathlib.Path("endpoint-responses")
@@ -122,10 +131,15 @@ def diagnostic_redactor(url, api_key=None):
 
 
 class Endpoint:
-    # url is the API base, e.g. http://host:8000/v1; /chat/completions is appended.
+    # url is the API base, e.g. http://host:8000/v1; `route` is appended to it.
     # api_key None sends no Authorization header. timeout is per request in
     # seconds; retries is the number of re-attempts after the first failure.
-    def __init__(self, url, model, api_key, timeout, retries):
+    # save_responses writes every received body to RESPONSE_DIR before it is parsed,
+    # for callers whose only copy of a reply is the one in memory. A caller that
+    # stores its own results turns it off; errors then quote the reply instead of a path.
+    def __init__(self, url, model, api_key, timeout, retries, *, route="chat/completions", save_responses=True):
+        if route not in ROUTES:
+            raise DatasetError(f"endpoint route must be one of {', '.join(ROUTES)}, got {route!r}")
         if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
             raise DatasetError("retries (--retries in dataset commands) must be an integer 0 or more; use 0 to disable retries "
                                "or a positive count of additional attempts after the first request")
@@ -149,12 +163,14 @@ class Endpoint:
             raise DatasetError("API key must be text; correct the credential environment variable")
         if api_key is not None and any(c in api_key for c in "\r\n\0"):
             raise DatasetError("API key contains a line break or NUL; correct the credential environment variable")
-        self.url = url.rstrip("/") + "/chat/completions"
+        self.url = url.rstrip("/") + "/" + route
         # Diagnostics omit URL credentials/query data; request construction is unchanged.
         self.display_url = urllib.parse.urlunsplit(
-            (parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path.rstrip("/") + "/chat/completions", "", "")
+            (parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path.rstrip("/") + "/" + route, "", "")
         )
         self._redact = diagnostic_redactor(url, api_key)
+        self.route = route
+        self.save_responses = save_responses
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
@@ -163,6 +179,17 @@ class Endpoint:
     # External error text may echo credentials; redact before truncating a response body.
     def _diagnostic(self, value):
         return self._redact(value)
+
+    # Accounts for one received body and returns the phrase an error uses to point
+    # at it. Saving writes the exact bytes before any parsing and names the file;
+    # otherwise nothing is written or announced and the phrase quotes the body's start.
+    def _record(self, response_data, progress, request):
+        if not self.save_responses:
+            return f"reply began {self._diagnostic(response_data.decode('utf-8', 'replace'))[:200]!r}"
+        response_path = _persist_response(response_data)
+        if progress is not None:
+            progress.note(f"{request}: response saved to {response_path}")
+        return f"response saved to {response_path}"
 
     # One chat completion. Returns the assistant text; callers that need the
     # reasoning field call complete_full.
@@ -195,19 +222,40 @@ class Endpoint:
     # Execute the existing retry policy beneath the single diagnostic-redaction boundary.
     def _complete_full(self, messages, max_tokens=None, *, progress=None, request="request", require_stop=False,
                        _status=None, sampling=None, accept=None):
+        self._require_route("chat/completions")
         body = {"model": self.model, "messages": messages}
-        # Only explicit overrides travel to the server; connection and message fields
-        # cannot be replaced through sampling. Provider-specific support stays explicit.
-        if sampling is not None:
-            allowed = {"temperature", "top_p", "top_k", "presence_penalty", "repetition_penalty"}
-            if not isinstance(sampling, dict) or set(sampling) - allowed:
-                raise DatasetError("sampling contains unsupported parameter names")
-            for name, value in sampling.items():
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                    raise DatasetError(f"sampling {name} must be a finite number")
-            body.update(sampling)
+        self._apply_sampling(body, sampling)
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
+        return self._send(body, self._extract, progress=progress, request=request, require_stop=require_stop,
+                          _status=_status, accept=accept)
+
+    # A request built for the other route would be rejected by the server with an
+    # unrelated-looking error; refuse it here, naming both routes.
+    def _require_route(self, route):
+        if self.route != route:
+            raise DatasetError(f"{self.display_url}: this request needs the {route} route, "
+                               f"but the endpoint was opened for {self.route}")
+
+    # Only explicit overrides travel to the server; connection and prompt fields
+    # cannot be replaced through sampling. Provider-specific support stays explicit.
+    @staticmethod
+    def _apply_sampling(body, sampling):
+        if sampling is None:
+            return
+        allowed = {"temperature", "top_p", "top_k", "presence_penalty", "repetition_penalty"}
+        if not isinstance(sampling, dict) or set(sampling) - allowed:
+            raise DatasetError("sampling contains unsupported parameter names")
+        for name, value in sampling.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise DatasetError(f"sampling {name} must be a finite number")
+        body.update(sampling)
+
+    # The shared retry loop for both routes. `extract(raw)` turns the decoded JSON
+    # reply into the caller's result and raises DatasetError for a malformed one,
+    # which is retried; `require_stop` and `accept` apply as complete_full documents.
+    def _send(self, body, extract, *, progress=None, request="request", require_stop=False, _status=None,
+              accept=None):
         data = json.dumps(body).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -229,25 +277,23 @@ class Endpoint:
                 req = urllib.request.Request(self.url, data=data, headers=headers, method="POST")
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     response_data = resp.read()
-                    response_path = _persist_response(response_data)
-                    if progress is not None:
-                        progress.note(f"{request}: response saved to {response_path}")
+                    where = self._record(response_data, progress, request)
                     # Retry only response decoding/schema failures here. Request errors and
                     # explicit generation limits below must not become transient failures.
                     try:
                         raw = json.loads(response_data.decode("utf-8"))
-                        reply = self._extract(raw)
+                        reply = extract(raw)
                     except json.JSONDecodeError as error:
                         last_error = error
-                        last = f"reply is not JSON; response saved to {response_path}"
+                        last = f"reply is not JSON; {where}"
                         continue
                     except UnicodeDecodeError as error:
                         last_error = error
-                        last = f"reply has invalid UTF-8 encoding; response saved to {response_path}"
+                        last = f"reply has invalid UTF-8 encoding; {where}"
                         continue
                     except DatasetError as error:
                         last_error = error
-                        last = f"{self._diagnostic(error)}; response saved to {response_path}"
+                        last = f"{self._diagnostic(error)}; {where}"
                         continue
                     if require_stop:
                         reason = raw["choices"][0].get("finish_reason")
@@ -257,13 +303,13 @@ class Endpoint:
                                       "check the endpoint's completion metadata and response")
                             raise DatasetError(
                                 f"{self.display_url}: expected finish_reason='stop', got {detail}; {remedy}; "
-                                f"response saved to {response_path}"
+                                f"{where}"
                             )
                     # Caller rejection is retryable, like a malformed reply above.
                     reason = accept(reply) if accept is not None else None
                     if reason is not None:
                         last_error = None
-                        last = f"{self._diagnostic(reason)}; response saved to {response_path}"
+                        last = f"{self._diagnostic(reason)}; {where}"
                         continue
                     return reply
             except urllib.error.HTTPError as e:
@@ -276,13 +322,13 @@ class Endpoint:
                         f"{self.display_url}: HTTP {e.code}; cannot read error response: "
                         f"{self._diagnostic(read_error)}; check the endpoint response and connection"
                     ) from read_error
-                response_path = _persist_response(response_data)
-                if progress is not None:
-                    progress.note(f"{request}: response saved to {response_path}")
-                last = f"HTTP {e.code}; response saved to {response_path}"
+                where = self._record(response_data, progress, request)
+                last = f"HTTP {e.code}; {where}"
                 if e.code not in _RETRY_STATUSES:
                     detail = self._diagnostic(response_data.decode("utf-8", "replace"))[:500]
-                    raise DatasetError(f"{self.display_url}: {last}: {detail}")
+                    # Without a saved file `where` already quotes the body; the longer excerpt replaces it.
+                    final = last if self.save_responses else f"HTTP {e.code}"
+                    raise DatasetError(f"{self.display_url}: {final}: {detail}")
             except urllib.error.URLError as e:
                 last_error = e
                 last = f"connection error: {self._diagnostic(e.reason)}"
@@ -327,6 +373,57 @@ class Endpoint:
         reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
         return Reply(content, reasoning)
 
+    # Splits a /completions reply into its `n` samples, in the server's choice order.
+    # A short or malformed choice list would silently change the samples per prompt,
+    # so it is a malformed reply and is retried.
+    def _extract_samples(self, reply, n):
+        try:
+            choices = sorted(reply["choices"], key=lambda choice: choice["index"])
+            samples = [Sample(choice["text"], choice["finish_reason"]) for choice in choices]
+        except (KeyError, TypeError):
+            raise DatasetError(f"{self.display_url}: reply has no choices with index, text, and finish_reason")
+        if len(samples) != n or any(not isinstance(sample.text, str) for sample in samples):
+            raise DatasetError(f"{self.display_url}: reply holds {len(samples)} text choices, expected {n}")
+        return samples
+
+    # `n` continuations of one raw text prompt, as Samples. No chat template is
+    # applied; `sampling` follows complete_full's rule. Requires route="completions".
+    def sample(self, prompt, n, max_tokens, *, sampling=None, progress=None, request="request", _status=None):
+        try:
+            self._require_route("completions")
+            body = {"model": self.model, "prompt": prompt, "n": n, "max_tokens": max_tokens}
+            self._apply_sampling(body, sampling)
+            activity = (stage(progress, f"request to {self.display_url}")
+                        if isinstance(progress, Progress) else nullcontext(progress))
+            with activity as request_progress:
+                return self._send(body, lambda raw: self._extract_samples(raw, n), progress=request_progress,
+                                  request=request, _status=_status)
+        except Exception as error:
+            # The same redaction boundary as complete_full.
+            failures.redact(error, self._diagnostic)
+            failures.annotate(error, context={"endpoint": self.display_url, "operation": "endpoint request"})
+            raise
+
+    # sample() over many prompts with `concurrency` threads: one list of `n`
+    # Samples per prompt, in prompt order. Failure handling is complete_many_full's.
+    def sample_many(self, prompts, concurrency, n, max_tokens, *, sampling=None, progress=None, label="requests"):
+        self._check_concurrency(concurrency)
+
+        # One prompt's request, in the form that _many calls: the batch's activity,
+        # request label, and status callback go through to sample().
+        def one(prompt, activity, request, status):
+            return self.sample(prompt, n, max_tokens, sampling=sampling, progress=activity, request=request,
+                               _status=status)
+
+        return self._many(list(prompts), concurrency, one, progress=progress, label=label)
+
+    # Shared by both batch entry points; a bad value fails before any request.
+    @staticmethod
+    def _check_concurrency(concurrency):
+        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+            raise DatasetError("concurrency (--concurrency in dataset commands) must be an integer at least 1; use 1 "
+                               "for sequential requests or a larger number for simultaneous requests")
+
     # Assistant texts for many message lists, in request order. `accept` is
     # complete_full's reply check, applied to every request.
     def complete_many(self, message_lists, concurrency, max_tokens=None, *, progress=None, label="requests",
@@ -341,18 +438,28 @@ class Endpoint:
     # successful request; callback failures use the same batch cancellation path.
     def complete_many_full(self, message_lists, concurrency, max_tokens=None, *, progress=None,
                            label="requests", require_stop=False, on_complete=None, accept=None):
-        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
-            raise DatasetError("concurrency (--concurrency in dataset commands) must be an integer at least 1; use 1 "
-                               "for sequential requests or a larger number for simultaneous requests")
-        message_lists = list(message_lists)
+        self._check_concurrency(concurrency)
+        # Optional arguments are passed only when set, so subclasses and mocks with the
+        # original complete_full signature keep working.
+        def one(messages, activity, request, status):
+            return self.complete_full(messages, max_tokens, progress=activity, request=request, _status=status,
+                                      **({"require_stop": True} if require_stop else {}),
+                                      **({"accept": accept} if accept is not None else {}))
+
+        return self._many(list(message_lists), concurrency, one, progress=progress, label=label,
+                          on_complete=on_complete)
+
+    # The batch runner behind complete_many_full and sample_many. `one(item, activity,
+    # request, status)` performs a single request and returns its result.
+    def _many(self, items, concurrency, one, *, progress=None, label="requests", on_complete=None):
         with stage(progress, f"{label} from {self.model} at {self.display_url}",
-                   total=len(message_lists), unit="requests") as activity:
-            tracker = _BatchRequests(len(message_lists), self.retries + 1, self.timeout,
+                   total=len(items), unit="requests") as activity:
+            tracker = _BatchRequests(len(items), self.retries + 1, self.timeout,
                                      activity.reporter.clock if activity.reporter is not None else time.monotonic)
             activity.waiting_detail = tracker.describe
 
             # Each worker owns its request's state; only the collector advances measured batch counts.
-            def complete(index, messages):
+            def complete(index, item):
                 # Subclasses/mocks that do not report attempts still have an accurate request lifetime.
                 tracker.update(index, "awaiting endpoint", 1)
                 # Never hold the tracking lock across endpoint work or progress emission.
@@ -360,10 +467,7 @@ class Endpoint:
                     tracker.update(index, state, attempt)
 
                 try:
-                    reply = self.complete_full(messages, max_tokens, progress=activity,
-                        request=f"request {index + 1}", _status=status,
-                        **({"require_stop": True} if require_stop else {}),
-                        **({"accept": accept} if accept is not None else {}))
+                    reply = one(item, activity, f"request {index + 1}", status)
                 except BaseException:
                     tracker.update(index, "failed")
                     raise
@@ -371,8 +475,8 @@ class Endpoint:
                 return reply
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-                futures = {pool.submit(complete, i, messages): i
-                           for i, messages in enumerate(message_lists)}
+                futures = {pool.submit(complete, i, item): i
+                           for i, item in enumerate(items)}
                 replies = [None] * len(futures)
                 try:
                     for future in concurrent.futures.as_completed(futures):
