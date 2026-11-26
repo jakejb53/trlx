@@ -138,7 +138,8 @@ NON_PROSE_CHARACTERS = Check(_symbols(
 # Runs of ASCII markup characters ("* * *" breaks, *emphasis*, # headings, | tables).
 # Unicode classes these as punctuation or math symbols, so NON_PROSE_CHARACTERS
 # misses them. A run, spaces and tabs included, is one defect; a newline ends it.
-MARKUP = Check(_ranges(re.compile(r"[*#_|~\\](?:[ \t]*[*#_|~\\])*")))
+# A "#" directly before a digit is the number sign ("#19"), not markup.
+MARKUP = Check(_ranges(re.compile(r"(?:[*_|~\\]|#(?!\d))(?:[ \t]*(?:[*_|~\\]|#(?!\d)))*")))
 
 # A line holding nothing but a number, signed or not ("9", "-18").
 BARE_NUMBERS = Check(_ranges(re.compile(r"^[ \t]*[-–—+]?\d[\d,.]*[ \t]*$", re.M)))

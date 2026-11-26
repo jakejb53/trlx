@@ -253,7 +253,7 @@ marks what it matched in the generation display.
 | `punctuation` | Adjacent straight and curly quotes, runs of 3+ quotes, a comma with no space after it, a clause mark (`,;:`) followed by another, by `?`/`!`, or by a lone `.` (not an ellipsis) |
 | `spaced_dots` | `. . .` |
 | `non_prose_chars` | Bullets, ©, emoji, and similar symbols, one hit per visible symbol |
-| `markup` | Runs of `*` `#` `_` `\|` `~` `\`, one hit per run (`* * *` is one) |
+| `markup` | Runs of `*` `#` `_` `\|` `~` `\`, one hit per run (`* * *` is one); `#` directly before a digit is not counted |
 | `ellipsis_char` | The `…` character |
 | `bare_numbers` | A line holding only a number |
 | `urls` | Web addresses |
