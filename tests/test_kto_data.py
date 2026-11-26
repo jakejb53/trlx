@@ -24,7 +24,7 @@ def document(root, **changes):
         "dataset": {"split": False, "dataset_train": "kto-train.jsonl", "dataset_eval": "kto-eval.jsonl"},
         "ranges": {"loss": [0, 5]},
         "sampling": {"prompts": "prompts.jsonl", "endpoint": "http://sampler/v1", "model": "policy", "n": 2,
-                     "max_tokens": 8, "concurrency": 1, "timeout": 5, "retries": 0},
+                     "max_tokens": 8, "target_tokens": 4, "concurrency": 1, "timeout": 5, "retries": 0},
         "judge": {"endpoint": "http://judge/v1", "model": "judge", "prompt": str(root / "judge.prompt"),
                   "max_tokens": 8, "concurrency": 1, "timeout": 5, "retries": 0},
     }
@@ -206,7 +206,8 @@ class Build(unittest.TestCase):
     # Every stage publishes its file; rule-flagged and blank completions never reach the judge.
     def test_stages_publish_files(self):
         texts = [" clean", " flagged", "  ", " refused"]
-        samples = [[Sample(texts[(index + offset) % 4], "length") for offset in range(2)] for index in range(4)]
+        # One request per completion: two one-sample replies for each of the four prompts.
+        samples = [[Sample(texts[(index + offset) % 4], "length")] for index in range(4) for offset in range(2)]
         judged = []
 
         # Stands in for the client: one Reply per message, each reported through on_complete.
@@ -224,8 +225,9 @@ class Build(unittest.TestCase):
                                      kto_data.load_prompts(self.spec.prompts, None))
         self.assertEqual(sample_many.call_args.kwargs["sampling"], None)
         self.assertEqual(sorted(judged), ["Prose?  clean", "Prose?  clean", "Prose?  refused", "Prose?  refused"])
-        self.assertEqual((summary.completions, summary.cut, summary.blank, summary.rule_flagged), (8, 8, 2, 2))
-        self.assertEqual((summary.judged, summary.judged_no), (4, 2))
+        self.assertEqual((summary.completions, summary.sample_dropped, summary.blank, summary.rule_flagged),
+                         (8, 0, 2, 2))
+        self.assertEqual((summary.judged, summary.judged_no, summary.judge_dropped), (4, 2, 0))
         self.assertEqual(len(self.rows(kto_data.SAMPLES)), 8)
         labelled = self.rows(kto_data.LABELLED)
         self.assertEqual(sum(row["label"] for row in labelled), 2)
@@ -235,7 +237,7 @@ class Build(unittest.TestCase):
 
     # One class missing from training is fatal, and the labelled rows remain for inspection.
     def test_single_class_is_fatal(self):
-        samples = [[Sample(" clean", "stop"), Sample(" clean", "stop")] for _ in range(4)]
+        samples = [[Sample(" clean", "stop")] for _ in range(8)]
         with patch.object(Endpoint, "sample_many", return_value=samples), \
                 patch.object(Endpoint, "complete_many_full",
                              side_effect=lambda messages, *args, **kwargs: [Reply("Yes", "")] * len(messages)):

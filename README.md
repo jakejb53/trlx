@@ -1020,8 +1020,8 @@ the model.
 ```sh
 trlx kto --model MODEL --prompt-file prompts.jsonl --eval-fraction 0.1 --max-length 2048 \
   --sample-endpoint http://HOST:8000/v1 \
-  --n-samples-per-prompt 8 --sample-max-tokens 1024 \
-  --sample-concurrency 8 --sample-timeout 120 --sample-retries 2 \
+  --n-samples-per-prompt 8 --sample-target-tokens 512 --sample-max-tokens 1024 \
+  --sample-concurrency 32 --sample-timeout 120 --sample-retries 2 \
   --judge-endpoint http://JUDGE_HOST:8000/v1 \
   --judge-prompt judge.prompt --judge-max-tokens 2048 \
   --judge-concurrency 4 --judge-timeout 120 --judge-retries 2 \
@@ -1031,14 +1031,27 @@ trlx kto --model MODEL --prompt-file prompts.jsonl --eval-fraction 0.1 --max-len
 `prompts.jsonl` holds one string column, `prompt`. Each prompt is sent as raw text,
 without a chat template.
 
-Set `--max-length` from the prompts and the sampling limit:
+Every completion is brought to about the same length, so a label cannot follow length:
+
+- `--sample-target-tokens` is the longest completion kept, in estimated tokens
+  (characters / 3.5). A completion that stops before it is retried.
+- `--sample-max-tokens` is the generation limit and must exceed the target, for example
+  twice its value. The extra text lets each completion be cut back to the target at a
+  sentence end: outside a quotation when one is within the last 20%, else any sentence
+  end within the last 20%, else a word boundary.
+- Each completion is its own request, so `--sample-concurrency` counts completions in
+  flight. `--sample-retries` covers both a failed request and a completion that stops
+  short; a completion still missing afterwards is dropped and counted in the summary.
+- A blank completion is kept as it is and labelled undesirable.
+
+Set `--max-length` from the prompts and the target:
 
 ```
---max-length >= tokens in the longest prompt + --sample-max-tokens
+--max-length >= tokens in the longest prompt + --sample-target-tokens
 ```
 
-Each training row is one prompt followed by one sampled completion, and `--max-length`
-limits the two together. The example leaves 2048 − 1024 = 1024 tokens for each prompt.
+Each training row is one prompt followed by one cut completion, and `--max-length`
+limits the two together. The example leaves 2048 − 512 = 1536 tokens for each prompt.
 A longer row is truncated after it was labelled. The review reports such rows as rows
 that "will lose tokens", and it appears only after sampling and judging are finished.
 
@@ -1067,8 +1080,8 @@ stop; either way the run directory keeps the data:
 
 | File | Contents |
 | --- | --- |
-| `kto-samples.jsonl` | `prompt`, `completion`, `finish_reason` for every sample |
-| `kto-labelled.jsonl` | The same rows with `label`, `rules` (those that fired), `judge`, `judge_reply`, and `judge_reasoning` |
+| `kto-samples.jsonl` | `prompt`, `completion` as received, `finish_reason` for every accepted sample |
+| `kto-labelled.jsonl` | The same rows, cut to the target length, with `label`, `rules` (those that fired), `judge`, `judge_reply`, and `judge_reasoning` |
 | `kto-labelled.txt` | The labelled rows for reading: prompt beside completion, flagged text between `⟦ ⟧`, then the label, the fired rules, and the judge's full reasoning and reply |
 | `kto-train.jsonl`, `kto-eval.jsonl` | `prompt`, `completion`, `label` |
 
@@ -1086,8 +1099,8 @@ trlx kto --model MODEL --dataset-train RUN_DIR/kto-train.jsonl --dataset-eval RU
 The same settings can live in `run.toml` under `[methods.kto.sampling]`,
 `[methods.kto.judge]`, and `[methods.kto.rewards]`; `trlx kto --help` lists each flag's
 config key. `trlx check kto` validates the settings without sampling. A sampling or
-judge request that exhausts its retries stops the run; files from completed stages stay
-in the run directory.
+judge request that exhausts its retries is dropped and the run continues without that
+completion; the summary counts the drops.
 
 ## Tutorial: SFT replay
 
@@ -1390,7 +1403,8 @@ positive), and `--retries` to 2 (nonnegative integer). Both accept `--api-key EN
 Retries apply per request to transport failures, retryable HTTP statuses, and malformed
 response encoding, JSON, or message fields. Successful requests remain in memory and
 are not repeated. Retry notices name the failed request, cause, attempt, and backoff.
-Exhausting the retry budget still fails the batch; results are not saved for a later run.
+A request that exhausts the retry budget is dropped: the command continues, leaves that
+item out of its output, and reports it. Results are not saved for a later run.
 Explicit incomplete-generation results remain errors rather than automatic retries.
 Waiting notices identify every active request by number, elapsed request/attempt time,
 retry attempt, and whether it is awaiting the endpoint or backing off. They report queued

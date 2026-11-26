@@ -352,7 +352,7 @@ Built into trlx, resolved by bare name alongside `trl.rewards`, each a factory t
   Relative paths resolve against the config directory. Inline `rubric` is rejected.
   The file is the system message; prompt and response are user-message data. The first
   returned number is the reward, without clamping. A reply without a number is a rejected
-  reply (§2.10): retried, then fatal with the reply text. No substitute score is used.
+  reply (§2.10): retried, then dropped, leaving the completion unscored. No substitute score is used.
   The initialized `.prompt.example` is never used automatically. Batching, timeout, retry.
 - `fluency`: a pass/fail gate from a frozen local chat model (`model`, `dtype`, `batch_size`, all
   required) asked the operator-authored `prompt_file` question, whose `{text}` placeholder receives the
@@ -382,7 +382,9 @@ The shared client retries transport failures, HTTP 429/500/502/503/504, malforme
 response encoding, JSON, or message fields, and replies rejected by a caller-supplied
 check, using the configured per-request retry count and exponential backoff.
 Successful requests remain in memory without being repeated;
-result order is preserved. Exhaustion fails the batch without cross-run recovery.
+result order is preserved. A request that exhausts its retries is dropped: the batch
+continues, the caller omits that item, and the count is reported. A single request
+outside a batch fails.
 Other HTTP errors and explicit incomplete-generation results are final errors.
 Waiting notices report active request numbers, request and attempt elapsed times,
 attempt counts, awaiting-response/backoff state, queued count, and completed responses
@@ -452,6 +454,7 @@ the snapshot.
 | `[sampling] model` (optional) | `--sample-model` |
 | `[sampling] n` | `--n-samples-per-prompt` |
 | `[sampling] max_tokens`, `concurrency`, `timeout`, `retries` | `--sample-max-tokens`, `--sample-concurrency`, `--sample-timeout`, `--sample-retries` |
+| `[sampling] target_tokens` | `--sample-target-tokens` |
 | `[sampling] temperature`, `top_p` (optional) | `--sample-temperature`, `--sample-top-p` |
 | `[judge] endpoint`, `prompt` | `--judge-endpoint`, `--judge-prompt` |
 | `[judge] model` (optional) | `--judge-model` |
@@ -460,15 +463,22 @@ the snapshot.
 Order: validate settings and prompt files, allocate the run directory, sample, label, split,
 then assessment and review (§2.1), then training. `check` validates without generating.
 
-- Sampling: each string `prompt` row is sent raw to the endpoint's `/completions` for `n`
-  completions through the shared client (§2.10). Optional settings are sent only when set.
+- Sampling: each string `prompt` row is sent raw to the endpoint's `/completions` in `n`
+  requests of one completion each (§2.10). A completion is accepted when it is blank or its
+  estimated token count (§3 `cpt`) reaches `target_tokens`; any other is a rejected reply.
+  `max_tokens` must exceed `target_tokens`. Optional settings are sent only when set.
+- Cut: each accepted non-blank completion is cut before the rule gate to at most
+  `target_tokens`. The cut is the last sentence end within the final 20% that is outside a
+  double quotation closing later in its paragraph, else the last sentence end within the
+  final 20%, else the last word boundary. Later files hold the cut text.
 - Rule gate: `[rewards].funcs` entries (§2.2), optional. A completion any entry scores below
   zero is undesirable and is not judged. `weight`, `empty_completion`, `fluency`, and
   reward-model paths are rejected.
 - Judge gate: each remaining non-blank completion is judged once. `[judge].prompt` follows
   `rubric_file`'s path and snapshot rules, requires `{text}`, and is the only user message.
   The verdict is the first standalone Yes or No in the reply content; a reply with neither
-  is a rejected reply (§2.10). `[judge].model` is sent only when set.
+  is a rejected reply (§2.10). A completion whose judge request is dropped is omitted from
+  the labelled rows. `[judge].model` is sent only when set.
 - Label: desirable only when no rule fires and the judge answers Yes. A blank completion is
   undesirable and not judged.
 - Split: the final `ceil(prompts × eval_fraction)` prompts evaluate, or a random set under
@@ -478,7 +488,7 @@ then assessment and review (§2.1), then training. `check` validates without gen
   class's weight becomes the majority count divided by the minority count, over training rows.
   The review shows the derived weights. A class with no training rows is fatal.
 
-The run directory keeps `kto-samples.jsonl` (`prompt`, `completion`, `finish_reason`),
+The run directory keeps `kto-samples.jsonl` (`prompt`, `completion` as received, `finish_reason`),
 `kto-labelled.jsonl` (adds `label`, `rules`, `judge`, `judge_reply`, `judge_reasoning`),
 `kto-train.jsonl`, and `kto-eval.jsonl`, each written when its stage completes. These files are
 the only record of endpoint replies; no per-response files are written.
@@ -551,7 +561,7 @@ with source text in a separate user message. The initialized instructions preser
 key facts, names, numbers, and relationships without invented facts, commentary, or Q&A formatting.
 Inputs and destination are validated before requests. Empty, malformed, or incomplete
 responses fail with the source row number; every summary requires `finish_reason = "stop"`.
-No incomplete generation set is published. Separate reasoning is excluded; inline reasoning
+A source row whose request is dropped (§2.10) is omitted and counted. Separate reasoning is excluded; inline reasoning
 uses `chat`'s `--strip-reasoning-tags` policy. Publication follows §1.1.
 Train on all original chunks; generate summaries once and reuse them as `--dataset-eval`
 for the step-zero baseline and subsequent ordinary evaluations.

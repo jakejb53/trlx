@@ -84,6 +84,10 @@ def build(text, max_tokens, n, questions_endpoint, answers_endpoint, questions_p
     evaluation_questions = set()
     seen = {}  # Cleaned question -> first source chunk, in source order rather than completion order.
     for i, reply in enumerate(replies):
+        # The client dropped this request after its retries (SPEC 2.10).
+        if reply is None:
+            skipped.append(f"chunk {i}: questions request dropped after retries")
+            continue
         # Pass 1 discards reasoning: its output is question strings, not data.
         content = strip_inline_reasoning(reply.content, f"chunk {i}", strip_reasoning_tags)
         questions = parse_questions(content, n)
@@ -110,6 +114,10 @@ def build(text, max_tokens, n, questions_endpoint, answers_endpoint, questions_p
     rows = []
     evaluation = []
     for (i, q), reply in zip(pairs, replies):
+        # As in pass 1: a dropped request leaves this question without a row.
+        if reply is None:
+            skipped.append(f"chunk {i}: answer request dropped after retries for question: {q}")
+            continue
         where = f"chunk {i}, question: {q}"
         answer = strip_inline_reasoning(reply.content, where, strip_reasoning_tags).strip()
         if not answer:

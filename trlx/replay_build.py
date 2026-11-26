@@ -36,18 +36,23 @@ def run(args, *, progress=None):
         replies = _from_endpoint(args, prompts, progress=progress)
     else:
         replies = _from_local(args, prompts, progress=progress)
-    rows = [{"messages": _turns(p) + [{"role": "assistant", "content": r}]} for p, r in zip(prompts, replies)]
+    # None is an endpoint request dropped after its retries (SPEC 2.10): that prompt gets no row.
+    dropped = sum(r is None for r in replies)
+    kept = [(p, r) for p, r in zip(prompts, replies) if r is not None]
+    rows = [{"messages": _turns(p) + [{"role": "assistant", "content": r}]} for p, r in kept]
     # Prompts and completions are fully materialized before replacing either input.
     inputs = [args.prompts] if ref.is_file else ()
     try:
         write_rows(args.out, rows, inputs, force=args.force, no_staging=args.no_staging, progress=progress)
     except DatasetError as e:
         raise TrlxError(str(e))
-    empty = sum(not r for r in replies)
+    empty = sum(not r for _, r in kept)
     line = f"wrote {len(rows)} rows to {args.out}"
     if empty:
         # Kept, not dropped: the operator decides what an empty sample means.
         line += f"; {empty} with an empty assistant turn"
+    if dropped:
+        line += f"; {dropped} prompts dropped after endpoint retries"
     print(line, flush=True)
 
 

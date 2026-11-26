@@ -7,6 +7,8 @@ loop. Concurrency is a thread pool; order of results matches order of requests.
 Retries cover connection errors, timeouts, retryable HTTP statuses, and
 malformed response encoding/JSON/fields with exponential backoff.
 Other HTTP statuses and explicit incomplete-generation results are final errors.
+A request that exhausts its retries fails alone; in a batch it is dropped and
+the batch continues with None in its place.
 """
 
 import collections
@@ -46,6 +48,13 @@ RESPONSE_DIR = pathlib.Path("endpoint-responses")
 # Deliberate constant, not a flag: an accepted exception to the no-runtime-
 # defaults principle, recorded in PLAN.md. Attempt k waits base * 2**(k-1).
 _BACKOFF_BASE_SECONDS = 1.0
+
+
+# A request that used every attempt (SPEC 2.10). Distinct from the final errors
+# _send raises without retrying: a batch drops the request and continues, where
+# a final error still stops it. A single request outside a batch fails with it.
+class RetriesExhausted(DatasetError):
+    pass
 
 
 # Persist every received body exactly before decoding, validation, retry, or return.
@@ -350,7 +359,7 @@ class Endpoint:
                 raise DatasetError(f"{self.display_url}: request or reply has invalid text encoding; check the endpoint and credentials")
             except ValueError:
                 raise DatasetError(f"{self.display_url}: invalid request; check the endpoint URL and credential environment variable")
-        raise DatasetError(
+        raise RetriesExhausted(
             f"{self.display_url}: gave up after {self.retries + 1} attempts; last error: {last}; "
             "check endpoint availability and the timeout/retries settings",
             context={"attempts": self.retries + 1},
@@ -392,8 +401,10 @@ class Endpoint:
         return samples
 
     # `n` continuations of one raw text prompt, as Samples. No chat template is
-    # applied; `sampling` follows complete_full's rule. Requires route="completions".
-    def sample(self, prompt, n, max_tokens, *, sampling=None, progress=None, request="request", _status=None):
+    # applied; `sampling` and `accept` follow complete_full's rules, `accept` taking
+    # the list of Samples. Requires route="completions".
+    def sample(self, prompt, n, max_tokens, *, sampling=None, progress=None, request="request", _status=None,
+               accept=None):
         try:
             self._require_route("completions")
             body = self._body(prompt=prompt, n=n, max_tokens=max_tokens)
@@ -402,7 +413,7 @@ class Endpoint:
                         if isinstance(progress, Progress) else nullcontext(progress))
             with activity as request_progress:
                 return self._send(body, lambda raw: self._extract_samples(raw, n), progress=request_progress,
-                                  request=request, _status=_status)
+                                  request=request, _status=_status, accept=accept)
         except Exception as error:
             # The same redaction boundary as complete_full.
             failures.redact(error, self._diagnostic)
@@ -410,15 +421,17 @@ class Endpoint:
             raise
 
     # sample() over many prompts with `concurrency` threads: one list of `n`
-    # Samples per prompt, in prompt order. Failure handling is complete_many_full's.
-    def sample_many(self, prompts, concurrency, n, max_tokens, *, sampling=None, progress=None, label="requests"):
+    # Samples per prompt, in prompt order, or None for a dropped request. `accept`
+    # is sample()'s reply check. Failure handling is complete_many_full's.
+    def sample_many(self, prompts, concurrency, n, max_tokens, *, sampling=None, progress=None, label="requests",
+                    accept=None):
         self._check_concurrency(concurrency)
 
         # One prompt's request, in the form that _many calls: the batch's activity,
         # request label, and status callback go through to sample().
         def one(prompt, activity, request, status):
             return self.sample(prompt, n, max_tokens, sampling=sampling, progress=activity, request=request,
-                               _status=status)
+                               _status=status, accept=accept)
 
         return self._many(list(prompts), concurrency, one, progress=progress, label=label)
 
@@ -429,11 +442,11 @@ class Endpoint:
             raise DatasetError("concurrency (--concurrency in dataset commands) must be an integer at least 1; use 1 "
                                "for sequential requests or a larger number for simultaneous requests")
 
-    # Assistant texts for many message lists, in request order. `accept` is
-    # complete_full's reply check, applied to every request.
+    # Assistant texts for many message lists, in request order; None for a dropped
+    # request. `accept` is complete_full's reply check, applied to every request.
     def complete_many(self, message_lists, concurrency, max_tokens=None, *, progress=None, label="requests",
                       accept=None):
-        return [r.content for r in self.complete_many_full(
+        return [None if r is None else r.content for r in self.complete_many_full(
             message_lists, concurrency, max_tokens, progress=progress, label=label, accept=accept)]
 
     # Runs complete_full() over many message lists with `concurrency` threads.
@@ -441,6 +454,7 @@ class Endpoint:
     # pool waits for running requests; queued requests are cancelled immediately.
     # on_complete(index, reply) runs serially in the collecting thread, once per
     # successful request; callback failures use the same batch cancellation path.
+    # A request that exhausts its retries is dropped: its position holds None.
     def complete_many_full(self, message_lists, concurrency, max_tokens=None, *, progress=None,
                            label="requests", require_stop=False, on_complete=None, accept=None):
         self._check_concurrency(concurrency)
@@ -456,6 +470,10 @@ class Endpoint:
 
     # The batch runner behind complete_many_full and sample_many. `one(item, activity,
     # request, status)` performs a single request and returns its result.
+    # Exhausted retries drop one request (SPEC 2.10): the batch notes it, leaves None
+    # at that position, and continues, so an overloaded endpoint costs items, not the
+    # batch. A caller that cannot accept a missing item checks for None itself. Every
+    # other error still stops the batch.
     def _many(self, items, concurrency, one, *, progress=None, label="requests", on_complete=None):
         source = self.display_url if self.model is None else f"{self.model} at {self.display_url}"
         with stage(progress, f"{label} from {source}",
@@ -490,6 +508,9 @@ class Endpoint:
                             replies[futures[future]] = future.result()
                             if on_complete is not None:
                                 on_complete(futures[future], replies[futures[future]])
+                        except RetriesExhausted as error:
+                            activity.note(f"{label}: request {futures[future] + 1} dropped: "
+                                          f"{self._diagnostic(error)}")
                         except DatasetError as error:
                             # Request order is source-row order for eval-build.
                             raise DatasetError(

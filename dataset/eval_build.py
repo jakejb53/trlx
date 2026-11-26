@@ -6,7 +6,8 @@ from dataset.progress import stage
 
 
 # Validate the entire source before requesting anything; publish only after every
-# reply passes validation. Completion logs may be out of order; saved rows may not.
+# received reply passes validation. Completion logs may be out of order; saved rows
+# may not. Returns the summaries in source order, without the rows of dropped requests.
 def build(rows, endpoint, max_tokens, concurrency, strip_reasoning_tags=False, *, summary_prompt, progress=None):
     if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
         raise DatasetError("--max-tokens must be a positive integer completion-token limit")
@@ -46,8 +47,16 @@ def build(rows, endpoint, max_tokens, concurrency, strip_reasoning_tags=False, *
             requests, concurrency, max_tokens, progress=progress,
             label="source row summaries", require_stop=True, on_complete=completed_summary,
         )
+        # A request the client dropped after its retries (SPEC 2.10) leaves None in
+        # both lists; that source row is omitted from the output and counted here.
+        dropped = sum(reply is None for reply in replies)
+        if dropped:
+            activity.note(f"{dropped} of {len(rows)} source rows dropped after retries; "
+                          "they are omitted from the output")
     if len(replies) != len(rows):
         raise DatasetError(f"expected {len(rows)} summaries, received {len(replies)}; output was not written")
-    if completed != len(rows):
-        raise DatasetError(f"expected {len(rows)} validated summaries, received {completed}; output was not written")
-    return output
+    # Every reply that arrived was validated by completed_summary; a mismatch is a bug.
+    if completed != len(rows) - dropped:
+        raise DatasetError(f"expected {len(rows) - dropped} validated summaries, received {completed}; "
+                           "output was not written")
+    return [row for row in output if row is not None]

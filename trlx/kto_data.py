@@ -4,14 +4,20 @@
 one inside the run directory, in stages that each publish a file when they
 finish:
 
-  kto-samples.jsonl    n completions per prompt from the /completions endpoint
-  kto-labelled.jsonl   the samples plus label, the rules that fired, the judge verdict, reply, and reasoning
+  kto-samples.jsonl    up to n completions per prompt from the /completions endpoint, as received
+  kto-labelled.jsonl   the samples, cut to the target length, plus label, the rules that fired, the judge
+                       verdict, reply, and reasoning
   kto-labelled.txt     the same rows rendered prompt beside completion, appended as each label is decided
   kto-train.jsonl      prompt/completion/label rows for training
   kto-eval.jsonl       the same for evaluation; no prompt is on both sides
 
 A completion is desirable only when no [rewards] rule scores it below zero and
 the judge answers Yes. Rule-flagged and blank completions are never judged.
+
+Every non-blank completion reaches the target length before it is kept and is
+then cut back to it, so the gates and the trainer see rows of about equal
+length and the label cannot follow length. A completion the endpoint client
+dropped after its retries is absent from every file.
 
 train.py owns the ordering around this (validation before, review after); the
 functions here read no run config and never start training.
@@ -27,6 +33,7 @@ import re
 from fractions import Fraction
 
 from dataset import prompts as prompt_files
+from dataset.cpt import CHARS_PER_TOKEN, estimate_tokens
 from dataset.endpoint import Endpoint
 from dataset.io import DatasetError, write_rows
 from dataset.progress import stage
@@ -40,6 +47,19 @@ EVAL = "kto-eval.jsonl"
 
 # A verdict is a standalone word, so "No" inside "Nothing" or "Know" does not count.
 _VERDICT = re.compile(r"\b(yes|no)\b", re.IGNORECASE)
+
+# The cut (SPEC 2.12). A sentence end is taken only within this share of the
+# limit before it, so no cut leaves a row shorter than 80% of the target.
+_CUT_WINDOW = 0.2
+# A sentence end: terminal punctuation and any closing quotes or brackets, then
+# either the end of the line or whitespace and the start of a new sentence. The
+# lookahead is why sampling must run past the target (config._generation).
+_SENTENCE_END = re.compile(r"""[.!?]["'”’)\]]*(?=(?P<line>[ \t]*\n)|[ \t]+[A-Z“"‘'(\[])""")
+# The run of letters, digits, and dots directly before a period.
+_WORD_BEFORE = re.compile(r"[A-Za-z0-9.]+$")
+# A period after one of these does not end a sentence when more text follows on the line.
+_ABBREVIATIONS = frozenset(
+    "Mr Mrs Ms Dr St Prof Sr Jr vs etc e.g i.e Mt Gen Col Capt Lt Rev No Vol Fig cf ca pp p".split())
 
 
 # Operator [dataset] settings that generation consumes; they describe a split
@@ -56,14 +76,18 @@ class Plan:
 class Summary:
     directory: pathlib.Path
     prompts: int
-    completions: int
-    cut: int            # finish_reason "length": ended by the token limit, not the model
+    completions: int    # accepted samples, blank ones included
+    sample_dropped: int  # sampling requests the client dropped after their retries
+    unsampled: int      # prompts left with no completion at all
+    cut_sentence: int   # completions cut at a sentence end
+    cut_word: int       # completions cut at a word boundary: no sentence end near the target
     blank: int
     rule_flagged: int
     rule_counts: dict   # rule spec -> completions it flagged
     judged: int
     judged_no: int
-    train: dict         # {"prompts", "desirable", "undesirable"}
+    judge_dropped: int  # judge requests dropped after retries; those completions have no label
+    train: dict       # {"prompts", "desirable", "undesirable"}
     eval: dict
 
     # The file a later run names with --dataset-train.
@@ -172,15 +196,120 @@ def load_prompts(ref, progress):
     return prompts
 
 
-# Stage 1: `n` completions per prompt, one row per completion in prompt order.
+# Stage 1: up to `n` completions per prompt, one row per completion in prompt
+# order. Each completion is its own request, so the client's retry count applies
+# to one completion: a failed request and a completion that stops before the
+# target use the same attempts, and exhausting them drops that completion alone.
+# A blank completion is accepted as it is, because it is kept as an undesirable
+# example. Returns (rows, places, dropped): `places` holds each row's
+# (prompt number, sample number) for display, `dropped` counts lost requests.
 def _sample(spec, prompts, progress):
     # kto-samples.jsonl is the record of every reply, so the client keeps no per-response files.
     endpoint = Endpoint(spec.sampler.url, spec.sampler.model, None, spec.sampler.timeout, spec.sampler.retries,
                         route="completions", save_responses=False)
-    replies = endpoint.sample_many(prompts, spec.sampler.concurrency, spec.n, spec.sampler.max_tokens,
-                                   sampling=spec.sampling or None, progress=progress, label="sampling completions")
-    return [{"prompt": prompt, "completion": sample.text, "finish_reason": sample.finish_reason}
-            for prompt, samples in zip(prompts, replies) for sample in samples]
+    requests = [(number, sample, prompt) for number, prompt in enumerate(prompts, 1)
+                for sample in range(1, spec.n + 1)]
+
+    # Reply check for the shared client; `samples` is the one-element reply.
+    def accept(samples):
+        text = samples[0].text
+        if not text.strip() or estimate_tokens(text) >= spec.target_tokens:
+            return None
+        return (f"completion stopped at {estimate_tokens(text)} estimated tokens, below "
+                f"--sample-target-tokens {spec.target_tokens}")
+
+    replies = endpoint.sample_many([prompt for _, _, prompt in requests], spec.sampler.concurrency, 1,
+                                   spec.sampler.max_tokens, sampling=spec.sampling or None, progress=progress,
+                                   label="sampling completions", accept=accept)
+    rows, places = [], []
+    for (number, sample, prompt), samples in zip(requests, replies):
+        if samples is None:
+            continue
+        rows.append({"prompt": prompt, "completion": samples[0].text, "finish_reason": samples[0].finish_reason})
+        places.append((number, sample))
+    return rows, places, len(requests) - len(rows)
+
+
+# The sentence ends of `text` at or before `limit`, as end offsets in order. A
+# period is not a sentence end after an ellipsis, an abbreviation, or an initial
+# when the line continues ("J.P. Morgan"), nor after a number that starts a line
+# ("4. The Model" is a list item; "in 1690." is a sentence).
+def _sentence_ends(text, limit):
+    ends = []
+    for match in _SENTENCE_END.finditer(text):
+        if match.end() > limit:
+            break
+        if text[match.start()] == ".":
+            word = _WORD_BEFORE.search(text, max(0, match.start() - 40), match.start())
+            word = word[0] if word else ""
+            last = word.rsplit(".", 1)[-1]
+            if match["line"] is None:
+                if text[match.start() - 1:match.start()] in (".", "…"):
+                    continue
+                if word in _ABBREVIATIONS or last in _ABBREVIATIONS or (len(last) == 1 and last.isalpha()):
+                    continue
+            if word.isdigit() and not text[:match.start() - len(word)].rpartition("\n")[2].strip():
+                continue
+        ends.append(match.end())
+    return ends
+
+
+# The double quotation still open at offset `cut`, within the paragraph that
+# holds it: (offset of its opening mark, whether it closes later in the
+# paragraph), or None. A closing mark with no opening mark is ignored, so one
+# stray mark does not put the rest of its paragraph inside a quotation. Single
+# quotes are not tracked: the closing one is also the apostrophe.
+def _open_quotation(text, cut):
+    start = text.rfind("\n", 0, cut) + 1
+    end = text.find("\n", cut)
+    rest = text[cut:len(text) if end < 0 else end]
+    curly, straight = [], None
+    for offset in range(start, cut):
+        character = text[offset]
+        if character == "“":
+            curly.append(offset)
+        elif character == "”" and curly:
+            curly.pop()
+        elif character == '"':
+            straight = offset if straight is None else None
+    found = []
+    if curly:
+        found.append((curly[0], "”" in rest))
+    if straight is not None:
+        found.append((straight, '"' in rest))
+    return min(found) if found else None
+
+
+# Cuts one non-blank completion to at most `target_tokens` estimated tokens and
+# returns (text, kind), kind "whole", "sentence", or "word". In order of preference:
+#   the last sentence end in the window that is outside a quotation;
+#   the last sentence end in the window, when the quotation never closes or
+#   opened before the window;
+#   the last word boundary, when the window holds no sentence end.
+# The window is the final _CUT_WINDOW share before the limit, so every cut row
+# keeps at least 80% of the target. Text within the limit is returned whole.
+def cut_completion(text, target_tokens):
+    limit = int(target_tokens * CHARS_PER_TOKEN)
+    if len(text) <= limit:
+        return text, "whole"
+    floor = limit - int(limit * _CUT_WINDOW)
+    ends = [end for end in _sentence_ends(text, limit) if end >= floor]
+    if ends:
+        cut = ends[-1]
+        quotation = _open_quotation(text, cut)
+        if quotation is not None and quotation[1]:
+            # Leave the whole quotation out rather than end the row inside it.
+            before = [end for end in ends if end <= quotation[0]]
+            if before:
+                cut = before[-1]
+        return text[:cut], "sentence"
+    # A run-on sentence: end on a whole word. Text with no whitespace in the
+    # window is not prose, and is cut at the limit so the row is not short.
+    cut = limit
+    if not text[limit].isspace():
+        spaces = [offset for offset in range(floor, limit) if text[offset].isspace()]
+        cut = spaces[-1] if spaces else limit
+    return text[:cut].rstrip(), "word"
 
 
 # Resolves the rule gate's entries to callables before any request is sent, so
@@ -256,13 +385,15 @@ def fired_rules(rules, functions, rows, spans=None):
 
 
 # Stage 2b: one judge request per rule-clean, non-blank completion. Returns
-# {row index: Reply}; rows absent from it were not judged. Every returned
-# reply holds a verdict, because _accept rejected those without one.
+# ({row index: Reply}, dropped row indices). Every returned reply holds a
+# verdict, because _accept rejected those without one. A dropped row is one
+# whose request the client gave up on (SPEC 2.10): it has no verdict, so it
+# must leave the data rather than be read as "not judged", which means undesirable.
 # `on_reply(row index, Reply)` runs once per accepted reply, as replies arrive.
 def _judge(spec, rows, fired, progress, on_reply=None):
     indices = [index for index, row in enumerate(rows) if not fired[index] and row["completion"].strip()]
     if not indices:
-        return {}
+        return {}, set()
     # kto-labelled.jsonl keeps each reply in judge_reply, so the client keeps no per-response files.
     endpoint = Endpoint(spec.judge.url, spec.judge.model, None, spec.judge.timeout, spec.judge.retries,
                         save_responses=False)
@@ -272,7 +403,8 @@ def _judge(spec, rows, fired, progress, on_reply=None):
     on_complete = None if on_reply is None else lambda position, reply: on_reply(indices[position], reply)
     replies = endpoint.complete_many_full(messages, spec.judge.concurrency, spec.judge.max_tokens, progress=progress,
                                           label="judging completions", accept=_accept, on_complete=on_complete)
-    return dict(zip(indices, replies))
+    judged = {index: reply for index, reply in zip(indices, replies) if reply is not None}
+    return judged, set(indices) - set(judged)
 
 
 # The label rule: desirable only when no rule fired and the judge answered Yes.
@@ -289,9 +421,11 @@ def label_row(row, fired, reply):
             "judge_reasoning": None if reply is None else reply.reasoning}
 
 
-# label_row over every row. `replies` is _judge's result.
-def label_rows(rows, fired, replies):
-    return [label_row(row, fired[index], replies.get(index)) for index, row in enumerate(rows)]
+# label_row over every row except those in `omit`. `replies` and `omit` are
+# _judge's results: an omitted row was sent to the judge and got no verdict.
+def label_rows(rows, fired, replies, omit=()):
+    return [label_row(row, fired[index], replies.get(index)) for index, row in enumerate(rows)
+            if index not in omit]
 
 
 # How many of `count` distinct prompts evaluate: ceil(count * eval_fraction).
@@ -361,11 +495,28 @@ def _write(path, rows, no_staging, progress):
 def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, progress=None):
     directory = pathlib.Path(directory)
     try:
-        rows = _sample(spec, prompts, progress)
+        samples, places, sample_dropped = _sample(spec, prompts, progress)
     except DatasetError as error:
         # No stage is complete, so the error names no files.
         raise TrlxError(str(error)) from error
-    _write(directory / SAMPLES, rows, no_staging, progress)
+    # The client drops single requests and continues (SPEC 2.10); with nothing left
+    # there is no data to build, and the later stages would fail for unrelated reasons.
+    if not samples:
+        raise TrlxError(f"sampling produced no completions: all {sample_dropped} requests to "
+                        f"{spec.sampler.url} were dropped after {spec.sampler.retries + 1} attempts each; the "
+                        "notices above give each request's last error. Check the endpoint, or raise "
+                        "--sample-retries, or lower --sample-target-tokens if completions stop before it.")
+    # The samples file keeps the text as received; every later file holds the cut text.
+    _write(directory / SAMPLES, samples, no_staging, progress)
+    # The cut comes before both gates, so the rules, the judge, and the trainer see
+    # the same text, and a defect in the discarded excess cannot decide a label.
+    rows, cuts = [], {"whole": 0, "sentence": 0, "word": 0}
+    for sample in samples:
+        text, kind = sample["completion"], "whole"
+        if text.strip():
+            text, kind = cut_completion(text, spec.target_tokens)
+        cuts[kind] += 1
+        rows.append({**sample, "completion": text})
     rendered_path = directory / RENDERED
     spans = [[] for _ in rows]
     try:
@@ -380,9 +531,9 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
 
             # Appends the block of row `index`; `reply` is its judge Reply, None when not judged.
             def show(index, reply=None):
-                # Rows are in prompt-file order with spec.n samples per prompt (_sample).
+                # A prompt can hold fewer than spec.n rows, so the numbers come from _sample.
                 heading = (f"Completion {index + 1} of {len(rows)} "
-                           f"(prompt {index // spec.n + 1}, sample {index % spec.n + 1})")
+                           f"(prompt {places[index][0]}, sample {places[index][1]})")
                 try:
                     rendered.write(completions.render_labelled(
                         heading, label_row(rows[index], fired[index], reply), spans[index]))
@@ -394,22 +545,26 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
             for index, row in enumerate(rows):
                 if fired[index] or not row["completion"].strip():
                     show(index)
-            replies = _judge(spec, rows, fired, progress, show)
+            replies, judge_dropped = _judge(spec, rows, fired, progress, show)
     except DatasetError as error:
         raise TrlxError(f"{error}; the sampled completions remain in {directory / SAMPLES}") from error
-    labelled = label_rows(rows, fired, replies)
+    labelled = label_rows(rows, fired, replies, judge_dropped)
     _write(directory / LABELLED, labelled, no_staging, progress)
     train, evaluation = split_by_prompt(labelled, plan.eval_fraction, plan.shuffle_eval_data, seed)
     summary = Summary(
         directory=directory,
         prompts=len(set(prompts)),
         completions=len(rows),
-        cut=sum(row["finish_reason"] == "length" for row in rows),
+        sample_dropped=sample_dropped,
+        unsampled=len(set(prompts) - {row["prompt"] for row in rows}),
+        cut_sentence=cuts["sentence"],
+        cut_word=cuts["word"],
         blank=sum(not row["completion"].strip() for row in rows),
         rule_flagged=sum(map(bool, fired)),
         rule_counts={entry.spec: sum(entry.spec in names for names in fired) for entry in spec.rules},
         judged=len(replies),
         judged_no=sum(row["judge"] == "No" for row in labelled),
+        judge_dropped=len(judge_dropped),
         train=_counts(train),
         eval=_counts(evaluation),
     )
@@ -432,12 +587,16 @@ def render_summary(summary, weights, retained=None):
     lines = [
         "Generated data:",
         "",
-        f"  {summary.completions:,} completions for {summary.prompts:,} prompts; "
-        f"{summary.cut:,} cut by the sampling token limit; {summary.blank:,} blank",
+        f"  {summary.completions:,} completions for {summary.prompts:,} prompts; {summary.blank:,} blank; "
+        f"{summary.sample_dropped:,} dropped after sampling retries; "
+        f"{summary.unsampled:,} prompts without a completion",
+        f"  cut to the target length: {summary.cut_sentence:,} at a sentence end, "
+        f"{summary.cut_word:,} at a word boundary",
         f"  rule gate: {summary.rule_flagged:,} flagged",
     ]
     lines.extend(f"    {count:,}  {spec}" for spec, count in summary.rule_counts.items())
-    lines.append(f"  judge: {summary.judged:,} judged, {summary.judged_no:,} answered No")
+    lines.append(f"  judge: {summary.judged:,} judged, {summary.judged_no:,} answered No; "
+                 f"{summary.judge_dropped:,} dropped after judge retries and left out")
     for name, side in (("training", summary.train), ("evaluation", summary.eval)):
         lines.append(f"  {name}: {side['prompts']:,} prompts; {side['desirable']:,} desirable, "
                      f"{side['undesirable']:,} undesirable completions")

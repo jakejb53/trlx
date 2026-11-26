@@ -154,14 +154,14 @@ class LlmJudgeTest(unittest.TestCase):
         self.assertEqual(self.server.requests[0]["messages"][0],
                          {"role": "system", "content": "Return a numeric factual-accuracy score."})
 
-    # A reply without a number is retried, never scored; exhaustion is fatal with its text.
-    def test_reply_without_number_retried_then_fatal(self):
+    # A reply without a number is retried, never scored; exhaustion drops the request
+    # and leaves the completion unscored (SPEC 2.8).
+    def test_reply_without_number_retried_then_unscored(self):
         with patch("dataset.endpoint.time.sleep"):
             scores = self._judge(1)(["flaky"], prompts=["p"])
             self.assertEqual(scores, [float(len("Prompt:\np\n\nResponse:\nflaky"))])
             self.assertEqual(len(self.server.requests), 2)
-            with self.assertRaisesRegex(TrlxError, "judge reply has no number: 'no score here'"):
-                self._judge(1)(["silent"], prompts=["p"])
+            self.assertEqual(self._judge(1)(["silent"], prompts=["p"]), [None])
         self.assertEqual(len(self.server.requests), 4)
 
     # Legacy inline rubrics and absent files fail when constructing the reward.
@@ -253,19 +253,18 @@ class JudgeProgressTest(unittest.TestCase):
                 self.assertTrue(any("judge requests" in line and "2/2 requests; finished" in line for line in lines))
                 self.assertTrue(all(line.startswith(f"trlx {method} rank 0:") for line in lines))
 
-    # Exhausted judge retries remain contextual training errors and never claim success.
-    def test_failed_judge_reports_before_propagating_training_error(self):
+    # Exhausted judge retries drop the request: the completion is unscored and the drop is reported.
+    def test_dropped_judge_request_is_reported_and_unscored(self):
         lines = []
         args = {"url": "https://judge.invalid/v1", "model": "judge", "rubric_file": "judge.prompt",
                 "timeout": 5, "retries": 0, "concurrency": 1}
         with Progress("trlx grpo rank 0", emit=lines.append) as progress:
             judge = rewards.resolve([RewardEntry("llm_judge", args, prompt_text="score")], progress=progress)[0]
-            with patch("dataset.endpoint.urllib.request.urlopen", side_effect=TimeoutError()), \
-                 self.assertRaisesRegex(TrlxError, r"\[rewards\].funcs\[0\].*gave up after 1 attempts"):
-                judge(["answer"])
-        self.assertTrue(any("stopping batch:" in line and "timed out" in line for line in lines))
-        self.assertTrue(any("judge requests" in line and "0/1 requests; failed" in line for line in lines))
-        self.assertFalse(any("1/1 requests; finished" in line for line in lines))
+            with patch("dataset.endpoint.urllib.request.urlopen", side_effect=TimeoutError()):
+                self.assertEqual(judge(["answer"]), [None])
+        self.assertTrue(any("request 1 dropped:" in line and "gave up after 1 attempts" in line
+                            and "timed out" in line for line in lines))
+        self.assertFalse(any("stopping batch:" in line for line in lines))
 
     # Optional instrumentation must not make direct library reward use print progress.
     def test_judge_without_reporter_preserves_silent_library_use(self):

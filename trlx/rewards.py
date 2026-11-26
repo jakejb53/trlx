@@ -230,8 +230,8 @@ def length_window(where, args):
 # Scores from an OpenAI-compatible endpoint. The rubric is the system
 # message; the user message carries the prompt and the completion. The first
 # number in the reply is the score. A reply with no number is rejected by the
-# endpoint client and retried; exhausted retries fail the batch with the reply
-# text (SPEC 2.8). No substitute score is used.
+# endpoint client and retried; when its retries are exhausted the request is
+# dropped and the completion is unscored (None) (SPEC 2.8). No substitute score is used.
 def llm_judge(where, args, *, progress=None, rubric_text=None):
     if "rubric" in args:
         raise TrlxError(f"{where}: rubric was removed; save it in a .prompt file and set rubric_file")
@@ -286,8 +286,9 @@ def llm_judge(where, args, *, progress=None, rubric_text=None):
                                              label=f"{where} judge requests", accept=_judge_number)
         except DatasetError as e:
             raise TrlxError(f"{where}: {e}")
-        # Every reply passed _judge_number, so each holds a number.
-        return [float(_NUMBER.search(reply).group()) for reply in replies]
+        # Every reply that arrived passed _judge_number, so it holds a number. None is a
+        # request the client dropped after its retries: that completion is unscored.
+        return [None if reply is None else float(_NUMBER.search(reply).group()) for reply in replies]
 
     reward.__name__ = "llm_judge"
     return reward
