@@ -36,11 +36,17 @@ def _is_number(value):
 # Each method's (training, evaluation) headline pair, each as (metric key, recap
 # label): line displays always show it with Baseline Δ, and evaluation reports
 # chart it. RL losses are mostly beta × KL and rise as the policy moves, so grpo
-# and rloo report reward instead. Kept here, not on trainers.Method, because
-# `trlx show` must not import trl.
+# and rloo report reward instead. The kto loss is a sigmoid of beta × log-ratio:
+# near the reference it stays at half the class weights, so it shows the class
+# mix, not learning; kto reports the reward margin (chosen minus rejected implied
+# reward) instead. That margin is implied by the policy on labelled rows, not a
+# measured reward, hence its own label. Kept here, not on trainers.Method,
+# because `trlx show` must not import trl.
 _LOSS_HEADLINE = (("loss", "Training loss"), ("eval_loss", "Evaluation loss"))
 _REWARD_HEADLINE = (("reward", "Training reward"), ("eval_reward", "Evaluation reward"))
-_HEADLINES = {"grpo": _REWARD_HEADLINE, "rloo": _REWARD_HEADLINE}
+_MARGIN_HEADLINE = (("rewards/margins", "Training reward margin"),
+                    ("eval_rewards/margins", "Evaluation reward margin"))
+_HEADLINES = {"grpo": _REWARD_HEADLINE, "rloo": _REWARD_HEADLINE, "kto": _MARGIN_HEADLINE}
 
 
 def headline(method):

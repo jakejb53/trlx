@@ -255,7 +255,8 @@ use labelled column groups without dropping values. Final trainer statistics app
 as named summary values. Output is plain text and safe to pipe.
 Change columns are named `Change`; no repeated legend sentence accompanies the headers.
 Line displays always include the method's headline pair — `train_loss` (the trainer's `loss`) and the latest
-measured `eval_loss`, or `reward` and `eval_reward` for `grpo` and `rloo` — with `eval_step` identifying the
+measured `eval_loss`, `reward` and `eval_reward` for `grpo` and `rloo`, or `rewards/margins` and
+`eval_rewards/margins` for `kto` — with `eval_step` identifying the
 evaluation measurement, and `learning_rate`. The pair's evaluation value remains blank until measured
 and is retained across subsequent training rows, resume, and `show`. The learning rate appears on training
 rows only, at six fixed decimals, without a change column; `(w)` leads a rate applied inside the scheduler's

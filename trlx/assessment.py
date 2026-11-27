@@ -147,7 +147,7 @@ def run_metrics_report(method, records, *, completed_steps, planned_steps, range
     if quality and quality[-1]["quality"].get("status") != "complete":
         notices.append(f"Independent quality check at step {quality[-1]['step']} was incomplete or failed.")
     curves = {}
-    # The charts follow the method's headline pair (loss, or reward for grpo and rloo).
+    # The charts follow the method's headline pair (loss, reward for grpo and rloo, reward margin for kto).
     (train_key, train_label), (eval_key, eval_label) = ranges_mod.headline(method)
     for name, key, evaluation in (("training", train_key, False), ("evaluation", eval_key, True)):
         # A non-finite observation is a gap, not permission to connect across a failed measurement.

@@ -123,7 +123,7 @@ class MetricsScenarios(unittest.TestCase):
             self.assertTrue(names.isdisjoint({"quality/rows", "quality/tokens", "quality/metric_rows/accuracy"}))
 
     # Different objectives retain the same factual reporting contract without inferred diagnoses.
-    # Each method's evaluation curve is its headline metric: loss, or reward for grpo and rloo.
+    # Each method's evaluation curve is its headline metric: loss, reward for grpo and rloo, reward margin for kto.
     def test_all_methods_report_headline_without_objective_diagnoses(self):
         for method in ("sft", "dpo", "kto", "reward", "grpo", "rloo", "distillation"):
             with self.subTest(method=method):
