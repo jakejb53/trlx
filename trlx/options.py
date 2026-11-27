@@ -703,6 +703,23 @@ def _add_generation_options(parser):
         _option(group, flag, key, hint, description)
 
 
+# `argv` without the options that only drive data generation (SPEC 2.12): the
+# [sampling] and [judge] flags, the rule-gate reward family, and the split
+# settings generation consumes. A parser holding only those options takes them
+# with their values, whatever their arity or spelling (--flag=value, --no-flag),
+# and returns every other token untouched and in order. The option tables above
+# are the only list of generation flags.
+def without_generation_options(argv, method_name):
+    from trlx import trainers
+
+    parser = argparse.ArgumentParser(add_help=False)
+    _add_generation_options(parser)
+    _add_reward_options(parser, trainers.get(method_name))
+    _option(parser, "--eval-fraction", "dataset.eval_fraction", float, "")
+    _option(parser, "--shuffle-eval-data", "dataset.shuffle_eval_data", bool, "")
+    return parser.parse_known_args(argv)[1]
+
+
 # These controls are shared by the launch parser and its pre-launch review.
 def add_run_settings(parser, training):
     _option(parser, "--gpus", "run.gpus", str, "Visible device indices, e.g. 0,1, or all.")

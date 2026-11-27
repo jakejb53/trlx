@@ -163,45 +163,93 @@ def _supervise_generated(args, document, source, physical, strategy_flag):
             seed = planned.args.data_seed if planned.args.data_seed is not None else planned.args.seed
             summary = kto_data.build(planned.generation, plan, run_dir, seed, functions, prompts,
                                      no_staging=no_staging, progress=progress)
-            final = kto_data.training_document(document, summary.train_path, summary.eval_path)
-            weights = kto_data.apply_weights(final, summary)
-            # As _create_run_dir: the snapshot's output_dir is the run, not the operator's parent.
-            final["output_dir"] = str(run_dir)
-            cfg = config_mod.from_document(final, args.command, path=source)
-            truncated = []
-            assessment_report = _assess(cfg, len(physical), truncated=truncated, progress=progress)
-            # The weights must balance the rows that train. Preparation can remove rows
-            # (--exclude-truncated-rows, a prompt at or over max_length), so when the
-            # assessment's retained label counts differ from the file's, derive again
-            # from them and assess once more: the report then describes the weights used.
-            # Operator weights, an empty class, or scan errors leave the first weights.
-            profile = assessment_report["profile"]["train"]
-            retained = profile.get("label_counts")
-            file_counts = {label: summary.train[label] for label in ("desirable", "undesirable")}
-            if weights is not None and retained and not profile.get("errors") and all(retained.values()) \
-                    and retained != file_counts:
-                weights = kto_data.derive_weights(retained["desirable"], retained["undesirable"])
-                final["desirable_weight"], final["undesirable_weight"] = weights
-                cfg = config_mod.from_document(final, args.command, path=source)
-                truncated = []
-                assessment_report = _assess(cfg, len(physical), truncated=truncated, progress=progress)
-            else:
-                retained = None
-            if not review.confirm(cfg, progress=progress, assessment=assessment_report, truncated=truncated,
-                                  preface=kto_data.render_summary(summary, weights, retained)):
-                # The reporter must not write while this message is printed (as review.confirm).
-                with progress.suspended() if progress is not None else contextlib.nullcontext():
-                    print(f"generated data kept in {run_dir}; train on it with --dataset-train {summary.train_path} "
-                          f"--dataset-eval {summary.eval_path}", file=sys.stderr, flush=True)
-                if progress is not None:
-                    progress.finish("cancelled")
-                return 0
-            preflight.check_config(cfg, source, strategy, progress=progress)
-            startup = f"strategy: {strategy} ({why}); GPUs {','.join(physical)}"
-            return _run_job(args, cfg, run_dir, physical, strategy, startup, assessment_report=assessment_report)
+            # From here the data files exist, so every stop names the command that trains on them.
+            resume = {"weights": None}
+            try:
+                code = _train_on_generated(args, document, source, physical, strategy, why, run_dir, summary,
+                                           resume, progress)
+            except KeyboardInterrupt:
+                _print_resume(progress, _resume_command(args, summary, resume["weights"]))
+                raise
+            except Exception as error:
+                # A note is part of the failure report, which is printed after this function unwinds.
+                error.add_note(_resume_command(args, summary, resume["weights"]))
+                raise
+            if code:
+                _print_resume(progress, _resume_command(args, summary, resume["weights"]))
+            return code
         except OSError as e:
             raise TrlxError(f"{e.filename or run_dir}: training supervisor I/O failed: {e}; "
                             "check available space and permissions") from e
+
+
+# The part of a generated-data run that follows publication of its data files:
+# assessment, review, and training. `resume["weights"]` receives the class weights
+# as soon as they are derived (None while unknown or when the operator set them),
+# so the caller can name them in the resume command after any stop.
+def _train_on_generated(args, document, source, physical, strategy, why, run_dir, summary, resume, progress):
+    final = kto_data.training_document(document, summary.train_path, summary.eval_path)
+    weights = kto_data.apply_weights(final, summary)
+    resume["weights"] = weights
+    # As _create_run_dir: the snapshot's output_dir is the run, not the operator's parent.
+    final["output_dir"] = str(run_dir)
+    cfg = config_mod.from_document(final, args.command, path=source)
+    truncated = []
+    assessment_report = _assess(cfg, len(physical), truncated=truncated, progress=progress)
+    # The weights must balance the rows that train. Preparation can remove rows
+    # (--exclude-truncated-rows, a prompt at or over max_length), so when the
+    # assessment's retained label counts differ from the file's, derive again
+    # from them and assess once more: the report then describes the weights used.
+    # Operator weights, an empty class, or scan errors leave the first weights.
+    profile = assessment_report["profile"]["train"]
+    retained = profile.get("label_counts")
+    file_counts = {label: summary.train[label] for label in ("desirable", "undesirable")}
+    if weights is not None and retained and not profile.get("errors") and all(retained.values()) \
+            and retained != file_counts:
+        weights = kto_data.derive_weights(retained["desirable"], retained["undesirable"])
+        final["desirable_weight"], final["undesirable_weight"] = weights
+        resume["weights"] = weights
+        cfg = config_mod.from_document(final, args.command, path=source)
+        truncated = []
+        assessment_report = _assess(cfg, len(physical), truncated=truncated, progress=progress)
+    else:
+        retained = None
+    if not review.confirm(cfg, progress=progress, assessment=assessment_report, truncated=truncated,
+                          preface=kto_data.render_summary(summary, weights, retained)):
+        _print_resume(progress, _resume_command(args, summary, resume["weights"]))
+        if progress is not None:
+            progress.finish("cancelled")
+        return 0
+    preflight.check_config(cfg, source, strategy, progress=progress)
+    startup = f"strategy: {strategy} ({why}); GPUs {','.join(physical)}"
+    return _run_job(args, cfg, run_dir, physical, strategy, startup, assessment_report=assessment_report)
+
+
+# The command that trains on a stopped run's generated files (SPEC 2.12): the
+# original command line with its generation options replaced by the two files.
+# Every other option is repeated as given, including one that caused the stop;
+# the operator corrects it. Derived weights are named because a run on named
+# files does not derive them; operator-set weights are already in the options
+# or the config. Shell-quoted, so the line can be pasted.
+def _resume_command(args, summary, weights):
+    import shlex
+
+    from trlx import options
+
+    command = ["trlx", args.command, "--dataset-train", str(summary.train_path),
+               "--dataset-eval", str(summary.eval_path)]
+    if weights is not None:
+        command += ["--desirable-weight", repr(weights[0]), "--undesirable-weight", repr(weights[1])]
+    # argv[0] is the method name, already in `command`.
+    command += options.without_generation_options(args.argv[1:], args.command)
+    return f"generated data kept in {summary.directory}; resume with:\n{shlex.join(command)}"
+
+
+# Prints the resume command as the last output of a run that ends without a failure report.
+def _print_resume(progress, text):
+    # The reporter must not write while this message is printed (as review.confirm).
+    with progress.suspended() if progress is not None else contextlib.nullcontext():
+        print(text, file=sys.stderr, flush=True)
 
 
 # The discard hook skips an update by clearing parameter gradients. DeepSpeed

@@ -479,6 +479,8 @@ def main(argv=None):
                 connection({"kind": "cancellation_ready", "message": "worker cancellation handler ready"})
             with stage(progress, "loading command options"):
                 args = parse_args(argv)
+            # The command line as given, for a command that prints a variant of itself (SPEC 2.12 resume).
+            args.argv = argv
             rank = getattr(args, "_rank", None)
             progress.command = f"trlx {args.command}" + (f" rank {rank}" if rank is not None else "")
             if rank is not None:

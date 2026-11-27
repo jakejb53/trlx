@@ -510,6 +510,11 @@ The snapshot records `split = false`, both files as
 `dataset_train` and `dataset_eval`, and the weights used; resume reuses them and never
 regenerates. Cancelling at the review keeps the run directory.
 
+A generated run that stops after its data files exist, by cancellation at the review, by an
+error, or by interruption, names the command that trains on them: the original command line
+with its generation options replaced by `--dataset-train`, `--dataset-eval`, and the derived
+weights. Other options are repeated as given.
+
 ## 3. dataset
 
 Dataset transforms read inputs and write output files; `split` writes two and `stats` only reports.
