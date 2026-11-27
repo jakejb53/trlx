@@ -89,12 +89,15 @@ LONG_WORDS = Check(_ranges(re.compile(r"[^\W\d_]{31,}")))
 #   after a closing quote that follows a non-space, so year forms (" ’69", "'90s") are left alone
 #   directly after a word of three or more letters, and before a full stop ("roof3.")
 #   up to three digits ending a line, after a closing quote or bracket and a space
+# A bracketed reference or page number ("[6]", "[307]", "[Page 247]") is a defect
+# anywhere, brackets included. A bracketed year ("[1945]") matches too.
 # Decimals ("3.10") and short codes ("MP3.") do not match.
 FOOTNOTE_NUMBERS = Check(_ranges(
     re.compile(r"(?<=[A-Za-z)\]”\"’'])[.,!?;:](?P<defect>\d{1,3}\.?)(?![\dA-Za-z])"),
     re.compile(r"(?<=\S)[”\"’'](?P<defect>\d{1,3}\.?)(?![\dA-Za-z])"),
     re.compile(r"[A-Za-z]{3,}(?P<defect>\d{1,3}\.)"),
-    re.compile(r"(?<=[)\]”\"’'])(?P<defect>[ \t]\d{1,3})[ \t]*$", re.M)), lambda text: "")
+    re.compile(r"(?<=[)\]”\"’'])(?P<defect>[ \t]\d{1,3})[ \t]*$", re.M),
+    re.compile(r"\[(?:Page[ \t]+)?\d{1,4}\]")), lambda text: "")
 
 # Straight and curly quotation marks side by side.
 MIXED_QUOTES = Check(_ranges(re.compile(r"['\"][“”‘’]|[“”‘’]['\"]")))
