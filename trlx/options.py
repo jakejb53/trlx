@@ -673,15 +673,15 @@ def _add_generation_options(parser):
          "Served model name; sent only when set, otherwise the endpoint answers with the model it serves."),
         ("--n-samples-per-prompt", "sampling.n", int, "Completions requested per prompt; positive."),
         ("--sample-max-tokens", "sampling.max_tokens", int,
-         "Token limit of each sampled completion; positive and above --sample-target-tokens, for example twice it."),
-        ("--sample-target-tokens", "sampling.target_tokens", int,
-         "Longest completion kept, in estimated tokens (characters / 3.5); positive. A completion that stops "
-         "before it is retried; one that reaches it is cut back to it at a sentence end."),
+         "Token limit of each sampled completion; positive and above --sample-min-tokens, for example twice it."),
+        ("--sample-min-tokens", "sampling.min_tokens", int,
+         "Minimum length of each sampled completion, in estimated tokens (characters / 3.5); positive. "
+         "A completion that stops before it is retried; one that reaches it is cut back to it at a sentence end."),
         ("--sample-concurrency", "sampling.concurrency", int,
          "Sampling requests in flight at once, one completion per request; positive."),
         ("--sample-timeout", "sampling.timeout", float, "Seconds allowed per sampling request; positive."),
         ("--sample-retries", "sampling.retries", int,
-         "Extra attempts per completion, for a failed request or a completion that stops before the target; "
+         "Extra attempts per completion, for a failed request or a completion that stops before the minimum; "
          "0 or more. A completion still missing afterwards is dropped."),
         ("--sample-temperature", "sampling.temperature", float,
          "Sampling temperature; sent only when set, otherwise the server's default applies."),

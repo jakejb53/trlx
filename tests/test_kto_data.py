@@ -24,7 +24,7 @@ def document(root, **changes):
         "dataset": {"split": False, "dataset_train": "kto-train.jsonl", "dataset_eval": "kto-eval.jsonl"},
         "ranges": {"loss": [0, 5]},
         "sampling": {"prompts": "prompts.jsonl", "endpoint": "http://sampler/v1", "model": "policy", "n": 2,
-                     "max_tokens": 8, "target_tokens": 4, "concurrency": 1, "timeout": 5, "retries": 0},
+                     "max_tokens": 8, "min_tokens": 4, "concurrency": 1, "timeout": 5, "retries": 0},
         "judge": {"endpoint": "http://judge/v1", "model": "judge", "prompt": str(root / "judge.prompt"),
                   "max_tokens": 8, "concurrency": 1, "timeout": 5, "retries": 0},
     }

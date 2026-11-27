@@ -5,7 +5,7 @@ one inside the run directory, in stages that each publish a file when they
 finish:
 
   kto-samples.jsonl    up to n completions per prompt from the /completions endpoint, as received
-  kto-labelled.jsonl   the samples, cut to the target length, plus label, the rules that fired, the judge
+  kto-labelled.jsonl   the samples, cut to the minimum length, plus label, the rules that fired, the judge
                        verdict, reply, and reasoning
   kto-labelled.txt     the same rows rendered prompt beside completion, appended as each label is decided
   kto-train.jsonl      prompt/completion/label rows for training
@@ -14,7 +14,7 @@ finish:
 A completion is desirable only when no [rewards] rule scores it below zero and
 the judge answers Yes. Rule-flagged and blank completions are never judged.
 
-Every non-blank completion reaches the target length before it is kept and is
+Every non-blank completion reaches the minimum length before it is kept and is
 then cut back to it, so the gates and the trainer see rows of about equal
 length and the label cannot follow length. A completion the endpoint client
 dropped after its retries is absent from every file.
@@ -49,11 +49,11 @@ EVAL = "kto-eval.jsonl"
 _VERDICT = re.compile(r"\b(yes|no)\b", re.IGNORECASE)
 
 # The cut (SPEC 2.12). A sentence end is taken only within this share of the
-# limit before it, so no cut leaves a row shorter than 80% of the target.
+# limit before it, so no cut leaves a row shorter than 80% of the minimum.
 _CUT_WINDOW = 0.2
 # A sentence end: terminal punctuation and any closing quotes or brackets, then
 # either the end of the line or whitespace and the start of a new sentence. The
-# lookahead is why sampling must run past the target (config._generation).
+# lookahead is why sampling must run past the minimum (config._generation).
 _SENTENCE_END = re.compile(r"""[.!?]["'”’)\]]*(?=(?P<line>[ \t]*\n)|[ \t]+[A-Z“"‘'(\[])""")
 # The run of letters, digits, and dots directly before a period.
 _WORD_BEFORE = re.compile(r"[A-Za-z0-9.]+$")
@@ -80,7 +80,7 @@ class Summary:
     sample_dropped: int  # sampling requests the client dropped after their retries
     unsampled: int      # prompts left with no completion at all
     cut_sentence: int   # completions cut at a sentence end
-    cut_word: int       # completions cut at a word boundary: no sentence end near the target
+    cut_word: int       # completions cut at a word boundary: no sentence end near the limit
     blank: int
     rule_flagged: int
     rule_counts: dict   # rule spec -> completions it flagged
@@ -199,7 +199,7 @@ def load_prompts(ref, progress):
 # Stage 1: up to `n` completions per prompt, one row per completion in prompt
 # order. Each completion is its own request, so the client's retry count applies
 # to one completion: a failed request and a completion that stops before the
-# target use the same attempts, and exhausting them drops that completion alone.
+# minimum use the same attempts, and exhausting them drops that completion alone.
 # A blank completion is accepted as it is, because it is kept as an undesirable
 # example. Returns (rows, places, dropped): `places` holds each row's
 # (prompt number, sample number) for display, `dropped` counts lost requests.
@@ -213,10 +213,10 @@ def _sample(spec, prompts, progress):
     # Reply check for the shared client; `samples` is the one-element reply.
     def accept(samples):
         text = samples[0].text
-        if not text.strip() or estimate_tokens(text) >= spec.target_tokens:
+        if not text.strip() or estimate_tokens(text) >= spec.min_tokens:
             return None
         return (f"completion stopped at {estimate_tokens(text)} estimated tokens, below "
-                f"--sample-target-tokens {spec.target_tokens}")
+                f"--sample-min-tokens {spec.min_tokens}")
 
     replies = endpoint.sample_many([prompt for _, _, prompt in requests], spec.sampler.concurrency, 1,
                                    spec.sampler.max_tokens, sampling=spec.sampling or None, progress=progress,
@@ -280,16 +280,16 @@ def _open_quotation(text, cut):
     return min(found) if found else None
 
 
-# Cuts one non-blank completion to at most `target_tokens` estimated tokens and
+# Cuts one non-blank completion to at most `min_tokens` estimated tokens and
 # returns (text, kind), kind "whole", "sentence", or "word". In order of preference:
 #   the last sentence end in the window that is outside a quotation;
 #   the last sentence end in the window, when the quotation never closes or
 #   opened before the window;
 #   the last word boundary, when the window holds no sentence end.
 # The window is the final _CUT_WINDOW share before the limit, so every cut row
-# keeps at least 80% of the target. Text within the limit is returned whole.
-def cut_completion(text, target_tokens):
-    limit = int(target_tokens * CHARS_PER_TOKEN)
+# keeps at least 80% of the minimum. Text within the limit is returned whole.
+def cut_completion(text, min_tokens):
+    limit = int(min_tokens * CHARS_PER_TOKEN)
     if len(text) <= limit:
         return text, "whole"
     floor = limit - int(limit * _CUT_WINDOW)
@@ -505,7 +505,7 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
         raise TrlxError(f"sampling produced no completions: all {sample_dropped} requests to "
                         f"{spec.sampler.url} were dropped after {spec.sampler.retries + 1} attempts each; the "
                         "notices above give each request's last error. Check the endpoint, or raise "
-                        "--sample-retries, or lower --sample-target-tokens if completions stop before it.")
+                        "--sample-retries, or lower --sample-min-tokens if completions stop before it.")
     # The samples file keeps the text as received; every later file holds the cut text.
     _write(directory / SAMPLES, samples, no_staging, progress)
     # The cut comes before both gates, so the rules, the judge, and the trainer see
@@ -514,7 +514,7 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
     for sample in samples:
         text, kind = sample["completion"], "whole"
         if text.strip():
-            text, kind = cut_completion(text, spec.target_tokens)
+            text, kind = cut_completion(text, spec.min_tokens)
         cuts[kind] += 1
         rows.append({**sample, "completion": text})
     rendered_path = directory / RENDERED
@@ -590,7 +590,7 @@ def render_summary(summary, weights, retained=None):
         f"  {summary.completions:,} completions for {summary.prompts:,} prompts; {summary.blank:,} blank; "
         f"{summary.sample_dropped:,} dropped after sampling retries; "
         f"{summary.unsampled:,} prompts without a completion",
-        f"  cut to the target length: {summary.cut_sentence:,} at a sentence end, "
+        f"  cut to the minimum length: {summary.cut_sentence:,} at a sentence end, "
         f"{summary.cut_word:,} at a word boundary",
         f"  rule gate: {summary.rule_flagged:,} flagged",
     ]

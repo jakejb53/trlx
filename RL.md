@@ -47,7 +47,7 @@ sampling, and any `/v1/completions` endpoint can do the sampling. The cost is th
 samples come from the starting model only: the policy does not see its own improved
 output until you sample again from the trained model and run another round. Each
 training row is a prompt plus its sampled completion, so set `--max-length` to at least
-the token count of the longest prompt plus `--sample-target-tokens`; a smaller value
+the token count of the longest prompt plus `--sample-min-tokens`; a smaller value
 truncates rows after they were labelled. See
 [generated KTO data](README.md#tutorial-generated-kto-data).
 

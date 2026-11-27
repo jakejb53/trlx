@@ -1020,7 +1020,7 @@ the model.
 ```sh
 trlx kto --model MODEL --prompt-file prompts.jsonl --eval-fraction 0.1 --max-length 2048 \
   --sample-endpoint http://HOST:8000/v1 \
-  --n-samples-per-prompt 8 --sample-target-tokens 512 --sample-max-tokens 1024 \
+  --n-samples-per-prompt 8 --sample-min-tokens 512 --sample-max-tokens 1024 \
   --sample-concurrency 32 --sample-timeout 120 --sample-retries 2 \
   --judge-endpoint http://JUDGE_HOST:8000/v1 \
   --judge-prompt judge.prompt --judge-max-tokens 2048 \
@@ -1033,10 +1033,10 @@ without a chat template.
 
 Every completion is brought to about the same length, so a label cannot follow length:
 
-- `--sample-target-tokens` is the longest completion kept, in estimated tokens
-  (characters / 3.5). A completion that stops before it is retried.
-- `--sample-max-tokens` is the generation limit and must exceed the target, for example
-  twice its value. The extra text lets each completion be cut back to the target at a
+- `--sample-min-tokens` is the minimum length of each sampled completion, in estimated
+  tokens (characters / 3.5). A completion that stops before it is retried.
+- `--sample-max-tokens` is the generation limit and must exceed the minimum, for example
+  twice its value. The extra text lets each completion be cut back to the minimum at a
   sentence end: outside a quotation when one is within the last 20%, else any sentence
   end within the last 20%, else a word boundary.
 - Each completion is its own request, so `--sample-concurrency` counts completions in
@@ -1044,10 +1044,10 @@ Every completion is brought to about the same length, so a label cannot follow l
   short; a completion still missing afterwards is dropped and counted in the summary.
 - A blank completion is kept as it is and labelled undesirable.
 
-Set `--max-length` from the prompts and the target:
+Set `--max-length` from the prompts and the minimum:
 
 ```
---max-length >= tokens in the longest prompt + --sample-target-tokens
+--max-length >= tokens in the longest prompt + --sample-min-tokens
 ```
 
 Each training row is one prompt followed by one cut completion, and `--max-length`
@@ -1081,7 +1081,7 @@ stop; either way the run directory keeps the data:
 | File | Contents |
 | --- | --- |
 | `kto-samples.jsonl` | `prompt`, `completion` as received, `finish_reason` for every accepted sample |
-| `kto-labelled.jsonl` | The same rows, cut to the target length, with `label`, `rules` (those that fired), `judge`, `judge_reply`, and `judge_reasoning` |
+| `kto-labelled.jsonl` | The same rows, cut to the minimum length, with `label`, `rules` (those that fired), `judge`, `judge_reply`, and `judge_reasoning` |
 | `kto-labelled.txt` | The labelled rows for reading: prompt beside completion, flagged text between `⟦ ⟧`, then the label, the fired rules, and the judge's full reasoning and reply |
 | `kto-train.jsonl`, `kto-eval.jsonl` | `prompt`, `completion`, `label` |
 

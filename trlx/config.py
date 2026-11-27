@@ -168,7 +168,7 @@ class GenerationSpec:
     n: int
     # Longest completion after the cut, in estimated tokens (dataset.cpt.estimate_tokens);
     # always below sampler.max_tokens, so generation runs past the cut point.
-    target_tokens: int
+    min_tokens: int
     # Optional temperature/top_p; only keys the operator set, so the server's
     # own defaults apply to the rest.
     sampling: dict
@@ -1107,7 +1107,7 @@ def _generation(path, blocks, rules):
         raise TrlxError(f"{path}: [sampling] requires [judge]; supply --judge-endpoint, --judge-prompt, "
                         "--judge-max-tokens, --judge-concurrency, --judge-timeout, and --judge-retries.")
     sampling, judge = blocks["sampling"], blocks["judge"]
-    _check_keys(path, "[sampling]", sampling, ("prompts", "endpoint", "model", "n", "max_tokens", "target_tokens",
+    _check_keys(path, "[sampling]", sampling, ("prompts", "endpoint", "model", "n", "max_tokens", "min_tokens",
                                                "concurrency", "timeout", "retries", "temperature", "top_p"))
     _check_keys(path, "[judge]", judge, ("endpoint", "model", "prompt", "max_tokens", "concurrency", "timeout",
                                          "retries"))
@@ -1140,19 +1140,19 @@ def _generation(path, blocks, rules):
                             "endpoint. Remove this entry (--reward-fluency).")
     prompt_name = _require(path, "[judge]", judge, "prompt", str)
     sampler = _endpoint_spec(path, "[sampling]", sampling, "--sample")
-    # Each completion is cut back to target_tokens at a sentence end, so generation
-    # must continue past the target: a completion that only reaches it has no text
+    # Each completion is cut back to min_tokens at a sentence end, so generation
+    # must continue past the minimum: a completion that only reaches it has no text
     # beyond the cut to confirm a boundary with (SPEC 2.12).
-    target_tokens = _positive(path, "[sampling]", sampling, "target_tokens", "--sample-target-tokens")
-    if target_tokens >= sampler.max_tokens:
-        raise TrlxError(f"{path}: [sampling].target_tokens (--sample-target-tokens) is {target_tokens}, but "
+    min_tokens = _positive(path, "[sampling]", sampling, "min_tokens", "--sample-min-tokens")
+    if min_tokens >= sampler.max_tokens:
+        raise TrlxError(f"{path}: [sampling].min_tokens (--sample-min-tokens) is {min_tokens}, but "
                         f"[sampling].max_tokens (--sample-max-tokens) is {sampler.max_tokens}; max_tokens must "
-                        "exceed target_tokens, for example twice its value, so each completion runs past the cut.")
+                        "exceed min_tokens, for example twice its value, so each completion runs past the cut.")
     return GenerationSpec(
         prompts=dataset_ref(path, "[sampling].prompts", _require(path, "[sampling]", sampling, "prompts", str)),
         sampler=sampler,
         n=_positive(path, "[sampling]", sampling, "n", "--n-samples-per-prompt"),
-        target_tokens=target_tokens,
+        min_tokens=min_tokens,
         sampling=optional,
         judge=_endpoint_spec(path, "[judge]", judge, "--judge"),
         judge_prompt=_read_prompt(path, prompt_name, required=("text",), allowed=("text",)),

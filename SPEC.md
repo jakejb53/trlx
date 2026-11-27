@@ -454,7 +454,7 @@ the snapshot.
 | `[sampling] model` (optional) | `--sample-model` |
 | `[sampling] n` | `--n-samples-per-prompt` |
 | `[sampling] max_tokens`, `concurrency`, `timeout`, `retries` | `--sample-max-tokens`, `--sample-concurrency`, `--sample-timeout`, `--sample-retries` |
-| `[sampling] target_tokens` | `--sample-target-tokens` |
+| `[sampling] min_tokens` | `--sample-min-tokens` |
 | `[sampling] temperature`, `top_p` (optional) | `--sample-temperature`, `--sample-top-p` |
 | `[judge] endpoint`, `prompt` | `--judge-endpoint`, `--judge-prompt` |
 | `[judge] model` (optional) | `--judge-model` |
@@ -465,10 +465,10 @@ then assessment and review (§2.1), then training. `check` validates without gen
 
 - Sampling: each string `prompt` row is sent raw to the endpoint's `/completions` in `n`
   requests of one completion each (§2.10). A completion is accepted when it is blank or its
-  estimated token count (§3 `cpt`) reaches `target_tokens`; any other is a rejected reply.
-  `max_tokens` must exceed `target_tokens`. Optional settings are sent only when set.
+  estimated token count (§3 `cpt`) reaches `min_tokens`; any other is a rejected reply.
+  `max_tokens` must exceed `min_tokens`. Optional settings are sent only when set.
 - Cut: each accepted non-blank completion is cut before the rule gate to at most
-  `target_tokens`. The cut is the last sentence end within the final 20% that is outside a
+  `min_tokens`. The cut is the last sentence end within the final 20% that is outside a
   double quotation closing later in its paragraph, else the last sentence end within the
   final 20%, else the last word boundary. Later files hold the cut text.
 - Rule gate: `[rewards].funcs` entries (§2.2), optional. A completion any entry scores below
