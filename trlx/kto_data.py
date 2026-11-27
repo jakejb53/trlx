@@ -8,7 +8,7 @@ finish:
   kto-labelled.jsonl   the samples, cut to the minimum length, plus label, the rules that fired, the judge
                        verdict, reply, and reasoning
   kto-labelled.txt     the same rows rendered prompt beside completion, appended as each label is decided
-  kto-train.jsonl      prompt/completion/label rows for training
+  kto-train.jsonl      prompt/completion/label/ended rows for training
   kto-eval.jsonl       the same for evaluation; no prompt is on both sides
 
 A completion is desirable only when no [rewards] rule scores it below zero and
@@ -457,7 +457,8 @@ def split_by_prompt(rows, eval_fraction, shuffle, seed):
     sides = ([], [])
     for row in rows:
         sides[row["prompt"] in eval_prompts].append(
-            {"prompt": row["prompt"], "completion": row["completion"], "label": row["label"]})
+            {"prompt": row["prompt"], "completion": row["completion"], "label": row["label"],
+             "ended": row["ended"]})
     for side in sides:
         random.Random(seed).shuffle(side)
     return sides
@@ -516,7 +517,11 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
         if text.strip():
             text, kind = cut_completion(text, spec.min_tokens)
         cuts[kind] += 1
-        rows.append({**sample, "completion": text})
+        # `ended` tells the trainer whether an end-of-text token after this text is true
+        # (kto_trainer): a blank completion ended at once, a whole one ended when the
+        # endpoint reported a stop, and a cut one did not end.
+        ended = not text.strip() or (kind == "whole" and sample["finish_reason"] == "stop")
+        rows.append({**sample, "completion": text, "ended": ended})
     rendered_path = directory / RENDERED
     spans = [[] for _ in rows]
     try:

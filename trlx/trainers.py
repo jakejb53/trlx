@@ -13,6 +13,8 @@ import dataclasses
 import trl
 from trl.trainer.distillation_config import DistillationConfig
 
+from trlx.kto_trainer import EndedKTOTrainer
+
 
 @dataclasses.dataclass(frozen=True)
 class Method:
@@ -52,7 +54,8 @@ METHODS = {
         _method("sft", trl.SFTConfig, trl.SFTTrainer, "language modeling or prompt-completion", {"replay"}),
         _method("dpo", trl.DPOConfig, trl.DPOTrainer, "preference", {"preflight"}),
         _method("grpo", trl.GRPOConfig, trl.GRPOTrainer, "prompt-only", {"rewards"}, trains_on_rewards=True),
-        _method("kto", trl.KTOConfig, trl.KTOTrainer, "unpaired preference",
+        # The trlx subclass honours the dataset's `ended` column (SPEC 2.12); without the column it is the stock trainer.
+        _method("kto", trl.KTOConfig, EndedKTOTrainer, "unpaired preference",
                 {"preflight", "sampling", "judge", "rewards"}),
         _method("rloo", trl.RLOOConfig, trl.RLOOTrainer, "prompt-only", {"rewards"}, trains_on_rewards=True),
         _method("reward", trl.RewardConfig, trl.RewardTrainer, "preference", model_kind="sequence_classification"),

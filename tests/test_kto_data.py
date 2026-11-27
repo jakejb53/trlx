@@ -72,8 +72,8 @@ class Labels(unittest.TestCase):
 
 class Split(unittest.TestCase):
     def setUp(self):
-        self.rows = [{"prompt": f"p{index // 3}", "completion": f"c{index}", "label": index % 2 == 0, "judge": None}
-                     for index in range(30)]
+        self.rows = [{"prompt": f"p{index // 3}", "completion": f"c{index}", "label": index % 2 == 0, "judge": None,
+                      "ended": False} for index in range(30)]
 
     # No prompt may appear on both sides, and the final prompts evaluate.
     def test_prompts_stay_on_one_side(self):
@@ -81,7 +81,7 @@ class Split(unittest.TestCase):
         self.assertEqual({row["prompt"] for row in eval_rows}, {"p7", "p8", "p9"})  # ceil(10 * 0.25) = 3
         self.assertFalse({row["prompt"] for row in train_rows} & {row["prompt"] for row in eval_rows})
         self.assertEqual(len(train_rows) + len(eval_rows), 30)
-        self.assertEqual(set(train_rows[0]), {"prompt", "completion", "label"})
+        self.assertEqual(set(train_rows[0]), {"prompt", "completion", "label", "ended"})
 
     # Siblings must not stay adjacent: KTO pairs file-order neighbours for its KL term.
     def test_rows_are_shuffled_reproducibly(self):

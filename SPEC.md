@@ -472,6 +472,10 @@ then assessment and review (§2.1), then training. `check` validates without gen
   `min_tokens`. The cut is the last sentence end within the final 20% that is outside a
   double quotation closing later in its paragraph, else the last sentence end within the
   final 20%, else the last word boundary. Later files hold the cut text.
+- End of text: every row carries a boolean `ended`: true for a blank completion and for an
+  uncut completion the endpoint reported as stopped, false otherwise. `trlx kto` trains a row
+  with `ended` false without the EOS token TRL appends to its completion (§5). A row with
+  `ended` true, a null value, or a dataset without the column keeps the token.
 - Rule gate: `[rewards].funcs` entries (§2.2), optional. A completion any entry scores below
   zero is undesirable and is not judged. `weight`, `empty_completion`, `fluency`, and
   reward-model paths are rejected.
@@ -490,8 +494,9 @@ then assessment and review (§2.1), then training. `check` validates without gen
   The review shows the derived weights. A class with no training rows is fatal.
 
 The run directory keeps `kto-samples.jsonl` (`prompt`, `completion` as received, `finish_reason`),
-`kto-labelled.jsonl` (adds `label`, `rules`, `judge`, `judge_reply`, `judge_reasoning`),
-`kto-train.jsonl`, and `kto-eval.jsonl`, each written when its stage completes. These files are
+`kto-labelled.jsonl` (adds `ended`, `label`, `rules`, `judge`, `judge_reply`, `judge_reasoning`),
+`kto-train.jsonl`, and `kto-eval.jsonl` (`prompt`, `completion`, `label`, `ended`), each written
+when its stage completes. These files are
 the only record of endpoint replies; no per-response files are written.
 
 `kto-labelled.txt` renders the labelled rows for reading: prompt beside completion at 160
@@ -609,6 +614,7 @@ to −1 (three or more hits) and reports its ranges for the display (§2.4).
 - Trainer log fields: SFT emits `loss`, `eval_loss`, `mean_token_accuracy`; DPO emits `rewards/*`, `logps/chosen`, `logps/rejected` (summed over response tokens), `logits/*`; all emit `grad_norm`, `learning_rate`, `epoch`, `num_tokens`.
 - `assistant_only_loss` applies to SFT only.
 - GRPO and RLOO require the TRL vLLM server for the policy, not stock vLLM, because of per-step weight sync.
+- KTOTrainer 1.13 appends the tokenizer's EOS token to every plain-text completion in `_prepare_dataset`, then derives `KL_completion_ids` from `completion_ids` by rotation within each `per_device_train_batch_size` batch. A blank completion is the EOS token alone.
 - SFTTrainer with `use_liger_kernel` sets `skip_logits=True` in training, so no logits exist for a KL term.
 - SFTTrainer's signature columns are `input_ids`, `labels`, `seq_lengths`; other columns are dropped.
 - SFTConfig 1.13 `loss_type` defaults to `chunked_nll`, which patches the model forward to compute cross-entropy from hidden states in chunks and returns `logits=None`. Only `nll` materialises logits. Extra dataset columns survive dataset preparation and are dropped by the signature-column rule alone.
