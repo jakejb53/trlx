@@ -469,8 +469,9 @@ the snapshot.
 | `[judge] endpoint`, `prompt` | `--judge-endpoint`, `--judge-prompt` |
 | `[judge] model` (optional) | `--judge-model` |
 | `[judge] max_tokens`, `concurrency`, `timeout`, `retries` | `--judge-max-tokens`, `--judge-concurrency`, `--judge-timeout`, `--judge-retries` |
+| `[judge] pause` (optional, default false) | `--judge-pause`, `--no-judge-pause` |
 
-Order: validate settings and prompt files, allocate the run directory, sample, label, split,
+Order: validate settings and prompt files, allocate the run directory, sample, label (with the judge pause, when on, before the first judge request), split,
 then assessment and review (§2.1), then training. `check` validates without generating.
 
 - Sampling: each string `prompt` row is sent raw to the endpoint's `/completions` in `n`
@@ -493,6 +494,10 @@ then assessment and review (§2.1), then training. `check` validates without gen
   The verdict is the first standalone Yes or No in the reply content; a reply with neither
   is a rejected reply (§2.10). A completion whose judge request is dropped is omitted from
   the labelled rows. `[judge].model` is sent only when set.
+- Judge pause: with `[judge] pause = true`, the run waits after the rule gate, before the
+  first judge request, when a completion remains to judge. Enter continues; `q` cancels
+  successfully and keeps the run directory; other input repeats the prompt; EOF or I/O
+  failure is an error naming `kto-samples.jsonl`. The served model is not checked.
 - Label: desirable only when no rule fires and the judge answers Yes. A blank completion is
   undesirable and not judged. With the judge off, a non-blank completion is desirable when no
   rule fires, and the judge columns are null.

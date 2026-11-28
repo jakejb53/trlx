@@ -1211,6 +1211,23 @@ A completion is labelled desirable only when it passes the gates you configure:
    for a Yes or No. The first standalone Yes or No in the reply is the verdict; a reply
    with neither is retried.
 
+When one endpoint serves both models but cannot hold them at the same time, add
+`--judge-pause` (config: `pause = true` under `[methods.kto.judge]`). The run then stops
+after sampling and the rule gate, before the first judge request:
+
+```
+Sampling is complete: 1,200 completions; 310 decided by the rule gate or blank; 890 to judge.
+  sampled from: http://HOST:8000/v1 (MODEL)
+  judge:        http://HOST:8000/v1 (JUDGE_MODEL)
+Load the judge model, then press Enter to judge or q to quit:
+```
+
+Unload the sampled model, load the judge, and press Enter. trlx does not check which
+model the endpoint serves. Without `--judge-model` the request names no model, so a
+server that still holds the sampled model answers as the judge. `q` stops the run
+and keeps `kto-samples.jsonl`, but no command judges saved samples, so a new run samples
+again. The pause is skipped when no completion remains to judge.
+
 A blank completion is undesirable. The labelled rows are then split by prompt, so every
 completion of a prompt is on one side, and shuffled.
 

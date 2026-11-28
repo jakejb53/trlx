@@ -704,6 +704,10 @@ def _add_generation_options(parser):
         ("--judge-timeout", "judge.timeout", float, "Seconds allowed per judge request; positive."),
         ("--judge-retries", "judge.retries", int,
          "Extra attempts per judge request, including replies with no verdict; 0 or more."),
+        ("--judge-pause", "judge.pause", bool,
+         "Wait for Enter after sampling and the rule gate, before the first judge request, so the judge model "
+         "can be loaded on an endpoint that cannot serve it beside the sampled model. Off unless given. q at "
+         "the prompt cancels the run and keeps the sampled completions; no pause when nothing remains to judge."),
     ):
         _option(group, flag, key, hint, description)
 

@@ -973,6 +973,47 @@ def _truncated_entry(entries, selector):
     return "\n".join(lines) + "\n"
 
 
+# The --judge-pause prompt (SPEC 2.12): shown after sampling and the rule gate, before
+# the first judge request, so the operator can replace the sampled model with the judge
+# on an endpoint that cannot serve both. `spec` is the config.GenerationSpec, `total`
+# the sampled completions, `pending` those the judge will decide. Returns True to judge
+# and False when the operator quits. Which model the endpoint serves is not checked.
+# The samples file exists by now, so every stop names it, unlike confirm below.
+def confirm_judge(spec, samples_path, total, pending, *, progress=None):
+    # A request without a model name is answered by whatever the endpoint serves.
+    def served(endpoint):
+        return f"{endpoint.url} ({endpoint.model if endpoint.model is not None else 'no model name sent'})"
+
+    kept = f"the sampled completions remain in {samples_path}"
+    suspended = progress.suspended() if progress is not None else contextlib.nullcontext()
+    with suspended:
+        try:
+            if sys.stdout is None or sys.stdin is None:
+                raise TrlxError(f"judge pause requires readable stdin and writable stdout; no completion was judged; {kept}")
+            sys.stdout.write(
+                f"\nSampling is complete: {total:,} completions; {total - pending:,} decided by the rule gate "
+                f"or blank; {pending:,} to judge.\n"
+                f"  sampled from: {served(spec.sampler)}\n"
+                f"  judge:        {served(spec.judge)}\n")
+            while True:
+                sys.stdout.write("Load the judge model, then press Enter to judge or q to quit: ")
+                sys.stdout.flush()
+                response = sys.stdin.readline()
+                if response == "":
+                    raise TrlxError("judge pause reached EOF; press Enter to judge or q to quit; "
+                                    f"no completion was judged; {kept}")
+                answer = response.rstrip("\r\n")
+                if answer == "":
+                    return True
+                if answer.lower() == "q":
+                    sys.stdout.write(f"Judging cancelled; {kept}. A new run samples again.\n")
+                    sys.stdout.flush()
+                    return False
+                sys.stdout.write("Enter an empty line to judge or q to quit.\n")
+        except (OSError, ValueError) as error:
+            raise TrlxError(f"judge pause could not read stdin or write stdout; no completion was judged; {kept}") from error
+
+
 # No durable run state exists yet. Missing consent or failed review I/O must stop
 # startup, unlike a display failure after workers are already owned by the supervisor.
 # `truncated` holds the scan's display entries for rows that will lose tokens; when

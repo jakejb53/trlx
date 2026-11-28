@@ -161,8 +161,20 @@ def _supervise_generated(args, document, source, physical, strategy_flag):
     with stage(progress, f"acquiring run ownership: {run_dir}"), run_dirs.locked(run_dir):
         try:
             seed = planned.args.data_seed if planned.args.data_seed is not None else planned.args.seed
-            summary = kto_data.build(planned.generation, plan, run_dir, seed, functions, prompts,
-                                     no_staging=no_staging, progress=progress)
+            generation = planned.generation
+            # --judge-pause: the prompt lives in review.py, which owns terminal dialogue.
+            before_judge = None
+            if generation.judge_pause:
+                before_judge = lambda total, pending: review.confirm_judge(  # noqa: E731
+                    generation, run_dir / kto_data.SAMPLES, total, pending, progress=progress)
+            summary = kto_data.build(generation, plan, run_dir, seed, functions, prompts,
+                                     no_staging=no_staging, progress=progress, before_judge=before_judge)
+            # The operator quit at the judge pause: no labelled data exists, so there is
+            # no resume command, and the prompt already named the samples file.
+            if summary is None:
+                if progress is not None:
+                    progress.finish("cancelled")
+                return 0
             # From here the data files exist, so every stop names the command that trains on them.
             resume = {"weights": None, "cancelled": False}
             try:

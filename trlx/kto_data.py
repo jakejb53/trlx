@@ -389,6 +389,11 @@ def fired_rules(rules, functions, rows, spans=None):
     return fired
 
 
+# The rows the judge decides: rule-clean and non-blank, as row indices in order.
+def _judge_indices(rows, fired):
+    return [index for index, row in enumerate(rows) if not fired[index] and row["completion"].strip()]
+
+
 # Stage 2b: one judge request per rule-clean, non-blank completion. Returns
 # ({row index: Reply}, dropped row indices). Every returned reply holds a
 # verdict, because _accept rejected those without one. A dropped row is one
@@ -396,7 +401,7 @@ def fired_rules(rules, functions, rows, spans=None):
 # must leave the data rather than be read as "not judged", which means undesirable.
 # `on_reply(row index, Reply)` runs once per accepted reply, as replies arrive.
 def _judge(spec, rows, fired, progress, on_reply=None):
-    indices = [index for index, row in enumerate(rows) if not fired[index] and row["completion"].strip()]
+    indices = _judge_indices(rows, fired)
     if not indices:
         return {}, set()
     # kto-labelled.jsonl keeps each reply in judge_reply, so the client keeps no per-response files.
@@ -501,7 +506,12 @@ def _write(path, rows, no_staging, progress):
 # allocates the run directory, so a bad rule stops the job before any request.
 # `prompts` is load_prompts' result for spec.prompts, loaded then for the same reason.
 # A failed stage leaves the files of the stages before it.
-def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, progress=None):
+# `before_judge(completions, to judge)`, when given, runs once after the rule gate
+# and before the first judge request, and only when a completion remains to judge
+# (the --judge-pause prompt; this module does no terminal I/O itself). A false
+# result cancels: build returns None, with the samples file and the rendered
+# rule-gate decisions as the only outputs.
+def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, progress=None, before_judge=None):
     directory = pathlib.Path(directory)
     try:
         samples, places, sample_dropped = _sample(spec, prompts, progress)
@@ -560,6 +570,12 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
             for index, row in enumerate(rows):
                 if not judge_on or fired[index] or not row["completion"].strip():
                     show(index)
+            # No request has gone out since sampling ended, so the operator can swap
+            # the served model here. The rule-gate blocks above are already readable.
+            if judge_on and before_judge is not None:
+                pending = len(_judge_indices(rows, fired))
+                if pending and not before_judge(len(rows), pending):
+                    return None
             replies, judge_dropped = _judge(spec, rows, fired, progress, show) if judge_on else ({}, set())
     except DatasetError as error:
         raise TrlxError(f"{error}; the sampled completions remain in {directory / SAMPLES}") from error
