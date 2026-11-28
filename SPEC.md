@@ -447,8 +447,11 @@ Reports use staged publication by default, with `--no-staging` selecting direct 
 ### 2.12 Generated KTO data
 
 `trlx kto` builds its dataset when `[sampling]` is present, instead of reading one.
-`[sampling]`, `[judge]`, and `[rewards]` are `kto` blocks; `[sampling]` requires `[judge]`
-and excludes every `[dataset]` source key; `[judge]` and `[rewards]` require `[sampling]`.
+`[sampling]`, `[judge]`, and `[rewards]` are `kto` blocks; `[sampling]` excludes every
+`[dataset]` source key; `[judge]` and `[rewards]` require `[sampling]`.
+The judge gate is opt-in: `[sampling] judge = true` (`--judge`) requires `[judge]`. When the
+key is false or absent, `[judge]` is rejected and at least one `[rewards]` entry is required.
+`--no-judge` removes a configured `[judge]` for one run.
 `eval_fraction` is required. An explicit CLI `--dataset` or `--dataset-train` trains a fresh
 run on the named files: the configured generation blocks are not used and are omitted from
 the snapshot.
@@ -461,6 +464,7 @@ the snapshot.
 | `[sampling] n` | `--n-samples-per-prompt` |
 | `[sampling] max_tokens`, `concurrency`, `timeout`, `retries` | `--sample-max-tokens`, `--sample-concurrency`, `--sample-timeout`, `--sample-retries` |
 | `[sampling] min_tokens` | `--sample-min-tokens` |
+| `[sampling] judge` (optional, default false) | `--judge`, `--no-judge` |
 | `[sampling] temperature`, `top_p` (optional) | `--sample-temperature`, `--sample-top-p` |
 | `[judge] endpoint`, `prompt` | `--judge-endpoint`, `--judge-prompt` |
 | `[judge] model` (optional) | `--judge-model` |
@@ -484,13 +488,14 @@ then assessment and review (§2.1), then training. `check` validates without gen
 - Rule gate: `[rewards].funcs` entries (§2.2), optional. A completion any entry scores below
   zero is undesirable and is not judged. `weight`, `empty_completion`, `fluency`, and
   reward-model paths are rejected.
-- Judge gate: each remaining non-blank completion is judged once. `[judge].prompt` follows
+- Judge gate, when on: each remaining non-blank completion is judged once. `[judge].prompt` follows
   `rubric_file`'s path and snapshot rules, requires `{text}`, and is the only user message.
   The verdict is the first standalone Yes or No in the reply content; a reply with neither
   is a rejected reply (§2.10). A completion whose judge request is dropped is omitted from
   the labelled rows. `[judge].model` is sent only when set.
 - Label: desirable only when no rule fires and the judge answers Yes. A blank completion is
-  undesirable and not judged.
+  undesirable and not judged. With the judge off, a non-blank completion is desirable when no
+  rule fires, and the judge columns are null.
 - Split: the final `ceil(prompts × eval_fraction)` prompts evaluate, or a random set under
   `shuffle_eval_data`; all completions of a prompt stay on one side. Each side's rows are
   then shuffled with the split seed.

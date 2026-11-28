@@ -11,8 +11,10 @@ finish:
   kto-train.jsonl      prompt/completion/label/ended rows for training
   kto-eval.jsonl       the same for evaluation; no prompt is on both sides
 
-A completion is desirable only when no [rewards] rule scores it below zero and
-the judge answers Yes. Rule-flagged and blank completions are never judged.
+A completion is desirable only when no [rewards] rule scores it below zero and,
+when the judge is on ([sampling].judge), the judge answers Yes. Rule-flagged and
+blank completions are never judged. With the judge off, a non-blank completion
+that no rule flags is desirable.
 
 Every non-blank completion reaches the minimum length before it is kept and is
 then cut back to it, so the gates and the trainer see rows of about equal
@@ -86,6 +88,7 @@ class Summary:
     blank: int
     rule_flagged: int
     rule_counts: dict   # rule spec -> completions it flagged
+    judge_on: bool      # False when [sampling].judge is off: no completion was judged
     judged: int
     judged_no: int
     judge_dropped: int  # judge requests dropped after retries; those completions have no label
@@ -410,23 +413,26 @@ def _judge(spec, rows, fired, progress, on_reply=None):
 
 
 # The label rule: desirable only when no rule fired and the judge answered Yes.
-# A blank or rule-flagged completion was not judged and is undesirable.
+# A blank or rule-flagged completion was not judged and is undesirable. With the
+# judge off (`judge_on` false) no row has a reply, and a non-blank completion
+# that no rule flagged is desirable.
 # `fired` is the row's fired rule specs and `reply` its judge Reply, None when
 # not judged. The row keeps the verdict in `judge`, the judge's whole reply in
 # `judge_reply`, and the endpoint's reasoning field in `judge_reasoning` (all
 # None when not judged; reasoning "" when the endpoint returned none), so a
 # doubtful verdict can be checked against what the judge actually wrote.
-def label_row(row, fired, reply):
+def label_row(row, fired, reply, judge_on=True):
     answer = None if reply is None else verdict(reply.content)
-    return {**row, "label": answer == "Yes", "rules": fired, "judge": answer,
+    label = answer == "Yes" if judge_on else not fired and bool(row["completion"].strip())
+    return {**row, "label": label, "rules": fired, "judge": answer,
             "judge_reply": None if reply is None else reply.content,
             "judge_reasoning": None if reply is None else reply.reasoning}
 
 
 # label_row over every row except those in `omit`. `replies` and `omit` are
 # _judge's results: an omitted row was sent to the judge and got no verdict.
-def label_rows(rows, fired, replies, omit=()):
-    return [label_row(row, fired[index], replies.get(index)) for index, row in enumerate(rows)
+def label_rows(rows, fired, replies, omit=(), judge_on=True):
+    return [label_row(row, fired[index], replies.get(index), judge_on) for index, row in enumerate(rows)
             if index not in omit]
 
 
@@ -526,6 +532,7 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
         rows.append({**sample, "completion": text, "ended": ended})
     rendered_path = directory / RENDERED
     spans = [[] for _ in rows]
+    judge_on = spec.judge is not None
     try:
         with stage(progress, "applying rule gate", visible=True) as activity:
             fired = fired_rules(spec.rules, functions, rows, spans)
@@ -543,19 +550,20 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
                            f"(prompt {places[index][0]}, sample {places[index][1]})")
                 try:
                     rendered.write(completions.render_labelled(
-                        heading, label_row(rows[index], fired[index], reply), spans[index]))
+                        heading, label_row(rows[index], fired[index], reply, judge_on), spans[index]))
                     rendered.flush()
                 except OSError as error:
                     raise TrlxError(f"{rendered_path}: cannot write labelled completions: {error}") from error
 
-            # Rule-flagged and blank completions are decided now; the rest when judged.
+            # Rule-flagged and blank completions are decided now; the rest when judged,
+            # or now as well when the judge is off and the rule gate alone decides.
             for index, row in enumerate(rows):
-                if fired[index] or not row["completion"].strip():
+                if not judge_on or fired[index] or not row["completion"].strip():
                     show(index)
-            replies, judge_dropped = _judge(spec, rows, fired, progress, show)
+            replies, judge_dropped = _judge(spec, rows, fired, progress, show) if judge_on else ({}, set())
     except DatasetError as error:
         raise TrlxError(f"{error}; the sampled completions remain in {directory / SAMPLES}") from error
-    labelled = label_rows(rows, fired, replies, judge_dropped)
+    labelled = label_rows(rows, fired, replies, judge_dropped, judge_on)
     _write(directory / LABELLED, labelled, no_staging, progress)
     train, evaluation = split_by_prompt(labelled, plan.eval_fraction, plan.shuffle_eval_data, seed)
     summary = Summary(
@@ -569,6 +577,7 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
         blank=sum(not row["completion"].strip() for row in rows),
         rule_flagged=sum(map(bool, fired)),
         rule_counts={entry.spec: sum(entry.spec in names for names in fired) for entry in spec.rules},
+        judge_on=judge_on,
         judged=len(replies),
         judged_no=sum(row["judge"] == "No" for row in labelled),
         judge_dropped=len(judge_dropped),
@@ -602,8 +611,11 @@ def render_summary(summary, weights, retained=None):
         f"  rule gate: {summary.rule_flagged:,} flagged",
     ]
     lines.extend(f"    {count:,}  {spec}" for spec, count in summary.rule_counts.items())
-    lines.append(f"  judge: {summary.judged:,} judged, {summary.judged_no:,} answered No; "
-                 f"{summary.judge_dropped:,} dropped after judge retries and left out")
+    if summary.judge_on:
+        lines.append(f"  judge: {summary.judged:,} judged, {summary.judged_no:,} answered No; "
+                     f"{summary.judge_dropped:,} dropped after judge retries and left out")
+    else:
+        lines.append("  judge: off; labels come from the rule gate alone")
     for name, side in (("training", summary.train), ("evaluation", summary.eval)):
         lines.append(f"  {name}: {side['prompts']:,} prompts; {side['desirable']:,} desirable, "
                      f"{side['undesirable']:,} undesirable completions")

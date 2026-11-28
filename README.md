@@ -1162,7 +1162,7 @@ trlx kto --model MODEL --prompt-file prompts.jsonl --eval-fraction 0.1 --max-len
   --sample-endpoint http://HOST:8000/v1 \
   --n-samples-per-prompt 8 --sample-min-tokens 512 --sample-max-tokens 1024 \
   --sample-concurrency 32 --sample-timeout 120 --sample-retries 2 \
-  --judge-endpoint http://JUDGE_HOST:8000/v1 \
+  --judge --judge-endpoint http://JUDGE_HOST:8000/v1 \
   --judge-prompt judge.prompt --judge-max-tokens 2048 \
   --judge-concurrency 4 --judge-timeout 120 --judge-retries 2 \
   --reward ./rewards.py:tags --reward ./rewards.py:urls
@@ -1198,12 +1198,15 @@ that "will lose tokens", and it appears only after sampling and judging are fini
 `--sample-model` and `--judge-model` are optional. Without one, the request names no
 model and the endpoint answers with the model it serves.
 
-A completion is labelled desirable only when it passes two gates:
+A completion is labelled desirable only when it passes the gates you configure:
 
 1. **Rules.** Each `--reward` names a reward function, exactly as for `grpo`. A
    completion that any of them scores below zero is undesirable and is not judged.
-   The rules are optional.
-2. **Judge.** Every remaining non-blank completion is sent once to the judge endpoint.
+   The rules are optional when the judge is on.
+2. **Judge.** Off unless you give `--judge`, which requires the `--judge-*` options;
+   those options without `--judge` are an error. Without a judge, a non-blank completion
+   that no rule flags is desirable, and at least one `--reward` is required.
+   Every remaining non-blank completion is sent once to the judge endpoint.
    `judge.prompt` is a file you write, with `{text}` where the completion goes, asking
    for a Yes or No. The first standalone Yes or No in the reply is the verdict; a reply
    with neither is retried.

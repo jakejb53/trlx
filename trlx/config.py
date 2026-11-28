@@ -172,9 +172,11 @@ class GenerationSpec:
     # Optional temperature/top_p; only keys the operator set, so the server's
     # own defaults apply to the rest.
     sampling: dict
-    judge: EndpointSpec
+    # The judge gate is opt-in ([sampling].judge, --judge): both are None when it is off,
+    # and the label then comes from the rule gate alone.
+    judge: EndpointSpec | None
     # Reviewed contents of [judge].prompt, with its {text} placeholder.
-    judge_prompt: str
+    judge_prompt: str | None
     # RewardEntry list; empty when no [rewards] block was given.
     rules: list
 
@@ -342,7 +344,7 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
                 prompt_texts[f"reward_{index}"] = text
                 reward_entries[index] = dataclasses.replace(entry, prompt_text=text)
     generation = None if method.trains_on_rewards else _generation(path, blocks, reward_entries)
-    if generation is not None:
+    if generation is not None and generation.judge_prompt is not None:
         prompt_texts["judge"] = generation.judge_prompt
     return RunConfig(
         method=method,
@@ -474,6 +476,11 @@ def resolve(path, method_name, overrides=None, resolved=False):
     if resume in (None, "None", "") and "sampling" in doc and explicit_source and not explicit_generation:
         for block in blocks:
             doc.pop(block, None)
+    # --no-judge switches a configured judge off for this run, as --no-lora removes [peft]:
+    # the configured [judge] block leaves the document. Explicit --judge-* options beside
+    # --no-judge stay, and _generation reports that contradiction.
+    if overrides.get("sampling.judge") is False and not any(key.startswith("judge.") for key in overrides):
+        doc.pop("judge", None)
     return _apply_overrides(doc, overrides, path)
 
 
@@ -1103,14 +1110,29 @@ def _generation(path, blocks, rules):
                 raise TrlxError(f"{path}: [{block}] applies only to generated data and requires [sampling]. "
                                 f"Supply --prompt-file and the --sample-* settings, or remove [{block}].")
         return None
-    if "judge" not in blocks:
-        raise TrlxError(f"{path}: [sampling] requires [judge]; supply --judge-endpoint, --judge-prompt, "
-                        "--judge-max-tokens, --judge-concurrency, --judge-timeout, and --judge-retries.")
-    sampling, judge = blocks["sampling"], blocks["judge"]
+    sampling = blocks["sampling"]
     _check_keys(path, "[sampling]", sampling, ("prompts", "endpoint", "model", "n", "max_tokens", "min_tokens",
-                                               "concurrency", "timeout", "retries", "temperature", "top_p"))
-    _check_keys(path, "[judge]", judge, ("endpoint", "model", "prompt", "max_tokens", "concurrency", "timeout",
-                                         "retries"))
+                                               "concurrency", "timeout", "retries", "temperature", "top_p", "judge"))
+    # The judge gate is opt-in and stated, never inferred from the presence of its
+    # settings: an absent key means no judge, and settings without the key are an
+    # error so a configured judge cannot be dropped silently.
+    judged = _typed(path, "[sampling]", sampling, "judge", bool) if "judge" in sampling else False
+    if judged and "judge" not in blocks:
+        raise TrlxError(f"{path}: [sampling].judge (--judge) is on and requires [judge]; supply --judge-endpoint, "
+                        "--judge-prompt, --judge-max-tokens, --judge-concurrency, --judge-timeout, and "
+                        "--judge-retries, or use --no-judge.")
+    if not judged and "judge" in blocks:
+        raise TrlxError(f"{path}: [judge] settings are present but the judge is off. Add --judge "
+                        "([sampling].judge = true) to label with the judge, or remove the [judge] settings "
+                        "(--judge-* options) to label with the rule gate alone.")
+    if not judged and not rules:
+        raise TrlxError(f"{path}: generated data has no gate: the judge is off and [rewards] names no rule, so "
+                        "every non-blank completion would be desirable. Add --judge with the --judge-* options, "
+                        "or at least one --reward rule.")
+    judge = blocks.get("judge")
+    if judged:
+        _check_keys(path, "[judge]", judge, ("endpoint", "model", "prompt", "max_tokens", "concurrency", "timeout",
+                                             "retries"))
     optional = {}
     if "temperature" in sampling:
         optional["temperature"] = _typed(path, "[sampling]", sampling, "temperature", (int, float))
@@ -1138,7 +1160,7 @@ def _generation(path, blocks, rules):
             raise TrlxError(f"{path}: [rewards].funcs[{index}] fluency loads a local scorer model, which generated "
                             "data does not use; the [judge] gate asks a model about each completion through an "
                             "endpoint. Remove this entry (--reward-fluency).")
-    prompt_name = _require(path, "[judge]", judge, "prompt", str)
+    prompt_name = _require(path, "[judge]", judge, "prompt", str) if judged else None
     sampler = _endpoint_spec(path, "[sampling]", sampling, "--sample")
     # Each completion is cut back to min_tokens at a sentence end, so generation
     # must continue past the minimum: a completion that only reaches it has no text
@@ -1154,8 +1176,8 @@ def _generation(path, blocks, rules):
         n=_positive(path, "[sampling]", sampling, "n", "--n-samples-per-prompt"),
         min_tokens=min_tokens,
         sampling=optional,
-        judge=_endpoint_spec(path, "[judge]", judge, "--judge"),
-        judge_prompt=_read_prompt(path, prompt_name, required=("text",), allowed=("text",)),
+        judge=_endpoint_spec(path, "[judge]", judge, "--judge") if judged else None,
+        judge_prompt=_read_prompt(path, prompt_name, required=("text",), allowed=("text",)) if judged else None,
         rules=list(rules or []),
     )
 

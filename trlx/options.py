@@ -660,9 +660,10 @@ def _add_reward_options(parser, method):
 def _add_generation_options(parser):
     group = parser.add_argument_group(
         "Generated data",
-        "Give --prompt-file instead of a dataset: trlx samples completions, labels them with the rule gate and "
-        "the judge, splits them by prompt, then shows the review. Requires --eval-fraction and every option "
-        "below except --sample-model, --judge-model, --sample-temperature, and --sample-top-p.")
+        "Give --prompt-file instead of a dataset: trlx samples completions, labels them with the rule gate and, "
+        "with --judge, the judge, splits them by prompt, then shows the review. Requires --eval-fraction and "
+        "every --sample option except --sample-model, --sample-temperature, and --sample-top-p. --judge requires "
+        "every --judge option except --judge-model.")
     for flag, key, hint, description in (
         ("--prompt-file", "sampling.prompts", str,
          "Dataset with a string prompt column; each prompt is sent raw, without a chat template. "
@@ -687,6 +688,10 @@ def _add_generation_options(parser):
          "Sampling temperature; sent only when set, otherwise the server's default applies."),
         ("--sample-top-p", "sampling.top_p", float,
          "Nucleus sampling mass in (0, 1]; sent only when set, otherwise the server's default applies."),
+        ("--judge", "sampling.judge", bool,
+         "Label with the judge as well as the rule gate: a completion is desirable only when no rule fires and "
+         "the judge answers Yes. Off unless given; then a non-blank completion is desirable when no rule fires, "
+         "and at least one --reward rule is required. --judge-* options without --judge are an error."),
         ("--judge-endpoint", "judge.endpoint", str,
          "OpenAI-compatible chat API base of the judge, e.g. http://host:8000/v1."),
         ("--judge-model", "judge.model", str,
