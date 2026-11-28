@@ -36,6 +36,7 @@ and combines them with the tools needed before, during, and after training:
 | Measure results | Step-zero evaluation, held-out or synthetic evaluation data, and optional independent quality benchmarks with per-example evidence. |
 | Train on reasoning or preserve earlier behavior | Native reasoning inclusion, reasoning-only loss, and SFT replay with optional KL regularization. |
 | Continue and export work | Run-owned configuration and prompt snapshots, checkpoint resume, artifact verification, and LoRA merging. |
+| Merge without losing precision | Float32 merge arithmetic and float32 merged models, so adapters trained in stages stack on exact weights instead of weights rounded at every merge. |
 | Handle failures and replacement safely | Contextual errors, coordinated cancellation and distributed failure cleanup, explicit replacement permission, and staged output publication. |
 
 You can keep shared defaults, specialize them by method, and change individual runs
@@ -411,6 +412,10 @@ trlx show RUN_DIR --tui
 # Verify a checkpoint or produce a merged model from an adapter.
 trlx verify CHECKPOINT --base BASE
 trlx merge --base BASE --adapter ADAPTER --out merged-model
+
+# Merge at full precision: correctly rounded output, or an exact float32 model to stack on.
+trlx merge --base BASE --adapter ADAPTER --out merged-model --compute-dtype float32
+trlx merge --base BASE --adapter ADAPTER --out merged-f32 --save-dtype float32
 
 # Generate replay data locally.
 trlx replay-build --model MODEL --prompts prompts.jsonl --out replay.jsonl --max-tokens 256
@@ -939,6 +944,45 @@ Each run retains the inputs and evidence needed to inspect its results:
 writes a merged model to `--out`. An existing destination requires `--force`; replacing
 the base or adapter requires staging. Keep the original run to retain its metrics and
 diagnostics alongside the exported model.
+
+### Full-precision merges
+
+Most large models are stored in 16-bit weights. A merge adds a small adapter update to
+each weight, and a 16-bit weight cannot hold the sum exactly, so every merge rounds.
+When a second adapter is trained on a merged model and merged again, the second merge
+rounds weights that the first merge already rounded, and the error grows with each stage.
+
+`trlx merge` has two options that remove this:
+
+| Option | Arithmetic | Saved model | Use it for |
+| --- | --- | --- | --- |
+| none | Base checkpoint's dtype | Base checkpoint's dtype | An ordinary merge |
+| `--compute-dtype float32` | float32 | Base checkpoint's dtype | The best possible 16-bit model: the exact sum, rounded once |
+| `--save-dtype float32` | float32 | float32 | A model that later adapters are trained on and merged into |
+
+`--save-dtype float32` implies float32 arithmetic.
+
+To stack adapters without accumulated rounding, keep every intermediate model in float32:
+
+```sh
+# Stage 1: merge the first adapter into the base and keep the exact result.
+trlx merge --base MODEL --adapter RUN_1/checkpoint-N --out merged-1 --save-dtype float32
+
+# Stage 2: train the next adapter on that model. Name the training dtype explicitly,
+# because the merged model's config now says float32.
+trlx kto --model merged-1 --dtype bfloat16 ...
+
+# Merge the second adapter. A float32 base stays float32 without an option.
+trlx merge --base merged-1 --adapter RUN_2/checkpoint-N --out merged-2
+```
+
+Each stage adds its update to an exact sum. The weights are rounded only when a
+16-bit run or server loads the model, once, however many stages came before.
+
+Both options load the base as float32, which needs twice the GPU memory of a 16-bit
+model, and `--save-dtype float32` writes a model twice the size. A float32 model's
+`config.json` states float32: a server or training run that should use 16-bit weights
+must name that dtype when it loads the model.
 
 `--tui` enables the full-screen display; `--no-tui` prints lines. Press `q` to close
 the display while training continues; Ctrl-C cancels. Display failures are recorded
