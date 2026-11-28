@@ -156,9 +156,34 @@ def run_metrics_report(method, records, *, completed_steps, planned_steps, range
                   for r in records if bool(r.get("eval")) == evaluation and not r.get("quality")
                   and key in r.get("log", {})}
         curves[name] = sorted(points.items())
+    # The history lists the evaluation metrics the recap selected, so both have one selection rule.
+    history = _evaluation_history(records, [(row["metric"], row["percentage"]) for row in recap
+                                            if row["metric"].startswith("eval_")])
     return dict(method=method, completed_steps=completed_steps, planned_steps=planned_steps,
                 recap=recap, recent_recap=recent, curves=curves, curve_labels=(train_label, eval_label),
-                notices=notices)
+                history=history, notices=notices)
+
+
+# Every ordinary evaluation by step, with each selected metric's value and its
+# difference from the step-zero baseline. `metrics` is [(key, percentage)]. A
+# missing or non-finite value is None, and so is every difference when step zero
+# holds no finite value: as in the recap, only the step-zero evaluation is a
+# baseline. The last record wins at a repeated step.
+def _evaluation_history(records, metrics):
+    by_step = {r["step"]: r.get("log", {}) for r in records if r.get("eval") and not r.get("quality")}
+
+    def value(step, key):
+        raw = by_step[step].get(key)
+        return raw if _finite(raw) else None
+
+    rows = []
+    for step in sorted(by_step):
+        values = {key: value(step, key) for key, _ in metrics}
+        deltas = {key: values[key] - value(0, key)
+                  if values[key] is not None and 0 in by_step and value(0, key) is not None else None
+                  for key, _ in metrics}
+        rows.append(dict(step=step, values=values, deltas=deltas))
+    return dict(metrics=[dict(key=key, percentage=percentage) for key, percentage in metrics], rows=rows)
 
 
 # A recap preserves the actual first/last records, including failed endpoints.
@@ -206,8 +231,11 @@ def _metric_comparisons(method, records, ranges):
         "dpo": [("eval_rewards/accuracies", "Evaluation preference accuracy", True),
                 ("rewards/accuracies", "Training preference accuracy", True),
                 ("rewards/margins", "Training reward margin", False)],
-        "kto": [("rewards/chosen", "Chosen reward", False),
-                ("rewards/rejected", "Rejected reward", False), ("kl", "KL", False)],
+        # Training values are one batch each; the evaluation values are the stable ones.
+        "kto": [("eval_rewards/chosen", "Evaluation chosen reward", False),
+                ("eval_rewards/rejected", "Evaluation rejected reward", False),
+                ("rewards/chosen", "Training chosen reward", False),
+                ("rewards/rejected", "Training rejected reward", False), ("kl", "KL", False)],
         "reward": [("eval_accuracy", "Evaluation accuracy", True),
                    ("accuracy", "Training accuracy", True)],
         # Reward itself is the headline pair for these methods.

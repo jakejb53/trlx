@@ -409,6 +409,10 @@ measurements, retaining steps and absolute/relative changes (accuracy in percent
 starts at its first logged value when no earlier comparison exists, never the whole-run average;
 evaluation starts at the step-zero baseline. Missing/non-finite values remain unavailable and non-finite
 observations remain explicit after recovery.
+Every report with an ordinary evaluation contains an evaluation history: one row per evaluation by step,
+with each evaluation metric of the recap and its `Baseline Δ` against step zero, unavailable without a
+finite step-zero value. Headers omit the `eval_` prefix. The table is at most 120 columns; further metrics
+continue in column groups that repeat the step column. No row limit applies.
 Every report contains training and evaluation ASCII charts of the headline pair (§2.4) spanning step zero
 through the current step, including retained resume history. The pair is fixed at 100 columns with 13 plot rows.
 Each Y axis fits its observed finite range; empty and constant series are explicit. Optimizer-step

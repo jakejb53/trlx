@@ -535,7 +535,8 @@ the advantage. `--num-completions-to-print N` limits how many are shown. Text a 
 function marked (section 3) is highlighted. Read these before trusting `reward`: they
 show whether a penalty fires on what you meant it to.
 
-Every evaluation and the completion produce a factual recap with loss charts; for RL
+Every evaluation and the completion produce a factual recap, an evaluation history with
+one row per evaluation, and charts of the headline pair; for RL
 the evaluation `reward` is the figure to watch, because it is measured on prompts
 the policy never trained on. `trlx show RUN_DIR` renders the same tables from any
 terminal.

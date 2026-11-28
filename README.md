@@ -140,8 +140,12 @@ reference copy of itself (with LoRA, the same model with adapters disabled), so 
 reward model is involved. They work best when the answers are close to what the model
 already produces: preflight warns when the mean per-token log-probability of the data
 under the starting model is below `[preflight].offpolicy_logp_per_token`, which means
-the model is being asked to prefer text it would not have written. Watch
-`rewards/accuracies` (how often chosen beats rejected) and `rewards/margins`.
+the model is being asked to prefer text it would not have written. For DPO, watch
+`rewards/accuracies` (how often chosen beats rejected) and `rewards/margins`. For KTO,
+watch `eval_rewards/margins`, the gap between the implied rewards of desirable and
+undesirable rows, with `eval_rewards/chosen` and `eval_rewards/rejected`. The KTO loss
+stays near half the class weights while the model is close to the reference, so it
+shows little.
 
 **Reward** trains a scorer, not a chatbot: the model's sequence-classification head
 learns to give `chosen` a higher score than `rejected`. The checkpoint must provide
@@ -600,8 +604,11 @@ All seven trainers provide a full pre-run scan. Startup findings distinguish
 measurements, preparation projections, and heuristics, and include their evidence. They never change
 training settings or select a checkpoint. Complete pre-run evidence is in `assessment.json`;
 training metrics remain in `metrics.jsonl`. Startup shows only problems, including disabled evaluation.
-Every evaluation and completion shows factual metric comparisons and training/evaluation loss charts,
-without assessment prose or tuning advice. The two charts occupy 100 columns with 13 plot rows;
+Every evaluation and completion shows factual metric comparisons, an evaluation history, and
+training/evaluation charts of the method's headline pair, without assessment prose or tuning advice.
+The evaluation history has one row per evaluation: its step, then each evaluation metric of the
+comparison with its `Baseline Δ` from step zero. It is up to 120 columns wide, and further metrics
+continue in a second group. The two charts occupy 100 columns with 13 plot rows;
 each uses its own observed Y range and the complete run through the current optimizer step, including
 resume history. Missing data is explicit; non-finite measurements break chart lines.
 Intermediate reports compare previous and latest values; final reports compare initial and latest values.
@@ -618,6 +625,98 @@ When ordinary evaluation is enabled, fresh runs measure the starting model at st
 same evaluation data as later evaluations. This adds one evaluation pass; resume keeps the original
 baseline. No extra flag or quality benchmark is needed. Final evaluation comparisons use that baseline;
 missing baselines and measurements before the final step are identified by their recorded steps.
+
+### Sample metric reports
+
+An SFT run at the evaluation of step 320 of 658:
+
+```
+Metrics — step 320/658
+  Metric                     Previous            Latest              Change
+  Training loss              2.92542 (step 280)  2.89273 (step 320)  -0.0326884 (-1.12%)
+  Evaluation loss            2.91785 (step 280)  2.9102 (step 320)   -0.00765133 (-0.262%)
+  Training token accuracy    41.86% (step 280)   41.95% (step 320)   +0.10 pp
+  Evaluation token accuracy  41.94% (step 280)   42.03% (step 320)   +0.08 pp
+
+Evaluation history
+  eval   loss  Baseline Δ  mean_token_accuracy  Baseline Δ
+     0  3.048      +0.000               40.55%    +0.00 pp
+    40  2.950      -0.099               41.59%    +1.05 pp
+    80  2.954      -0.094               41.53%    +0.98 pp
+   120  2.953      -0.096               41.52%    +0.97 pp
+   160  2.946      -0.103               41.53%    +0.98 pp
+   200  2.937      -0.111               41.67%    +1.13 pp
+   240  2.928      -0.120               41.76%    +1.21 pp
+   280  2.918      -0.130               41.94%    +1.40 pp
+   320  2.910      -0.138               42.03%    +1.48 pp
+
+                  TRAINING LOSS                                     EVALUATION LOSS                 
+  3.077 |* *          *             *           |    3.048 |*                                      |
+  3.056 |.*.*   *     .             .           |    3.037 | .                                     |
+  3.035 |.*.. * .  *  .*       *    .*          |    3.025 | .                                     |
+  3.013 |**** . ** .**..** **  .    ..          |    3.014 |  .                                    |
+  2.992 | *** *****.***..***** **  *.. *     *  |    3.002 |  .                                    |
+  2.971 | *** .**.*************** **.****** **  |    2.991 |   .                                   |
+  2.950 | **.***.***.*******.***.*****..*.******|    2.979 |   .                                   |
+  2.928 |   ********.*...**..**.*.******.******.|    2.968 |    .                                  |
+  2.907 |   **.*.************..*******.**.****.*|    2.956 |    .   ..*...*..                      |
+  2.886 |     * . * * .*    ***** ***.***** **.*|    2.945 |     *..         ..*..                 |
+  2.865 |       *     *     . *     ** *.** * *.|    2.933 |                      ..*...*..        |
+  2.843 |                   .        *  **  *  *|    2.922 |                               ..*..   |
+  2.822 |                   *           *       |    2.910 |                                    ..*|
+        +---------------------------------------+          +---------------------------------------+
+         0                  160              320            0                  160              320 
+                                           Optimizer step                                           
+* recorded value; dots connect observations; independent Y scales.
+```
+
+A KTO run at the evaluation of step 160 of 178. A GRPO or RLOO report has the same form, with
+`reward` and `eval_reward` as the headline pair:
+
+```
+Metrics — step 160/178
+  Metric                      Previous             Latest                Change
+  Training reward margin      1.41101 (step 140)   1.65533 (step 160)    +0.244318 (+17.3%)
+  Evaluation reward margin    1.78232 (step 140)   2.37943 (step 160)    +0.597112 (+33.5%)
+  Evaluation chosen reward    -0.82764 (step 140)  -0.990722 (step 160)  -0.163082 (-19.7%)
+  Evaluation rejected reward  -2.60996 (step 140)  -3.37016 (step 160)   -0.760194 (-29.1%)
+  Training chosen reward      -2.38788 (step 140)  -1.51706 (step 160)   +0.870814 (+36.5%)
+  Training rejected reward    -3.79888 (step 140)  -3.17239 (step 160)   +0.626496 (+16.5%)
+  KL                          0 (step 140)         0 (step 160)          +0
+  loss                        0.571937 (step 140)  0.60045 (step 160)    +0.0285128 (+4.99%)
+  eval_loss                   0.437214 (step 140)  0.43373 (step 160)    -0.00348377 (-0.797%)
+
+Evaluation history
+  eval  rewards/margins  Baseline Δ  rewards/chosen  Baseline Δ  rewards/rejected  Baseline Δ   loss  Baseline Δ
+     0            0.000      +0.000           0.000      +0.000             0.000      +0.000  0.542      +0.000
+    20            0.374      +0.374          -1.184      -1.184            -1.558      -1.558  0.515      -0.027
+    40            2.086      +2.086          -3.783      -3.783            -5.869      -5.869  0.524      -0.019
+    60            1.241      +1.241          -1.223      -1.223            -2.465      -2.465  0.476      -0.067
+    80            1.775      +1.775          -1.327      -1.327            -3.102      -3.102  0.472      -0.070
+   100            2.056      +2.056          -1.369      -1.369            -3.426      -3.426  0.463      -0.080
+   120            1.948      +1.948          -1.202      -1.202            -3.150      -3.150  0.456      -0.086
+   140            1.782      +1.782          -0.828      -0.828            -2.610      -2.610  0.437      -0.105
+   160            2.379      +2.379          -0.991      -0.991            -3.370      -3.370  0.434      -0.109
+
+              TRAINING REWARD MARGIN                            EVALUATION REWARD MARGIN            
+  6.664 |                      *                |    2.379 |                                      *|
+  5.809 |         *         *  . *              |    2.181 |          *                         .. |
+  4.955 |         *         .  . .*             |    1.983 |         . .          ..*...*..   ..   |
+  4.100 |         **        .  . ..       *     |    1.785 |         .  .      *..         ..*     |
+  3.245 |        **.  *   * . *. .. **   *.  *  |    1.586 |        .   .    ..                    |
+  2.391 |        * .***  *.*. *. ***** ****  ***|    1.388 |        .    . ..                      |
+  1.536 |     **** ***********.***.*.***..****.*|    1.190 |       .      *                        |
+  0.681 |   *****  *..** ..**.*  .***** ** ***.*|    0.991 |       .                               |
+ -0.173 |*****..*  .**    * **   *            * |    0.793 |      .                                |
+ -1.028 |     **   *.                         . |    0.595 |      .                                |
+ -1.883 |           *                         . |    0.397 |    .*                                 |
+ -2.738 |                                     . |    0.198 |  ..                                   |
+ -3.592 |                                     * |    0.000 |*.                                     |
+        +---------------------------------------+          +---------------------------------------+
+         0                  80               160            0                  80               160 
+                                           Optimizer step                                           
+* recorded value; dots connect observations; independent Y scales.
+```
 
 Training and `check` require the following explicit block, supplied by new `trlx init` configurations.
 Add it to older configs; initialization with `--force` replaces the entire file.

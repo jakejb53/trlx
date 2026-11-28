@@ -837,13 +837,71 @@ def _loss_charts(curves, completed_steps, labels):
     return lines
 
 
-# Every evaluation and completion shows factual comparisons and full-history headline charts.
+# The evaluation history is wider than the rest of the report (SPEC 2.11): one
+# line per evaluation is only readable when the metrics sit side by side.
+_HISTORY_WIDTH = 120
+
+
+# One row per evaluation: its step, then each selected metric with its Baseline Δ
+# (difference from step zero). Headers drop the `eval_` prefix because every
+# column is an evaluation metric. Metric pairs that do not fit _HISTORY_WIDTH
+# continue in further column groups, each repeating the step column. Returns no
+# lines when the run has no evaluation or no selected evaluation metric.
+def _history_lines(history):
+    if not history or not history["metrics"] or not history["rows"]:
+        return []
+
+    def cell(number, percentage, signed):
+        if number is None:
+            return "unavailable"
+        if percentage:
+            return f"{100 * number:+.2f} pp" if signed else f"{100 * number:.2f}%"
+        return f"{number:+.3f}" if signed else f"{number:.3f}"
+
+    steps = ["eval", *(str(row["step"]) for row in history["rows"])]
+    pairs = []
+    for metric in history["metrics"]:
+        key, percentage = metric["key"], metric["percentage"]
+        pairs.append(([key.removeprefix("eval_"), *(cell(row["values"][key], percentage, False)
+                                                    for row in history["rows"])],
+                      ["Baseline Δ", *(cell(row["deltas"][key], percentage, True) for row in history["rows"])]))
+
+    def width(column):
+        return max(map(len, column))
+
+    # Greedy grouping keeps a metric beside its own Baseline Δ.
+    groups, current, used = [], [], 2 + width(steps)
+    for pair in pairs:
+        needed = sum(2 + width(column) for column in pair)
+        if current and used + needed > _HISTORY_WIDTH:
+            groups.append(current)
+            current, used = [], 2 + width(steps)
+        current.append(pair)
+        used += needed
+    groups.append(current)
+    lines = []
+    for number, group in enumerate(groups, 1):
+        if lines:
+            lines.append("")
+        lines.append("Evaluation history" + (f" ({number}/{len(groups)})" if len(groups) > 1 else ""))
+        columns = [steps, *(column for pair in group for column in pair)]
+        sizes = [width(column) for column in columns]
+        lines.extend("  " + "  ".join(column[index].rjust(size) for column, size in zip(columns, sizes))
+                     for index in range(len(steps)))
+    return lines
+
+
+# Every evaluation and completion shows factual comparisons, the evaluation history, and
+# full-history headline charts.
 def render_metrics_report(report, *, final=False):
     title = "Final metrics" if final else "Metrics"
     lines = [f"{title} — step {report['completed_steps']}/{report['planned_steps']}"]
     rows = report["recap"] if final else report["recent_recap"]
     lines.extend(_recap_lines(rows, final=final, width=100))
     lines.append("")
+    history = _history_lines(report.get("history"))
+    if history:
+        lines.extend([*history, ""])
     lines.extend(_loss_charts(report["curves"], report["completed_steps"], report["curve_labels"]))
     for notice in report["notices"]:
         lines.extend(_assessment_paragraph(notice, 100))
