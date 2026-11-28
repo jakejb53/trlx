@@ -420,6 +420,9 @@ trlx merge --base BASE --adapter ADAPTER --out merged-model
 # Merge at full precision: an exact float32 model to stack further adapters on.
 trlx merge --base BASE --adapter ADAPTER --out merged-f32 --save-dtype float32
 
+# Last merge on a float32 model: write a 16-bit model to serve.
+trlx merge --base merged-f32 --adapter ADAPTER --out final-model --save-dtype bfloat16
+
 # Generate replay data locally.
 trlx replay-build --model MODEL --prompts prompts.jsonl --out replay.jsonl --max-tokens 256
 
@@ -1050,12 +1053,18 @@ each weight, and a 16-bit weight cannot hold the sum exactly, so every merge rou
 When a second adapter is trained on a merged model and merged again, the second merge
 rounds weights that the first merge already rounded, and the error grows with each stage.
 
-`trlx merge` always computes the sum in float32. `--save-dtype float32` removes the rounding:
+`trlx merge` always computes the sum in float32. `--save-dtype` sets the dtype it is saved in:
 
 | Option | Saved model | Use it for |
 | --- | --- | --- |
-| none | Base checkpoint's dtype: the exact sum, rounded once | A final model |
+| none | The base checkpoint's dtype, whatever that is | A single merge on a 16-bit base |
 | `--save-dtype float32` | float32: the exact sum | A model that later adapters are trained on and merged into |
+| `--save-dtype bfloat16` | bfloat16: the exact sum, rounded once | The final model of a float32 chain, for 16-bit serving |
+
+**The default follows the base, not the original model.** A merge without `--save-dtype`
+on a float32 base writes another float32 model, also when it is the last stage. That model
+is twice the size, and a 16-bit server reports a dtype mismatch for every tensor when it
+loads it. The last merge of a float32 chain needs `--save-dtype bfloat16`.
 
 To stack adapters without accumulated rounding, keep every intermediate model in float32:
 
@@ -1067,12 +1076,16 @@ trlx merge --base MODEL --adapter RUN_1/checkpoint-N --out merged-1 --save-dtype
 # because the merged model's config now says float32.
 trlx kto --model merged-1 --dtype bfloat16 ...
 
-# Merge the second adapter. A float32 base stays float32 without an option.
+# More stages to come: merge the second adapter. A float32 base stays float32 without an option.
 trlx merge --base merged-1 --adapter RUN_2/checkpoint-N --out merged-2
+
+# Last stage: write the 16-bit model to serve.
+trlx merge --base merged-1 --adapter RUN_2/checkpoint-N --out final --save-dtype bfloat16
 ```
 
-Each stage adds its update to an exact sum. The weights are rounded only when a
-16-bit run or server loads the model, once, however many stages came before.
+Each stage adds its update to an exact sum. The weights are rounded once, however many
+stages came before: by the final `--save-dtype bfloat16` merge, or when a 16-bit training
+run loads an intermediate float32 model.
 
 `--save-dtype float32` loads the base as float32, which needs twice the GPU memory of a
 16-bit model, and writes a model twice the size. A float32 model's

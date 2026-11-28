@@ -344,15 +344,19 @@ def build_parser(method=None):
                                    "checkpoint's dtype. --save-dtype float32 keeps the float32 result, for a later "
                                    "merge on top of this one. It needs GPU memory for a float32 copy of the model and "
                                    "writes a float32 model; whatever loads that model must name a smaller dtype "
-                                   "explicitly to run in one.",
+                                   "explicitly to run in one. --save-dtype bfloat16 rounds the result to bfloat16 "
+                                   "whatever the base's dtype: use it for the last merge on a float32 base, to get "
+                                   "a 16-bit model for serving.",
                        epilog="Examples:\n  trlx merge --base BASE --adapter ADAPTER --out merged-model\n"
-                              "  trlx merge --base BASE --adapter ADAPTER --out merged-model --save-dtype float32")
+                              "  trlx merge --base BASE --adapter ADAPTER --out merged-model --save-dtype float32\n"
+                              "  trlx merge --base FLOAT32-MERGE --adapter ADAPTER --out final-model --save-dtype bfloat16")
     p.add_argument("--base", required=True, help="base model path")
     p.add_argument("--adapter", required=True, help="adapter directory")
     p.add_argument("--out", required=True, help="output directory")
-    p.add_argument("--save-dtype", choices=("auto", "float32"),
+    p.add_argument("--save-dtype", choices=("auto", "float32", "bfloat16"),
                    help="dtype of the saved model: auto is the base checkpoint's dtype (the behaviour when omitted); "
-                        "float32 keeps the exact float32 result")
+                        "float32 keeps the exact float32 result; bfloat16 rounds the result to bfloat16, for the "
+                        "final merge on a float32 base")
     p.add_argument("--force", action="store_true", help="replace the output directory and all its contents, including inputs")
     p.add_argument("--no-staging", action="store_true",
                    help="write directly; failure can destroy old output; unavailable when replacing an input or its ancestor")

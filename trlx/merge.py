@@ -11,6 +11,9 @@ weight computes the sum in float32 and rounds it once. A default merge is
 therefore already correctly rounded to the base checkpoint's dtype.
 `--save-dtype float32` loads the base as float32 and keeps the float32 sum,
 so a later merge on top of this one adds to exact weights.
+`--save-dtype bfloat16` casts the merged weights to bfloat16 before saving.
+It ends a chain of float32 merges: the exact float32 sum of the base and
+every adapter is rounded once, into a model for 16-bit serving.
 """
 
 import pathlib
@@ -62,10 +65,10 @@ def _check_direct_inputs(target, base, adapter):
 
 
 # Validate trained adapter weights before publishing the model and its processor together.
-# `save_dtype` is None (option absent), "auto" (the base checkpoint's dtype), or "float32".
+# `save_dtype` is None (option absent), "auto" (the base checkpoint's dtype), "float32", or "bfloat16".
 def merge(base, adapter, out, *, force=False, no_staging=False, save_dtype=None, progress=None):
-    if save_dtype not in (None, "auto", "float32"):
-        raise TrlxError(f"--save-dtype must be auto or float32, got {save_dtype!r}")
+    if save_dtype not in (None, "auto", "float32", "bfloat16"):
+        raise TrlxError(f"--save-dtype must be auto, float32, or bfloat16, got {save_dtype!r}")
     try:
         target = validate_output(out, force, directory=True)
     except DatasetError as e:
@@ -78,8 +81,8 @@ def merge(base, adapter, out, *, force=False, no_staging=False, save_dtype=None,
     with stage(progress, f"reading adapter configuration {adapter}"):
         task_type = adapter_check.task_type(adapter)
     kind = model.SEQUENCE_CLASSIFICATION if task_type == "SEQ_CLS" else model.CAUSAL
-    # dtype "auto" keeps the base checkpoint's own dtype. A merge never lowers the
-    # weights' precision below the checkpoint's; float32 is the only other choice.
+    # dtype "auto" loads the base in its checkpoint's own dtype, so the sum is computed at
+    # the base's precision. Only --save-dtype float32 loads a wider dtype than the checkpoint's.
     spec = ModelSpec(path=base, dtype="float32" if save_dtype == "float32" else "auto", trust_remote_code=None,
                      attn_implementation=None)
     base_model = model.load_model(spec, kind, device_map="auto", progress=progress)
@@ -102,6 +105,11 @@ def merge(base, adapter, out, *, force=False, no_staging=False, save_dtype=None,
     try:
         with stage(progress, "merging adapter weights"):
             merged = peft_model.merge_and_unload()
+        if save_dtype == "bfloat16":
+            # The requested rounding happens here, after the sum, so a float32 base gives
+            # the exact sum rounded once. A bfloat16 base is unchanged by the cast.
+            with stage(progress, "casting merged weights to bfloat16"):
+                merged = merged.to(dtype=torch.bfloat16)
     except torch.cuda.OutOfMemoryError as e:
         raise TrlxError(f"{adapter}: CUDA memory exhausted merging adapter; free GPU memory") from e
     # In-place replacement is staged, so save_pretrained can still read input assets.
