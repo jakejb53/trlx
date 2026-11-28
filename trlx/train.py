@@ -164,19 +164,22 @@ def _supervise_generated(args, document, source, physical, strategy_flag):
             summary = kto_data.build(planned.generation, plan, run_dir, seed, functions, prompts,
                                      no_staging=no_staging, progress=progress)
             # From here the data files exist, so every stop names the command that trains on them.
-            resume = {"weights": None}
+            resume = {"weights": None, "cancelled": False}
             try:
                 code = _train_on_generated(args, document, source, physical, strategy, why, run_dir, summary,
                                            resume, progress)
             except KeyboardInterrupt:
-                _print_resume(progress, _resume_command(args, summary, resume["weights"]))
+                _print_resume(progress, _resume_notice(args, summary, resume["weights"]))
                 raise
             except Exception as error:
                 # A note is part of the failure report, which is printed after this function unwinds.
-                error.add_note(_resume_command(args, summary, resume["weights"]))
+                error.add_note(_resume_notice(args, summary, resume["weights"]))
                 raise
             if code:
-                _print_resume(progress, _resume_command(args, summary, resume["weights"]))
+                _print_resume(progress, _resume_notice(args, summary, resume["weights"]))
+            elif not resume["cancelled"]:
+                # A completed run points at the file; a cancelled review already printed the command.
+                _print_resume(progress, _resume_pointer(run_dir / kto_data.RESUME))
             return code
         except OSError as e:
             raise TrlxError(f"{e.filename or run_dir}: training supervisor I/O failed: {e}; "
@@ -186,11 +189,16 @@ def _supervise_generated(args, document, source, physical, strategy_flag):
 # The part of a generated-data run that follows publication of its data files:
 # assessment, review, and training. `resume["weights"]` receives the class weights
 # as soon as they are derived (None while unknown or when the operator set them),
-# so the caller can name them in the resume command after any stop.
+# so the caller can name them in the resume command after any stop, and
+# `resume["cancelled"]` becomes True when the operator quits at the review.
 def _train_on_generated(args, document, source, physical, strategy, why, run_dir, summary, resume, progress):
     final = kto_data.training_document(document, summary.train_path, summary.eval_path)
     weights = kto_data.apply_weights(final, summary)
     resume["weights"] = weights
+    # The resume command is complete once the weights are known. It is kept in the run
+    # directory because the review scrolls away during training, and a run that succeeds
+    # can still need the command to train again with other settings.
+    resume_path = _write_resume(args, summary, weights)
     # As _create_run_dir: the snapshot's output_dir is the run, not the operator's parent.
     final["output_dir"] = str(run_dir)
     cfg = config_mod.from_document(final, args.command, path=source)
@@ -209,14 +217,17 @@ def _train_on_generated(args, document, source, physical, strategy, why, run_dir
         weights = kto_data.derive_weights(retained["desirable"], retained["undesirable"])
         final["desirable_weight"], final["undesirable_weight"] = weights
         resume["weights"] = weights
+        resume_path = _write_resume(args, summary, weights)
         cfg = config_mod.from_document(final, args.command, path=source)
         truncated = []
         assessment_report = _assess(cfg, len(physical), truncated=truncated, progress=progress)
     else:
         retained = None
     if not review.confirm(cfg, progress=progress, assessment=assessment_report, truncated=truncated,
-                          preface=kto_data.render_summary(summary, weights, retained)):
-        _print_resume(progress, _resume_command(args, summary, resume["weights"]))
+                          preface=kto_data.render_summary(summary, weights, retained),
+                          notice=f"\n{_resume_pointer(resume_path)}\n"):
+        _print_resume(progress, _resume_notice(args, summary, resume["weights"]))
+        resume["cancelled"] = True
         if progress is not None:
             progress.finish("cancelled")
         return 0
@@ -242,7 +253,25 @@ def _resume_command(args, summary, weights):
         command += ["--desirable-weight", repr(weights[0]), "--undesirable-weight", repr(weights[1])]
     # argv[0] is the method name, already in `command`.
     command += options.without_generation_options(args.argv[1:], args.command)
-    return f"generated data kept in {summary.directory}; resume with:\n{shlex.join(command)}"
+    return shlex.join(command)
+
+
+# What a stopped run prints: where the data is and the command itself.
+def _resume_notice(args, summary, weights):
+    return f"generated data kept in {summary.directory}; resume with:\n{_resume_command(args, summary, weights)}"
+
+
+# Publishes the resume command as RESUME in the run directory, one line, and returns its path.
+def _write_resume(args, summary, weights):
+    path = summary.directory / kto_data.RESUME
+    run_dirs.write_atomic(path, _resume_command(args, summary, weights) + "\n",
+                          no_staging=getattr(args, "no_staging", False))
+    return path
+
+
+# The line that points the operator at the saved resume command.
+def _resume_pointer(path):
+    return f"The command that trains on this generated data again is saved in {path}"
 
 
 # Prints the resume command as the last output of a run that ends without a failure report.

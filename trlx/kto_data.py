@@ -44,6 +44,8 @@ LABELLED = "kto-labelled.jsonl"
 RENDERED = "kto-labelled.txt"
 TRAIN = "kto-train.jsonl"
 EVAL = "kto-eval.jsonl"
+# The command that trains on the generated files again (train._resume_command).
+RESUME = "resume-run.txt"
 
 # A verdict is a standalone word, so "No" inside "Nothing" or "Know" does not count.
 _VERDICT = re.compile(r"\b(yes|no)\b", re.IGNORECASE)

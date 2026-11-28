@@ -921,7 +921,9 @@ def _truncated_entry(entries, selector):
 # present the prompt offers to list and print them, which never starts the run.
 # `preface` is text shown above the settings, for facts the review depends on
 # that are not settings (the generated-data summary).
-def confirm(cfg, *, progress=None, assessment=None, truncated=(), preface=None):
+# `notice`, when given, is written directly above the prompt, after the settings and
+# the assessment, for information the operator needs at the moment of the decision.
+def confirm(cfg, *, progress=None, assessment=None, truncated=(), preface=None, notice=None):
     suspended = progress.suspended() if progress is not None else contextlib.nullcontext()
     with suspended:
         try:
@@ -933,6 +935,8 @@ def confirm(cfg, *, progress=None, assessment=None, truncated=(), preface=None):
             sys.stdout.write(render(cfg))
             if assessment is not None:
                 sys.stdout.write(render_assessment(assessment, cfg))
+            if notice is not None:
+                sys.stdout.write(notice)
             view = (f", v to list the {len(truncated):,} rows that will lose tokens," if truncated else "")
             while True:
                 sys.stdout.write(f"\nPress Enter to continue{view} or q to quit: ")

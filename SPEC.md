@@ -223,6 +223,7 @@ by `-`; leading/trailing punctuation is removed. Exact inputs remain in the snap
   quality.jsonl    independent evaluation rounds with individual inputs, outputs, and scores
   synthetic-eval.jsonl  optional run-owned CPT summaries, retained across resume
   kto-samples.jsonl, kto-labelled.jsonl, kto-labelled.txt, kto-train.jsonl, kto-eval.jsonl  generated KTO data (§2.12)
+  resume-run.txt   command that trains on the generated KTO data again (§2.12)
   verify.json
   checkpoint-N/    TRL checkpoint
 ```
@@ -510,10 +511,12 @@ The snapshot records `split = false`, both files as
 `dataset_train` and `dataset_eval`, and the weights used; resume reuses them and never
 regenerates. Cancelling at the review keeps the run directory.
 
-A generated run that stops after its data files exist, by cancellation at the review, by an
-error, or by interruption, names the command that trains on them: the original command line
-with its generation options replaced by `--dataset-train`, `--dataset-eval`, and the derived
-weights. Other options are repeated as given.
+The resume command trains on the generated files again: the original command line with its
+generation options replaced by `--dataset-train`, `--dataset-eval`, and the derived weights.
+Other options are repeated as given. It is saved as `resume-run.txt` in the run directory
+before the review (§1.1 publication policy). The review names that file directly above its
+prompt, and a completed run names it again. A run that stops after its data files exist, by
+cancellation at the review, by an error, or by interruption, prints the command itself.
 
 ## 3. dataset
 
