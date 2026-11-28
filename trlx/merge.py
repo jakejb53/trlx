@@ -5,13 +5,12 @@ runs the adapter-load check, and only then merges. A merge that passed the
 check is a merge of the trained weights; one that failed would have written
 the base model unchanged, so failure is fatal before anything is written.
 
-Precision. PEFT computes the adapter update and adds it in the dtype of the
-loaded weights, and on a GPU it does not upcast a half-precision model. By
-default that dtype is the base checkpoint's own. `--compute-dtype float32`
-loads the base as float32, so the update and the sum are exact in float32 and
-are rounded once when the result is cast back to the checkpoint's dtype.
-`--save-dtype float32` keeps the float32 result instead, so a later merge on
-top of this one adds to an exact sum.
+Precision. Adapter weights are float32 even under a half-precision base, so
+PEFT computes the update in float32, and its in-place add to a half-precision
+weight computes the sum in float32 and rounds it once. A default merge is
+therefore already correctly rounded to the base checkpoint's dtype.
+`--save-dtype float32` loads the base as float32 and keeps the float32 sum,
+so a later merge on top of this one adds to exact weights.
 """
 
 import pathlib
@@ -63,17 +62,10 @@ def _check_direct_inputs(target, base, adapter):
 
 
 # Validate trained adapter weights before publishing the model and its processor together.
-# `compute_dtype` and `save_dtype` are None (option absent), "auto" (the base
-# checkpoint's dtype), or "float32". Saving float32 implies computing in it.
-def merge(base, adapter, out, *, force=False, no_staging=False, compute_dtype=None, save_dtype=None, progress=None):
-    for flag, value in (("--compute-dtype", compute_dtype), ("--save-dtype", save_dtype)):
-        if value not in (None, "auto", "float32"):
-            raise TrlxError(f"{flag} must be auto or float32, got {value!r}")
-    keep_float32 = save_dtype == "float32"
-    if keep_float32 and compute_dtype == "auto":
-        raise TrlxError("--save-dtype float32 stores a float32 computation, but --compute-dtype auto computes in the "
-                        "base checkpoint's dtype; remove --compute-dtype or set it to float32")
-    in_float32 = keep_float32 or compute_dtype == "float32"
+# `save_dtype` is None (option absent), "auto" (the base checkpoint's dtype), or "float32".
+def merge(base, adapter, out, *, force=False, no_staging=False, save_dtype=None, progress=None):
+    if save_dtype not in (None, "auto", "float32"):
+        raise TrlxError(f"--save-dtype must be auto or float32, got {save_dtype!r}")
     try:
         target = validate_output(out, force, directory=True)
     except DatasetError as e:
@@ -88,16 +80,8 @@ def merge(base, adapter, out, *, force=False, no_staging=False, compute_dtype=No
     kind = model.SEQUENCE_CLASSIFICATION if task_type == "SEQ_CLS" else model.CAUSAL
     # dtype "auto" keeps the base checkpoint's own dtype. A merge never lowers the
     # weights' precision below the checkpoint's; float32 is the only other choice.
-    spec = ModelSpec(path=base, dtype="float32" if in_float32 else "auto", trust_remote_code=None,
+    spec = ModelSpec(path=base, dtype="float32" if save_dtype == "float32" else "auto", trust_remote_code=None,
                      attn_implementation=None)
-    restore_dtype = None
-    if in_float32 and not keep_float32:
-        # The loaded model will report float32, so the dtype to return to is read from the checkpoint's config.
-        stored = getattr(model.load_config(spec, progress=progress), "dtype", None)
-        restore_dtype = getattr(torch, stored, None) if isinstance(stored, str) else stored
-        if not isinstance(restore_dtype, torch.dtype):
-            raise TrlxError(f"{base}: the model config does not state the checkpoint's dtype, so the float32 result "
-                            "cannot be cast back to it; use --save-dtype float32 to keep the float32 result")
     base_model = model.load_model(spec, kind, device_map="auto", progress=progress)
     print(f"loaded {type(base_model).__name__} from {base}")
 
@@ -118,10 +102,6 @@ def merge(base, adapter, out, *, force=False, no_staging=False, compute_dtype=No
     try:
         with stage(progress, "merging adapter weights"):
             merged = peft_model.merge_and_unload()
-        if restore_dtype is not None and restore_dtype != torch.float32:
-            # The one rounding of this merge: the exact float32 sum to the checkpoint's dtype.
-            with stage(progress, f"casting merged weights to {str(restore_dtype).removeprefix('torch.')}"):
-                merged = merged.to(dtype=restore_dtype)
     except torch.cuda.OutOfMemoryError as e:
         raise TrlxError(f"{adapter}: CUDA memory exhausted merging adapter; free GPU memory") from e
     # In-place replacement is staged, so save_pretrained can still read input assets.

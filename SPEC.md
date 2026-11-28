@@ -100,7 +100,7 @@ counts instead of changing Accelerate's batch protocol. Checkpoint failures iden
 | `trlx show <run> [--tui]` | Renders a run's `metrics.jsonl` with the same renderers. |
 | `trlx check <method> [--config <path>] [options]` | Preflight only, with the same training-setting overrides. |
 | `trlx verify <checkpoint> --base <model>` | Artifact checks only. |
-| `trlx merge --base <model> --adapter <dir> --out <dir> [--compute-dtype auto\|float32] [--save-dtype auto\|float32]` | Merge with adapter-load check. Both options default to the base checkpoint's dtype (`auto`). `--compute-dtype float32` computes the merge in float32 and casts the result to the checkpoint's dtype. `--save-dtype float32` saves the float32 result and implies float32 computation; with an explicit `--compute-dtype auto` it is an error. |
+| `trlx merge --base <model> --adapter <dir> --out <dir> [--save-dtype auto\|float32]` | Merge with adapter-load check. The merge is computed in float32. `--save-dtype auto` (the default) saves the result in the base checkpoint's dtype; `float32` loads the base as float32 and saves the float32 result. |
 | `trlx replay-build --model <path\|name> [--endpoint <url>] --prompts <dataset> --out <path> --max-tokens <n>` | Samples a model on prompts, writes a `messages` dataset. `--model` is a local path or HF id, or with `--endpoint` the served model name; the endpoint takes the connection flags of `dataset chat`. |
 
 Methods: `sft`, `dpo`, `grpo`, `kto`, `rloo`, `reward`, `distillation`. Stable TRL trainers only.

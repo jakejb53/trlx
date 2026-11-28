@@ -30,7 +30,7 @@ def _cmd_merge(args):
     from trlx import merge
 
     merge.merge(args.base, args.adapter, args.out, force=args.force, no_staging=args.no_staging,
-                compute_dtype=args.compute_dtype, save_dtype=args.save_dtype, progress=args.progress)
+                save_dtype=args.save_dtype, progress=args.progress)
     return 0
 
 
@@ -340,24 +340,19 @@ def build_parser(method=None):
                                    "model is expected: serving, evaluation, or further training without PEFT. "
                                    "Existing output requires --force; replacing the base or adapter in place also "
                                    "requires disk staging, so --no-staging is rejected there.\n\n"
-                                   "By default the merge is computed and saved in the base checkpoint's dtype. "
-                                   "--compute-dtype float32 computes the merge in float32 and rounds the result once "
-                                   "to the checkpoint's dtype. --save-dtype float32 also keeps the result in float32, "
-                                   "for a later merge on top of this one. Either needs GPU memory for a float32 copy "
-                                   "of the model; --save-dtype float32 writes a float32 model, and whatever loads it "
-                                   "must name a smaller dtype explicitly to run in one.",
+                                   "The merge is computed in float32 and, by default, rounded once to the base "
+                                   "checkpoint's dtype. --save-dtype float32 keeps the float32 result, for a later "
+                                   "merge on top of this one. It needs GPU memory for a float32 copy of the model and "
+                                   "writes a float32 model; whatever loads that model must name a smaller dtype "
+                                   "explicitly to run in one.",
                        epilog="Examples:\n  trlx merge --base BASE --adapter ADAPTER --out merged-model\n"
-                              "  trlx merge --base BASE --adapter ADAPTER --out merged-model --compute-dtype float32\n"
                               "  trlx merge --base BASE --adapter ADAPTER --out merged-model --save-dtype float32")
     p.add_argument("--base", required=True, help="base model path")
     p.add_argument("--adapter", required=True, help="adapter directory")
     p.add_argument("--out", required=True, help="output directory")
-    p.add_argument("--compute-dtype", choices=("auto", "float32"),
-                   help="dtype of the merge arithmetic: auto is the base checkpoint's dtype (the behaviour when "
-                        "omitted); float32 computes exactly and rounds once to the checkpoint's dtype")
     p.add_argument("--save-dtype", choices=("auto", "float32"),
                    help="dtype of the saved model: auto is the base checkpoint's dtype (the behaviour when omitted); "
-                        "float32 keeps the float32 result and implies --compute-dtype float32")
+                        "float32 keeps the exact float32 result")
     p.add_argument("--force", action="store_true", help="replace the output directory and all its contents, including inputs")
     p.add_argument("--no-staging", action="store_true",
                    help="write directly; failure can destroy old output; unavailable when replacing an input or its ancestor")
