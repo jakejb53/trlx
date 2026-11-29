@@ -8,6 +8,7 @@ This package imports nothing from trl or trlx; tests/test_imports.py enforces it
 """
 
 import argparse
+import json
 import os
 import sys
 
@@ -255,12 +256,35 @@ def _cmd_judge(args):
     # The output keeps every reply, so the client keeps no per-response files.
     endpoint = Endpoint(args.endpoint, args.model, api_key, args.timeout, args.retries, save_responses=False)
     prompt = load_prompt(args.prompt, required=("text",), allowed=("text",))
-    data, dropped = judge.judge(
-        read_rows(args.input, progress=args.progress), endpoint, prompt, column=args.column, name=args.name,
-        votes=args.n, max_tokens=args.max_tokens, concurrency=args.concurrency, progress=args.progress,
-    )
+    source = read_rows(args.input, progress=args.progress)
+    # Completed rows go to this file at once, unstaged and always JSONL, so the verdicts
+    # can be followed while the run lasts and survive a run that is stopped. It is
+    # removed only after the complete output is published.
+    partial = f"{args.out}.partial.jsonl"
+    if os.path.lexists(partial) and not args.force:
+        raise DatasetError(f"{partial}: exists, from a judge run that did not finish; it holds that run's "
+                           "verdicts. Remove or rename it, or pass --force to replace it")
+    try:
+        rows_file = open(partial, "w", encoding="utf-8")
+    except OSError as error:
+        raise DatasetError(f"{partial}: cannot create the file for completed rows: {error.strerror or error}") from error
+    with rows_file:
+        print(f"completed rows are appended to {partial}", file=sys.stderr)
+
+        def keep(row):
+            try:
+                rows_file.write(json.dumps(row, ensure_ascii=False) + "\n")
+                rows_file.flush()
+            except OSError as error:
+                raise DatasetError(f"{partial}: cannot write a completed row: {error.strerror or error}") from error
+
+        data, dropped = judge.judge(
+            source, endpoint, prompt, column=args.column, name=args.name, votes=args.n,
+            max_tokens=args.max_tokens, concurrency=args.concurrency, progress=args.progress, on_row=keep,
+        )
     write_rows(args.out, data, [args.input], force=args.force,
                no_staging=args.no_staging, progress=args.progress)
+    os.remove(partial)
     counts = {answer: sum(row[args.name] == answer for row in data) for answer in ("Yes", "No", "Split")}
     print(f"{len(data)} rows judged {args.n} times each and written to {args.out}: {counts['Yes']} all Yes, "
           f"{counts['No']} all No, {counts['Split']} split; {dropped} left out after dropped requests",
@@ -805,7 +829,11 @@ def build_parser():
             "verdicts differ), NAME_yes (the share of Yes verdicts, 0 to 1), and NAME_votes,\n"
             "NAME_reply, NAME_reasoning (lists in request order). No existing column changes;\n"
             "select rows afterwards with dataset filter. A row with a request that is dropped\n"
-            "after its retries is left out and counted. Existing NAME columns are an error.",
+            "after its retries is left out and counted. Existing NAME columns are an error.\n\n"
+            "While it runs, stderr shows a tally of the completed rows by verdict, and each\n"
+            "completed row is appended at once to OUT.partial.jsonl. That file stays when the\n"
+            "run is stopped or fails, and is removed after the complete output is published.\n"
+            "A partial file left by an earlier run is an error unless --force is given.",
             "  dataset judge candidates.jsonl --out judged.jsonl --name strict \\\n"
             "    --prompt strict.prompt --endpoint http://localhost:8000/v1 --n 8 --max-tokens 2048\n"
             "  dataset judge notes.jsonl --out judged.jsonl --name clear --column text \\\n"

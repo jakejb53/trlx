@@ -34,6 +34,22 @@ def columns(name):
     return (name, f"{name}_yes", f"{name}_votes", f"{name}_reply", f"{name}_reasoning")
 
 
+# Rows completed between two tally notes. A display constant.
+_TALLY_EVERY = 25
+
+
+# One input row with the columns(name) added from its replies, which are in
+# request order and all hold a verdict (accept() rejected the others).
+def _judged(row, name, received):
+    answers = [verdict(reply.content) for reply in received]
+    return {**row,
+            name: answers[0] if len(set(answers)) == 1 else "Split",
+            f"{name}_yes": round(answers.count("Yes") / len(answers), 3),
+            f"{name}_votes": answers,
+            f"{name}_reply": [reply.content for reply in received],
+            f"{name}_reasoning": [reply.reasoning for reply in received]}
+
+
 # Sends the `column` text of every row to the judge `votes` times, each request
 # the same: `prompt` with its {text} placeholder filled, as the only user message.
 # Returns (rows, dropped): each input row with the columns(name) added, in input
@@ -43,7 +59,12 @@ def columns(name):
 # verdict all requests agreed on, or "Split" when they differ. No existing column
 # changes: a caller selects rows with the new columns afterwards.
 # Every row is validated before the first request.
-def judge(rows, endpoint, prompt, *, column, name, votes, max_tokens, concurrency, progress=None):
+# While requests run, a tally of the completed rows by verdict is reported every
+# _TALLY_EVERY rows, and `on_row(judged row)` runs once per row when its last
+# reply arrives, in completion order, so a caller can keep the verdicts of a run
+# that is stopped. The returned rows come from the client's result, not from
+# these callbacks.
+def judge(rows, endpoint, prompt, *, column, name, votes, max_tokens, concurrency, progress=None, on_row=None):
     for flag, value in (("--n", votes), ("--max-tokens", max_tokens)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise DatasetError(f"{flag} must be a positive integer, got {value!r}")
@@ -65,20 +86,45 @@ def judge(rows, endpoint, prompt, *, column, name, votes, max_tokens, concurrenc
     owners = [index for index in range(len(rows)) for _ in range(votes)]
     messages = [[{"role": "user", "content": prompt_files.fill(prompt, text=rows[index][column])}]
                 for index in owners]
-    replies = endpoint.complete_many_full(messages, concurrency, max_tokens, progress=progress,
-                                          label="judging rows", accept=accept)
+    # Replies arrive in any order, so they are kept by position until a row is complete.
+    arrived = {}
+    counts = {"Yes": 0, "No": 0, "Split": 0}
+    yes_verdicts = 0
+
+    with stage(progress, "collecting verdicts", visible=True) as activity:
+        def tally():
+            done = sum(counts.values())
+            share = f" ({counts['Yes'] / done:.1%})" if done else ""
+            rate = f"; Yes verdicts {yes_verdicts / (done * votes):.1%}" if done else ""
+            return (f"judged {done:,} of {len(rows):,} rows: {counts['Yes']:,} all Yes{share}, "
+                    f"{counts['No']:,} all No, {counts['Split']:,} split{rate}")
+
+        # The client calls this serially, once per accepted reply.
+        def completed(position, reply):
+            nonlocal yes_verdicts
+            index = owners[position]
+            received = arrived.setdefault(index, {})
+            received[position] = reply
+            if len(received) < votes:
+                return
+            row = _judged(rows[index], name, [received.pop(key) for key in sorted(received)])
+            counts[row[name]] += 1
+            yes_verdicts += row[f"{name}_votes"].count("Yes")
+            if on_row is not None:
+                on_row(row)
+            if sum(counts.values()) % _TALLY_EVERY == 0:
+                activity.note(tally())
+
+        replies = endpoint.complete_many_full(messages, concurrency, max_tokens, progress=progress,
+                                              label="judging rows", accept=accept, on_complete=completed)
+        # The closing tally, unless the last completed row already reported it.
+        if sum(counts.values()) % _TALLY_EVERY:
+            activity.note(tally())
     judged, dropped = [], 0
     for index, row in enumerate(rows):
         received = replies[index * votes:(index + 1) * votes]
         if any(reply is None for reply in received):
             dropped += 1
             continue
-        # accept() rejected every reply without a verdict, so each answer is Yes or No.
-        answers = [verdict(reply.content) for reply in received]
-        judged.append({**row,
-                       name: answers[0] if len(set(answers)) == 1 else "Split",
-                       f"{name}_yes": round(answers.count("Yes") / votes, 3),
-                       f"{name}_votes": answers,
-                       f"{name}_reply": [reply.content for reply in received],
-                       f"{name}_reasoning": [reply.reasoning for reply in received]})
+        judged.append(_judged(row, name, received))
     return judged, dropped

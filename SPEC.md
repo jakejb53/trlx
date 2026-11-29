@@ -617,7 +617,10 @@ input column and add `NAME` (the agreed verdict, or "Split"), `NAME_yes` (the sh
 verdicts, 0 to 1), and `NAME_votes`, `NAME_reply`, `NAME_reasoning` (lists in request order).
 No existing column changes. Every row is validated before requests: a blank or non-string
 text, or an existing `NAME` column, is an error. A row with a dropped request (§2.10) is
-omitted and counted. Publication follows §1.1.
+omitted and counted. Publication follows §1.1. While requests run, stderr reports a tally of
+completed rows by verdict, and each completed row is appended, unstaged and as JSONL, to
+`OUTPUT.partial.jsonl`. That file remains after a stopped or failed run and is removed after
+publication; an existing one requires `--force`.
 
 `chat`, `eval-build`, and `judge` share explicit runtime-default exceptions: concurrency 4,
 timeout 120 seconds, retries 2. Optional CLI overrides require positive integer concurrency,

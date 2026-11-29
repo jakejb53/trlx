@@ -1592,6 +1592,12 @@ differ), `strict_yes` (the share of Yes verdicts, 0 to 1), and `strict_votes`,
 `strict_reply`, `strict_reasoning` (lists in request order). It changes no existing
 column, so the selection is a separate `filter` step. `--model` is optional.
 
+While it runs, stderr shows a tally such as
+`judged 480 of 2,069 rows: 171 all Yes (35.6%), 96 all No, 213 split; Yes verdicts 61.2%`,
+and each completed row is appended at once to `judged.jsonl.partial.jsonl`. Stop the run
+when the ratio is clearly off: the partial file keeps the verdicts received so far. It is
+removed when the run finishes and the complete output is written.
+
 `dataset chat`, `dataset eval-build`, and `dataset judge` share optional request settings:
 `--concurrency` defaults to 4 (positive integer), `--timeout` to 120 seconds (finite and
 positive), and `--retries` to 2 (nonnegative integer). All three accept `--api-key ENVVAR`.
