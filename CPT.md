@@ -107,10 +107,12 @@ python scripts/clean_text.py corpus.txt --min-line-chars 40 --out clean.txt
   headings and page furniture go this way.
 - Repairs are made in place: mis-decoded characters, footnote numbers, ellipses written
   as `…` or `. . .` (both become `...`), bullets, web addresses, markup tags, a missing
-  space after a comma, and irregular spacing.
+  space after a comma, curly quotes and primes (they become `"` and `'`), whitespace
+  inside quotation marks (`that.’ ”`), and irregular spacing.
 - A line holding a defect with no repair is dropped whole: a malformed word, a figure
-  reference, a run of three or more capitalised words, or adjacent straight and curly
-  quotes.
+  reference, or a run of three or more capitalised words.
+- Clean a text once. The footnote repair misreads text whose quotes are already
+  converted (`5'9"`), so a second run over cleaned output makes wrong repairs.
 - `--dry-run` writes nothing and prints each change as the line number and rule, the
   text as it was, and the text as it will be. Read it before writing the output.
 
