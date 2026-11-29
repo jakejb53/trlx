@@ -9,13 +9,15 @@ Rules run in a fixed order, because each one changes what the next one sees:
   4. remove non-word bracketed groups
   5. repair prose defects shared with the RL rewards (dataset/prose.py):
      footnote numbers fused to text, the ellipsis character and spaced-out
-     dots, bullets, web addresses, markup tags, and a missing space after a comma
+     dots, bullets, web addresses, markup tags, a missing space after a comma,
+     whitespace inside quotation marks, and quotation characters other than
+     the ASCII " and '
   6. turn every space variant and tab into a space, collapse runs of spaces
      to one, and remove trailing spaces
   7. drop non-word lines
   8. drop short lines that do not end a sentence
   9. drop lines holding a defect that has no repair: malformed words, figure
-     references, runs of capitals, mixed quotation marks
+     references, runs of capitals
  10. collapse three or more consecutive newlines to two
 
 --dry-run writes nothing and prints each change as a short block: the
@@ -40,22 +42,25 @@ except ImportError:
 # Report order for the per-rule counts; also the complete set of rule names.
 RULES = ("mojibake", "mojibake-unrepaired", "symbol", "leading-space",
          "nonword-bracket", "footnote-number", "ellipsis", "bullet", "url", "tag", "comma-space",
+         "quote-space", "quote-char",
          "whitespace", "nonword-line", "short-line",
-         "malformed-word-line", "figure-line", "caps-run-line", "mixed-quote-line", "blank-lines")
+         "malformed-word-line", "figure-line", "caps-run-line", "blank-lines")
 
 # Repairs taken from the shared prose checks, in the order they are applied.
 # Footnote numbers go first: removing one after a comma ("about),10 the") also
-# restores the space the comma rule would otherwise have to insert.
+# restores the space the comma rule would otherwise have to insert. The quote
+# repairs go last and in this order: the space repair reads the direction of a
+# curly quote from its glyph, which the character repair then replaces.
 _PROSE_REPAIRS = (("footnote-number", prose.FOOTNOTE_NUMBERS), ("ellipsis", prose.ELLIPSIS_CHARACTER),
                   ("ellipsis", prose.SPACED_DOTS), ("ellipsis", prose.ELLIPSIS_SPACE),
                   ("bullet", prose.BULLETS), ("url", prose.URLS),
-                  ("tag", prose.TAGS), ("comma-space", prose.COMMA_SPACE))
+                  ("tag", prose.TAGS), ("comma-space", prose.COMMA_SPACE),
+                  ("quote-space", prose.SPACED_QUOTES), ("quote-char", prose.QUOTE_VARIANTS))
 
 # Shared prose checks that have no mechanical repair. A line still holding one
 # of these defects after the repairs is dropped whole.
 _UNREPAIRABLE = (("malformed-word-line", prose.REPEATED_LETTERS), ("malformed-word-line", prose.LONG_WORDS),
-                 ("figure-line", prose.FIGURES), ("caps-run-line", prose.CAPS_RUNS),
-                 ("mixed-quote-line", prose.MIXED_QUOTES))
+                 ("figure-line", prose.FIGURES), ("caps-run-line", prose.CAPS_RUNS))
 
 # A repair is accepted only when the recovered character lies in one of these
 # ranges: Latin-1 Supplement through Latin Extended-B, General Punctuation,

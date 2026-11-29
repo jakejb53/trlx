@@ -259,6 +259,7 @@ marks what it matched in the generation display.
 | `urls` | Web addresses |
 | `figures` | `Figure 3`, `Fig. 2` |
 | `caps_run` | Three or more consecutive words in capitals |
+| `quotes` | Quotation characters other than the ASCII `"` and `'`, guillemets, and whitespace inside quotation marks (`that.’ ”`) |
 
 ```sh
 --reward ./rewards.py:tags --reward ./rewards.py:stray_numbers --reward ./rewards.py:ellipsis_char --reward-weight 0.3

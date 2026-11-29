@@ -108,3 +108,10 @@ def figures(prompts, completions, **kwargs):
 # Runs of three or more words in capitals, as in captions and catalogue entries.
 def caps_run(prompts, completions, **kwargs):
     return _penalty("caps_run", completions, kwargs, prose.CAPS_RUNS)
+
+
+# Quotation characters other than the ASCII " and ', guillemets, and whitespace
+# inside quotation marks. Not part of the standard set: a run names it explicitly.
+def quotes(prompts, completions, **kwargs):
+    return _penalty("quotes", completions, kwargs, prose.QUOTE_VARIANTS, prose.SPACED_QUOTES,
+                    prose.UNREPAIRED_QUOTES)

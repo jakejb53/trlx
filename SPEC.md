@@ -611,7 +611,8 @@ variable; neither command needs `run.toml`.
 `dataset/prose.py` is the single definition of prose defects for corpus cleanup and RL rewards.
 Each check returns the character ranges of one defect; a check with a mechanical repair also
 carries it. Checks: markup tags, repeated letters, over-long words, footnote numbers fused to text,
-bracketed reference numbers, adjacent straight and curly quotes, spaced-out dots, a comma with no
+bracketed reference numbers, adjacent straight and curly quotes, non-ASCII quotation characters,
+whitespace inside quotation marks, quotation marks with no certain repair, spaced-out dots, a comma with no
 following space, the ellipsis character, space before an ellipsis, bullets, non-prose characters,
 bare-number lines, web addresses, figure references, and runs of capitalised words.
 
