@@ -146,6 +146,7 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
   - `split = true`: `dataset` and `eval_fraction` strictly between 0 and 1. At load time, the final `ceil(row_count * eval_fraction)` rows evaluate; earlier rows train. Both sides must be nonempty. The old `train` key is rejected.
   - Optional `shuffle_eval_data = true` / `--shuffle-eval-data` selects that same evaluation count randomly without replacement instead of from the end. Only valid with `split = true`. Uses `data_seed` when set, otherwise `seed`; preserves source order within both disjoint sets. Omission or false retains the end split.
   - Optional `exclude_truncated_rows = true` / `--exclude-truncated-rows` removes every training and evaluation row that preparation would truncate (the rows the assessment reports as losing tokens). Applied after the split, replay mixing, and reasoning preparation, identically in startup, workers, and `check`; replay rows are included, so the replay share can deviate from `fraction`. Removing every primary training row or every evaluation row is fatal. Startup reports excluded rows and source tokens per split; `assessment.json` records their indices; other findings describe retained rows. Synthetic evaluation summarises retained rows only. Omission or false retains truncation.
+  - `kto` leaves out every training and evaluation row whose `label` is null, directly after loading and identically in startup, workers, and `check`. Startup reports the count per split; `assessment.json` records the indices. Any other non-boolean `label`, or a split with no labelled row, is fatal.
   - `split = false`: `dataset_train`, optional `dataset_eval`. Without `dataset_eval` or synthetic evaluation, evaluation is disabled and `eval_*` fields are rejected.
   - Key mismatch with `split` is an error.
   - SFT `--include-reasoning` / `include_reasoning = true` maps each nonempty separate `reasoning`
@@ -469,6 +470,7 @@ the snapshot.
 | `[judge] endpoint`, `prompt` | `--judge-endpoint`, `--judge-prompt` |
 | `[judge] model` (optional) | `--judge-model` |
 | `[judge] max_tokens`, `concurrency`, `timeout`, `retries` | `--judge-max-tokens`, `--judge-concurrency`, `--judge-timeout`, `--judge-retries` |
+| `[judge] n` (optional, default 1) | `--n-judges-per-sample` |
 | `[judge] pause` (optional, default false) | `--judge-pause`, `--no-judge-pause` |
 
 Order: validate settings and prompt files, allocate the run directory, sample, label (with the judge pause, when on, before the first judge request), split,
@@ -489,16 +491,19 @@ then assessment and review (§2.1), then training. `check` validates without gen
 - Rule gate: `[rewards].funcs` entries (§2.2), optional. A completion any entry scores below
   zero is undesirable and is not judged. `weight`, `empty_completion`, `fluency`, and
   reward-model paths are rejected.
-- Judge gate, when on: each remaining non-blank completion is judged once. `[judge].prompt` follows
+- Judge gate, when on: each remaining non-blank completion is judged `[judge] n` times, each
+  request the same. `[judge].prompt` follows
   `rubric_file`'s path and snapshot rules, requires `{text}`, and is the only user message.
   The verdict is the first standalone Yes or No in the reply content; a reply with neither
-  is a rejected reply (§2.10). A completion whose judge request is dropped is omitted from
+  is a rejected reply (§2.10). A completion with a dropped judge request is omitted from
   the labelled rows. `[judge].model` is sent only when set.
 - Judge pause: with `[judge] pause = true`, the run waits after the rule gate, before the
   first judge request, when a completion remains to judge. Enter continues; `q` cancels
   successfully and keeps the run directory; other input repeats the prompt; EOF or I/O
   failure is an error naming `kto-samples.jsonl`. The served model is not checked.
-- Label: desirable only when no rule fires and the judge answers Yes. A blank completion is
+- Label: desirable only when no rule fires and every verdict is Yes; undesirable when every
+  verdict is No. A completion with differing verdicts has `label` null and `judge` "Split": it
+  stays in the labelled rows and enters neither split. A blank completion is
   undesirable and not judged. With the judge off, a non-blank completion is desirable when no
   rule fires, and the judge columns are null.
 - Split: the final `ceil(prompts × eval_fraction)` prompts evaluate, or a random set under
@@ -511,7 +516,9 @@ then assessment and review (§2.1), then training. `check` validates without gen
 The run directory keeps `kto-samples.jsonl` (`prompt`, `completion` as received, `finish_reason`),
 `kto-labelled.jsonl` (adds `ended`, `label`, `rules`, `judge`, `judge_reply`, `judge_reasoning`),
 `kto-train.jsonl`, and `kto-eval.jsonl` (`prompt`, `completion`, `label`, `ended`), each written
-when its stage completes. These files are
+when its stage completes. With `[judge] n` above 1, `kto-labelled.jsonl` also has `judge_votes`
+(the verdicts in request order) and `judge_yes` (the share of Yes verdicts, 0 to 1), and
+`judge_reply` and `judge_reasoning` are lists in the same order. These files are
 the only record of endpoint replies; no per-response files are written.
 
 `kto-labelled.txt` renders the labelled rows for reading: prompt beside completion at 160

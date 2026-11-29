@@ -181,6 +181,9 @@ class GenerationSpec:
     # for an endpoint that cannot serve the judge beside the sampled model. False when the
     # key is absent or the judge is off.
     judge_pause: bool
+    # [judge].n (--n-judges-per-sample): judge requests per completion. Above 1, only a
+    # unanimous verdict labels a completion. 1 when the key is absent or the judge is off.
+    judge_n: int
     # RewardEntry list; empty when no [rewards] block was given.
     rules: list
 
@@ -1136,9 +1139,11 @@ def _generation(path, blocks, rules):
     judge = blocks.get("judge")
     if judged:
         _check_keys(path, "[judge]", judge, ("endpoint", "model", "prompt", "max_tokens", "concurrency", "timeout",
-                                             "retries", "pause"))
+                                             "retries", "pause", "n"))
     # Optional like [sampling].judge: an absent key means no pause.
     judge_pause = _typed(path, "[judge]", judge, "pause", bool) if judged and "pause" in judge else False
+    # Optional: an absent key means one judgement per completion.
+    judge_n = _positive(path, "[judge]", judge, "n", "--n-judges-per-sample") if judged and "n" in judge else 1
     optional = {}
     if "temperature" in sampling:
         optional["temperature"] = _typed(path, "[sampling]", sampling, "temperature", (int, float))
@@ -1185,6 +1190,7 @@ def _generation(path, blocks, rules):
         judge=_endpoint_spec(path, "[judge]", judge, "--judge") if judged else None,
         judge_prompt=_read_prompt(path, prompt_name, required=("text",), allowed=("text",)) if judged else None,
         judge_pause=judge_pause,
+        judge_n=judge_n,
         rules=list(rules or []),
     )
 

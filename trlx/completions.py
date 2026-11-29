@@ -75,16 +75,29 @@ def _columns(prompt, completion, spans, heading, width, marks):
 # One generated-KTO completion (SPEC 2.12) once its label is decided, as plain
 # text for kto-labelled.txt: the two columns, one line with the gate results,
 # then the judge's whole reasoning and reply. `row` is a kto-labelled.jsonl row;
-# `spans` are the ranges the rules reported for its completion.
+# `spans` are the ranges the rules reported for its completion. A row judged
+# more than once (it has `judge_votes`) shows the share of Yes verdicts, then
+# every reasoning and reply numbered in request order; a row with differing
+# verdicts has no label.
 def render_labelled(heading, row, spans, width=LOG_WIDTH):
     out = ["-" * width]
     out.extend(_columns(row["prompt"], row["completion"], spans, heading, width, _BRACKETS))
-    out.append(f"label {'desirable' if row['label'] else 'undesirable'}  finish {row['finish_reason']}  "
-               f"rules {', '.join(row['rules']) or 'none'}  judge {row['judge'] or 'not asked'}")
-    for name, text in (("Judge reasoning", row["judge_reasoning"]), ("Judge reply", row["judge_reply"])):
-        if text:
-            out.append(f"{name}:")
-            out.extend("  " + line for line in _wrap(text, width - 2))
+    label = "none (left out)" if row["label"] is None else "desirable" if row["label"] else "undesirable"
+    judge = row["judge"] or "not asked"
+    votes = row.get("judge_votes")
+    if votes:
+        judge = f"{judge} {row['judge_yes']:.3f} ({votes.count('Yes')} of {len(votes)} Yes)"
+    out.append(f"label {label}  finish {row['finish_reason']}  "
+               f"rules {', '.join(row['rules']) or 'none'}  judge {judge}")
+    # One (reasoning, reply) pair per judge request; a single-vote row holds plain strings.
+    pairs = (list(zip(row["judge_reasoning"], row["judge_reply"])) if votes
+             else [(row["judge_reasoning"], row["judge_reply"])])
+    for number, pair in enumerate(pairs, 1):
+        suffix = f" {number}" if votes else ""
+        for name, text in zip(("Judge reasoning", "Judge reply"), pair):
+            if text:
+                out.append(f"{name}{suffix}:")
+                out.extend("  " + line for line in _wrap(text, width - 2))
     return "\n".join(out) + "\n"
 
 

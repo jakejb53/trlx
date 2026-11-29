@@ -38,7 +38,7 @@ class Labels(unittest.TestCase):
     def test_label_requires_clean_rules_and_yes(self):
         rows = [{"prompt": "p", "completion": text} for text in (" good", " flagged", "  ", " judged no")]
         labelled = kto_data.label_rows(rows, [[], ["rule"], [], []],
-                                       {0: Reply("Yes, it reads well.", "It flows."), 3: Reply("No.", "")})
+                                       {0: [Reply("Yes, it reads well.", "It flows.")], 3: [Reply("No.", "")]})
         self.assertEqual([row["label"] for row in labelled], [True, False, False, False])
         self.assertEqual([row["judge"] for row in labelled], ["Yes", None, None, "No"])
         # The whole reply is kept beside the verdict; unjudged rows have neither.

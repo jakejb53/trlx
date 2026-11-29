@@ -704,6 +704,10 @@ def _add_generation_options(parser):
         ("--judge-timeout", "judge.timeout", float, "Seconds allowed per judge request; positive."),
         ("--judge-retries", "judge.retries", int,
          "Extra attempts per judge request, including replies with no verdict; 0 or more."),
+        ("--n-judges-per-sample", "judge.n", int,
+         "Judge requests per completion, each with the same prompt; positive, 1 unless given. Above 1, a "
+         "completion is labelled only when every verdict agrees; one with mixed verdicts is recorded in "
+         "kto-labelled.jsonl without a label and left out of training and evaluation."),
         ("--judge-pause", "judge.pause", bool,
          "Wait for Enter after sampling and the rule gate, before the first judge request, so the judge model "
          "can be loaded on an endpoint that cannot serve it beside the sampled model. Off unless given. q at "

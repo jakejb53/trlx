@@ -1219,7 +1219,10 @@ A completion is labelled desirable only when it passes the gates you configure:
 2. **Judge.** Off unless you give `--judge`, which requires the `--judge-*` options;
    those options without `--judge` are an error. Without a judge, a non-blank completion
    that no rule flags is desirable, and at least one `--reward` is required.
-   Every remaining non-blank completion is sent once to the judge endpoint.
+   Every remaining non-blank completion is sent once to the judge endpoint, or N times
+   with `--n-judges-per-sample N` (config: `n` under `[methods.kto.judge]`). With N above 1
+   a completion is labelled only when all N verdicts agree; one with mixed verdicts is
+   recorded without a label and left out of training and evaluation.
    `judge.prompt` is a file you write, with `{text}` where the completion goes, asking
    for a Yes or No. The first standalone Yes or No in the reply is the verdict; a reply
    with neither is retried.
@@ -1254,12 +1257,15 @@ stop; either way the run directory keeps the data:
 | File | Contents |
 | --- | --- |
 | `kto-samples.jsonl` | `prompt`, `completion` as received, `finish_reason` for every accepted sample |
-| `kto-labelled.jsonl` | The same rows, cut to the minimum length, with `ended`, `label`, `rules` (those that fired), `judge`, `judge_reply`, and `judge_reasoning` |
+| `kto-labelled.jsonl` | The same rows, cut to the minimum length, with `ended`, `label`, `rules` (those that fired), `judge`, `judge_reply`, and `judge_reasoning`. With `--n-judges-per-sample` above 1: `judge_votes` (each verdict), `judge_yes` (share of Yes verdicts, 0 to 1), `judge_reply` and `judge_reasoning` as lists, and for mixed verdicts `judge` "Split" with a null `label` |
 | `kto-labelled.txt` | The labelled rows for reading: prompt beside completion, flagged text between `⟦ ⟧`, then the label, the fired rules, and the judge's full reasoning and reply |
 | `kto-train.jsonl`, `kto-eval.jsonl` | `prompt`, `completion`, `label`, `ended` (false when the completion was cut, so training adds no end-of-text token to it) |
 
 `kto-labelled.txt` grows while the run labels: each completion is appended when its label
 is decided, so `tail -f RUN_DIR/kto-labelled.txt` follows the rule gate and the judge live.
+
+A `kto` run leaves out any dataset row whose `label` is null and reports the count at
+startup, so a dataset built from rows with mixed verdicts still trains.
 
 To train again on data already generated, with different settings or after editing
 labels, name the files instead of the prompt file:

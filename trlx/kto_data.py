@@ -94,6 +94,8 @@ class Summary:
     judge_dropped: int  # judge requests dropped after retries; those completions have no label
     train: dict       # {"prompts", "desirable", "undesirable"}
     eval: dict
+    judge_votes: int = 1  # judge requests per completion ([judge].n)
+    judge_split: int = 0  # completions whose verdicts differed; they have no label and are in neither split
 
     # The file a later run names with --dataset-train.
     @property
@@ -394,12 +396,14 @@ def _judge_indices(rows, fired):
     return [index for index, row in enumerate(rows) if not fired[index] and row["completion"].strip()]
 
 
-# Stage 2b: one judge request per rule-clean, non-blank completion. Returns
-# ({row index: Reply}, dropped row indices). Every returned reply holds a
-# verdict, because _accept rejected those without one. A dropped row is one
-# whose request the client gave up on (SPEC 2.10): it has no verdict, so it
-# must leave the data rather than be read as "not judged", which means undesirable.
-# `on_reply(row index, Reply)` runs once per accepted reply, as replies arrive.
+# Stage 2b: spec.judge_n judge requests per rule-clean, non-blank completion,
+# each with the same prompt. Returns ({row index: [Reply, ...]}, dropped row
+# indices); a row's replies are in request order and number spec.judge_n. Every
+# returned reply holds a verdict, because _accept rejected those without one. A
+# dropped row is one with a request the client gave up on (SPEC 2.10): it lacks
+# a verdict, so it must leave the data rather than be read as "not judged",
+# which means undesirable, or be labelled from fewer verdicts than were asked for.
+# `on_reply(row index, [Reply, ...])` runs once per row, when its last reply arrives.
 def _judge(spec, rows, fired, progress, on_reply=None):
     indices = _judge_indices(rows, fired)
     if not indices:
@@ -407,13 +411,29 @@ def _judge(spec, rows, fired, progress, on_reply=None):
     # kto-labelled.jsonl keeps each reply in judge_reply, so the client keeps no per-response files.
     endpoint = Endpoint(spec.judge.url, spec.judge.model, None, spec.judge.timeout, spec.judge.retries,
                         save_responses=False)
+    # One entry per request: the row it judges. A row's requests are adjacent.
+    owners = [index for index in indices for _ in range(spec.judge_n)]
     messages = [[{"role": "user", "content": prompt_files.fill(spec.judge_prompt, text=rows[index]["completion"])}]
-                for index in indices]
-    # The client numbers requests by position in `messages`; on_reply takes the row index.
-    on_complete = None if on_reply is None else lambda position, reply: on_reply(indices[position], reply)
+                for index in owners]
+    on_complete = None
+    if on_reply is not None:
+        # The client numbers requests by position in `messages` and calls back serially.
+        # Replies arrive in any order, so they are kept by position until the row is complete.
+        arrived = {index: {} for index in indices}
+
+        def on_complete(position, reply):
+            votes = arrived[owners[position]]
+            votes[position] = reply
+            if len(votes) == spec.judge_n:
+                on_reply(owners[position], [votes[key] for key in sorted(votes)])
+
     replies = endpoint.complete_many_full(messages, spec.judge.concurrency, spec.judge.max_tokens, progress=progress,
                                           label="judging completions", accept=_accept, on_complete=on_complete)
-    judged = {index: reply for index, reply in zip(indices, replies) if reply is not None}
+    judged = {}
+    for number, index in enumerate(indices):
+        votes = replies[number * spec.judge_n:(number + 1) * spec.judge_n]
+        if all(reply is not None for reply in votes):
+            judged[index] = votes
     return judged, set(indices) - set(judged)
 
 
@@ -421,23 +441,41 @@ def _judge(spec, rows, fired, progress, on_reply=None):
 # A blank or rule-flagged completion was not judged and is undesirable. With the
 # judge off (`judge_on` false) no row has a reply, and a non-blank completion
 # that no rule flagged is desirable.
-# `fired` is the row's fired rule specs and `reply` its judge Reply, None when
-# not judged. The row keeps the verdict in `judge`, the judge's whole reply in
-# `judge_reply`, and the endpoint's reasoning field in `judge_reasoning` (all
-# None when not judged; reasoning "" when the endpoint returned none), so a
-# doubtful verdict can be checked against what the judge actually wrote.
-def label_row(row, fired, reply, judge_on=True):
-    answer = None if reply is None else verdict(reply.content)
-    label = answer == "Yes" if judge_on else not fired and bool(row["completion"].strip())
-    return {**row, "label": label, "rules": fired, "judge": answer,
-            "judge_reply": None if reply is None else reply.content,
-            "judge_reasoning": None if reply is None else reply.reasoning}
+# `fired` is the row's fired rule specs and `replies` its judge Replies in
+# request order, None when not judged. `votes` is the number of judge requests
+# per completion (spec.judge_n). The verdicts must agree: `judge` holds the
+# agreed verdict, or "Split" when they differ, and a split row has the label
+# None, because the judge did not decide it; the caller keeps such a row out of
+# training and evaluation.
+# With one vote the row keeps the judge's whole reply in `judge_reply` and the
+# endpoint's reasoning field in `judge_reasoning` (both None when not judged;
+# reasoning "" when the endpoint returned none), so a doubtful verdict can be
+# checked against what the judge actually wrote. With more votes both are lists
+# in request order, `judge_votes` lists the verdicts, and `judge_yes` is the
+# share of Yes verdicts, 0 to 1 (all None when not judged).
+def label_row(row, fired, replies, judge_on=True, votes=1):
+    answers = None if replies is None else [verdict(reply.content) for reply in replies]
+    answer = None if answers is None else answers[0] if len(set(answers)) == 1 else "Split"
+    if not judge_on:
+        label = not fired and bool(row["completion"].strip())
+    else:
+        label = None if answer == "Split" else answer == "Yes"
+    labelled = {**row, "label": label, "rules": fired, "judge": answer}
+    if votes == 1:
+        reply = None if replies is None else replies[0]
+        return {**labelled, "judge_reply": None if reply is None else reply.content,
+                "judge_reasoning": None if reply is None else reply.reasoning}
+    return {**labelled,
+            "judge_votes": answers,
+            "judge_yes": None if answers is None else round(answers.count("Yes") / len(answers), 3),
+            "judge_reply": None if replies is None else [reply.content for reply in replies],
+            "judge_reasoning": None if replies is None else [reply.reasoning for reply in replies]}
 
 
 # label_row over every row except those in `omit`. `replies` and `omit` are
-# _judge's results: an omitted row was sent to the judge and got no verdict.
-def label_rows(rows, fired, replies, omit=(), judge_on=True):
-    return [label_row(row, fired[index], replies.get(index), judge_on) for index, row in enumerate(rows)
+# _judge's results: an omitted row was sent to the judge and lacks a verdict.
+def label_rows(rows, fired, replies, omit=(), judge_on=True, votes=1):
+    return [label_row(row, fired[index], replies.get(index), judge_on, votes) for index, row in enumerate(rows)
             if index not in omit]
 
 
@@ -560,7 +598,7 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
                            f"(prompt {places[index][0]}, sample {places[index][1]})")
                 try:
                     rendered.write(completions.render_labelled(
-                        heading, label_row(rows[index], fired[index], reply, judge_on), spans[index]))
+                        heading, label_row(rows[index], fired[index], reply, judge_on, spec.judge_n), spans[index]))
                     rendered.flush()
                 except OSError as error:
                     raise TrlxError(f"{rendered_path}: cannot write labelled completions: {error}") from error
@@ -579,9 +617,12 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
             replies, judge_dropped = _judge(spec, rows, fired, progress, show) if judge_on else ({}, set())
     except DatasetError as error:
         raise TrlxError(f"{error}; the sampled completions remain in {directory / SAMPLES}") from error
-    labelled = label_rows(rows, fired, replies, judge_dropped, judge_on)
+    labelled = label_rows(rows, fired, replies, judge_dropped, judge_on, spec.judge_n)
     _write(directory / LABELLED, labelled, no_staging, progress)
-    train, evaluation = split_by_prompt(labelled, plan.eval_fraction, plan.shuffle_eval_data, seed)
+    # A completion whose verdicts differed has no label: it stays in kto-labelled.jsonl
+    # as a record and enters neither split.
+    decided = [row for row in labelled if row["label"] is not None]
+    train, evaluation = split_by_prompt(decided, plan.eval_fraction, plan.shuffle_eval_data, seed)
     summary = Summary(
         directory=directory,
         prompts=len(set(prompts)),
@@ -599,6 +640,8 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
         judge_dropped=len(judge_dropped),
         train=_counts(train),
         eval=_counts(evaluation),
+        judge_votes=spec.judge_n,
+        judge_split=len(labelled) - len(decided),
     )
     # KTO cannot train on one class, and no weight can balance an empty one.
     for label in ("desirable", "undesirable"):
@@ -627,7 +670,12 @@ def render_summary(summary, weights, retained=None):
         f"  rule gate: {summary.rule_flagged:,} flagged",
     ]
     lines.extend(f"    {count:,}  {spec}" for spec, count in summary.rule_counts.items())
-    if summary.judge_on:
+    if summary.judge_on and summary.judge_votes > 1:
+        agreed_yes = summary.judged - summary.judged_no - summary.judge_split
+        lines.append(f"  judge: {summary.judged:,} judged {summary.judge_votes} times each; {agreed_yes:,} all Yes, "
+                     f"{summary.judged_no:,} all No, {summary.judge_split:,} split and left out; "
+                     f"{summary.judge_dropped:,} dropped after judge retries and left out")
+    elif summary.judge_on:
         lines.append(f"  judge: {summary.judged:,} judged, {summary.judged_no:,} answered No; "
                      f"{summary.judge_dropped:,} dropped after judge retries and left out")
     else:

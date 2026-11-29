@@ -321,6 +321,7 @@ def _assess(cfg, gpu_count, *, truncated=None, progress=None):
     train_set, eval_set = data_load.load(cfg.dataset, cfg.method.dataset_format, progress=progress,
                                         text_field=getattr(cfg.args, "dataset_text_field", None),
                                         seed=cfg.args.data_seed if cfg.args.data_seed is not None else cfg.args.seed)
+    train_set, eval_set, unlabelled = _exclude_unlabelled(cfg, train_set, eval_set, progress=progress)
     if cfg.dataset.synthetic_dataset_eval:
         with stage(progress, "validating CPT source rows", visible=True) as activity:
             synthetic_eval.validate_source(train_set)
@@ -353,6 +354,8 @@ def _assess(cfg, gpu_count, *, truncated=None, progress=None):
     # Indices are positions in the prepared split before exclusion; the profile and
     # every finding describe the retained rows only.
     report = {"version": 1, "method": cfg.method.name, "profile": profile, "excluded_truncated_rows": excluded,
+              # Positions in the loaded split, before any other preparation; None when no row lacked a label.
+              "excluded_unlabelled_rows": unlabelled,
               "model": metadata, "teacher": teacher_metadata, "findings": findings, "quality": None}
     if cfg.assessment.quality_checks:
         independent = quality.load_data(cfg.assessment, progress=progress)
@@ -673,6 +676,7 @@ def _train_worker(args):
     train_set, eval_set = data_load.load(cfg.dataset, cfg.method.dataset_format, progress=progress,
                                         text_field=getattr(cfg.args, "dataset_text_field", None),
                                         seed=cfg.args.data_seed if cfg.args.data_seed is not None else cfg.args.seed)
+    train_set, eval_set, _ = _exclude_unlabelled(cfg, train_set, eval_set, progress=progress)
     synthetic_callback = None
     if cfg.dataset.synthetic_dataset_eval:
         synthetic_eval.validate_source(train_set)
@@ -820,6 +824,7 @@ def check(args):
     train_set, eval_set = data_load.load(cfg.dataset, cfg.method.dataset_format, progress=progress,
                                         text_field=getattr(cfg.args, "dataset_text_field", None),
                                         seed=cfg.args.data_seed if cfg.args.data_seed is not None else cfg.args.seed)
+    train_set, eval_set, _ = _exclude_unlabelled(cfg, train_set, eval_set, progress=progress)
     primary_rows = train_set.num_rows
     train_set = _mix_replay(cfg, train_set, progress=progress)
     train_set, eval_set = reasoning.prepare(cfg, processor, train_set, eval_set, progress=progress)
@@ -950,6 +955,39 @@ def _exclude_truncated(cfg, train_set, eval_set, primary_rows, *, progress=None)
             activity.note(f"{name}: excluded {len(indices):,} of {rows.num_rows:,} rows "
                           f"({excluded[name]['source_tokens']:,} source tokens)")
         return kept["train"], kept.get("eval"), excluded
+
+
+# Removes the kto rows whose `label` is null. Such a row states that it has no
+# label, as a completion with differing judge verdicts does in kto-labelled.jsonl
+# (SPEC 2.12), so it trains and evaluates nothing; any other value that is not a
+# boolean is ambiguous and stops the run. Every process runs this directly after
+# loading, so all of them hold the same rows. Returns, per split that lost rows,
+# the removed positions in the loaded split, or None when no row was removed.
+def _exclude_unlabelled(cfg, train_set, eval_set, *, progress=None):
+    if cfg.method.name != "kto":
+        return train_set, eval_set, None
+    excluded, kept = {}, {"train": train_set, "eval": eval_set}
+    for name, rows in (("train", train_set), ("eval", eval_set)):
+        if rows is None or "label" not in rows.column_names:
+            continue
+        label = "training" if name == "train" else "evaluation"
+        labels = rows["label"]
+        for index, value in enumerate(labels):
+            if value is not None and not isinstance(value, bool):
+                raise TrlxError(f"{label} dataset row {index + 1}: label must be true, false, or null, "
+                                f"got {value!r}; null marks a row to leave out")
+        indices = [index for index, value in enumerate(labels) if value is None]
+        if not indices:
+            continue
+        if len(indices) == rows.num_rows:
+            raise TrlxError(f"every {label} row has a null label, so no {label} row remains; "
+                            "a null label marks a row to leave out, such as a completion with differing judge verdicts")
+        with stage(progress, "leaving out rows without a label", visible=True) as activity:
+            removed = set(indices)
+            kept[name] = rows.select([index for index in range(rows.num_rows) if index not in removed])
+            excluded[name] = {"rows": indices}
+            activity.note(f"{name}: left out {len(indices):,} of {rows.num_rows:,} rows without a label")
+    return kept["train"], kept["eval"], excluded or None
 
 
 # The train set with [replay].dataset mixed in, or unchanged without a

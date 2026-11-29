@@ -990,9 +990,12 @@ def confirm_judge(spec, samples_path, total, pending, *, progress=None):
         try:
             if sys.stdout is None or sys.stdin is None:
                 raise TrlxError(f"judge pause requires readable stdin and writable stdout; no completion was judged; {kept}")
+            # With [judge].n above 1 each completion costs that many requests.
+            requests = "" if spec.judge_n == 1 else (f" {spec.judge_n} times each "
+                                                     f"({pending * spec.judge_n:,} requests)")
             sys.stdout.write(
                 f"\nSampling is complete: {total:,} completions; {total - pending:,} decided by the rule gate "
-                f"or blank; {pending:,} to judge.\n"
+                f"or blank; {pending:,} to judge{requests}.\n"
                 f"  sampled from: {served(spec.sampler)}\n"
                 f"  judge:        {served(spec.judge)}\n")
             while True:
