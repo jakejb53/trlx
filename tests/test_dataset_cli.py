@@ -252,6 +252,8 @@ class DatasetOutputs(unittest.TestCase):
         answer_prompt.write_text("Use {chunk} to answer {question}", encoding="utf-8")
         summary_prompt = self.root / "summary.prompt"
         summary_prompt.write_text("Summarize accurately.", encoding="utf-8")
+        judge_prompt = self.root / "judge.prompt"
+        judge_prompt.write_text("Prose? {text}", encoding="utf-8")
         cases = {
             "convert": ([messages, "--to", "prompt-completion"], "converting messages"),
             "shuffle": ([self.source, "--seed", "3"], "shuffling rows"),
@@ -271,6 +273,10 @@ class DatasetOutputs(unittest.TestCase):
                             "--model", "model", "--max-tokens", "32", "--concurrency", "2",
                             "--summary-prompt", summary_prompt,
                             "--timeout", "1", "--retries", "0"], "source row summaries from model"),
+            "judge": ([self.source, "--name", "strict", "--prompt", judge_prompt, "--column", "text",
+                       "--endpoint", "https://example.invalid/v1", "--model", "model", "--n", "1",
+                       "--max-tokens", "32", "--concurrency", "1", "--timeout", "1", "--retries", "0"],
+                      "judging rows from model"),
             "stats": ([self.source], "counting tokens in text"),
         }
         # UI progress is per request; stdin authoring progress is covered in test_authoring_cli.
@@ -292,8 +298,10 @@ class DatasetOutputs(unittest.TestCase):
                     return original_open(path, *args, **kwargs)
 
                 # Keep both real generation passes and endpoint progress; replace only HTTP I/O.
+                # The judge accepts only a reply that holds a verdict.
                 def reply(*args, **kwargs):
-                    return io.BytesIO(json.dumps({"choices": [{"message": {"content": "A reply"},
+                    content = "Yes" if name == "judge" else "A reply"
+                    return io.BytesIO(json.dumps({"choices": [{"message": {"content": content},
                                                                "finish_reason": "stop"}]}).encode())
 
                 with patch("dataset.cli.env.load"), patch("builtins.open", side_effect=open_source), \
@@ -305,7 +313,7 @@ class DatasetOutputs(unittest.TestCase):
                 self.assertIn(processing, stderr.getvalue())
                 self.assertIn(f"dataset {name}: completed; elapsed", stderr.getvalue())
                 self.assertNotIn(f"dataset {name}:", stdout.getvalue())
-                self.assertEqual(request.call_count, 2 if name in {"chat", "eval-build"} else 0)
+                self.assertEqual(request.call_count, 2 if name in {"chat", "eval-build", "judge"} else 0)
                 if name != "stats":
                     self.assertTrue(output.is_file())
                     self.assertIn(f"published {output}", stderr.getvalue())

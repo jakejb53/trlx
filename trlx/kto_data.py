@@ -38,6 +38,8 @@ from dataset import prompts as prompt_files
 from dataset.cpt import CHARS_PER_TOKEN, estimate_tokens
 from dataset.endpoint import Endpoint
 from dataset.io import DatasetError, write_rows
+# How a judge reply is read is defined once, with `dataset judge` (dataset/judge.py).
+from dataset.judge import accept as _accept, verdict
 from dataset.progress import stage
 from trlx import TrlxError, completions, config as config_mod, data_load
 
@@ -48,9 +50,6 @@ TRAIN = "kto-train.jsonl"
 EVAL = "kto-eval.jsonl"
 # The command that trains on the generated files again (train._resume_command).
 RESUME = "resume-run.txt"
-
-# A verdict is a standalone word, so "No" inside "Nothing" or "Know" does not count.
-_VERDICT = re.compile(r"\b(yes|no)\b", re.IGNORECASE)
 
 # The cut (SPEC 2.12). A sentence end is taken only within this share of the
 # limit before it, so no cut leaves a row shorter than 80% of the minimum.
@@ -171,20 +170,6 @@ def apply_weights(document, summary):
     weights = derive_weights(summary.train["desirable"], summary.train["undesirable"])
     document["desirable_weight"], document["undesirable_weight"] = weights
     return weights
-
-
-# The judge's verdict in a reply's content, "Yes" or "No", or None when it holds neither.
-def verdict(content):
-    match = _VERDICT.search(content)
-    return match[1].capitalize() if match else None
-
-
-# Reply check for the shared client: a reply without a verdict is rejected,
-# which makes the client retry it and fail with this reason when retries run out.
-def _accept(reply):
-    if verdict(reply.content) is None:
-        return f"judge reply holds neither Yes nor No: {reply.content[:200]!r}"
-    return None
 
 
 # The prompt strings of the [sampling].prompts dataset, in order. A row without

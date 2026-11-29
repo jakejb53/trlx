@@ -561,6 +561,7 @@ Authoring saves append unique examples with mandatory staging, without requiring
 | `chat` | Text file to `messages` via endpoint. Pass 1: chunk plus instruction yields N questions. Pass 2: each question plus its chunk yields the answer. Each pass has its own endpoint, model, and prompt-file flags. Unparseable replies reported and skipped. Rows carry the answer's reasoning in a `reasoning` column, from the endpoint's reasoning field, `""` when it returns none. The endpoint must return reasoning in that field; a reply with reasoning inline in the content is fatal unless `--strip-reasoning-tags` removes it. |
 | `stats` | Token length distribution per column. With `--model`, per-token log-prob of response columns. |
 | `eval-build` | One factual prose summary per input `text` row via an OpenAI-compatible endpoint; writes ordered `text` rows for ordinary CPT evaluation. |
+| `judge` | A Yes/No verdict on a text column of every row, requested N times per row via an OpenAI-compatible endpoint; writes the input rows with verdict columns added. |
 | `context` | Create and atomically edit the exact JSON messages array consumed by `generate --context-file`, including fabricated function-tool exchanges from inline, file, or stdin content. |
 | `generate` | Stateless stdin JSON request to one endpoint; returns answer/reasoning JSON. Optional `--context-file PATH` loads a UTF-8 JSON messages array. |
 | `save` | Stateless stdin JSON containing `path` and selected `examples`; appends unique authoring rows to JSONL and returns added/duplicate counts. |
@@ -608,10 +609,20 @@ For best results, generate summaries using the same model you'll use this data s
 paths resolve against the working directory; neither command reads training config.
 Prompt validation and placeholders follow §2.2; absent files never select built-in text.
 
-`chat` and `eval-build` share explicit runtime-default exceptions: concurrency 4,
+`dataset judge INPUT --out OUTPUT --name NAME --prompt FILE --endpoint URL --n N --max-tokens N`
+sends each row's `--column` text (default `completion`), filled into the prompt's required
+`{text}` placeholder, as the only user message, N times. `--model` is optional and sent only
+when set. The verdict and the rejected-reply rule are those of §2.12. Output rows keep every
+input column and add `NAME` (the agreed verdict, or "Split"), `NAME_yes` (the share of Yes
+verdicts, 0 to 1), and `NAME_votes`, `NAME_reply`, `NAME_reasoning` (lists in request order).
+No existing column changes. Every row is validated before requests: a blank or non-string
+text, or an existing `NAME` column, is an error. A row with a dropped request (§2.10) is
+omitted and counted. Publication follows §1.1.
+
+`chat`, `eval-build`, and `judge` share explicit runtime-default exceptions: concurrency 4,
 timeout 120 seconds, retries 2. Optional CLI overrides require positive integer concurrency,
 finite positive timeout, and nonnegative integer retries. `--api-key` names an environment
-variable; neither command needs `run.toml`.
+variable; none of these commands needs `run.toml`.
 
 ### 3.1 Prose defects
 

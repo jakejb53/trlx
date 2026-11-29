@@ -1576,9 +1576,25 @@ row number, without publishing an incomplete dataset. Separate reasoning is excl
 inline reasoning follows the same `--strip-reasoning-tags` policy as `chat`.
 Existing outputs require `--force`; `--no-staging` controls publication only.
 
-`dataset chat` and `dataset eval-build` share optional request settings:
+To judge the rows of a saved dataset again, without sampling:
+
+```sh
+dataset filter kto-labelled.jsonl --where 'label == True' --out candidates.jsonl
+dataset judge candidates.jsonl --out judged.jsonl --name strict \
+  --prompt strict.prompt --endpoint ENDPOINT --n 8 --max-tokens 2048
+dataset filter judged.jsonl --where 'strict_yes == 1' --out best.jsonl
+```
+
+`judge` fills each row's `--column` text (default `completion`) into the `{text}`
+placeholder of the prompt file and asks the endpoint `--n` times. It keeps every input
+column and adds five named after `--name`: `strict` (Yes, No, or Split when the verdicts
+differ), `strict_yes` (the share of Yes verdicts, 0 to 1), and `strict_votes`,
+`strict_reply`, `strict_reasoning` (lists in request order). It changes no existing
+column, so the selection is a separate `filter` step. `--model` is optional.
+
+`dataset chat`, `dataset eval-build`, and `dataset judge` share optional request settings:
 `--concurrency` defaults to 4 (positive integer), `--timeout` to 120 seconds (finite and
-positive), and `--retries` to 2 (nonnegative integer). Both accept `--api-key ENVVAR`.
+positive), and `--retries` to 2 (nonnegative integer). All three accept `--api-key ENVVAR`.
 Retries apply per request to transport failures, retryable HTTP statuses, and malformed
 response encoding, JSON, or message fields. Successful requests remain in memory and
 are not repeated. Retry notices name the failed request, cause, attempt, and backoff.

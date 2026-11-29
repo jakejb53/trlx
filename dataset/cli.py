@@ -11,7 +11,7 @@ import argparse
 import os
 import sys
 
-from dataset import chat, context_builder, convert, cpt, env, eval_build, fields, heal, pairs, rows, stats
+from dataset import chat, context_builder, convert, cpt, env, eval_build, fields, heal, judge, pairs, rows, stats
 from dataset.cli_parser import ArgumentParser
 from dataset.endpoint import Endpoint
 from dataset.failures import capture, render
@@ -234,6 +234,37 @@ def _cmd_eval_build(args):
     write_rows(args.out, data, [args.input], force=args.force,
                no_staging=args.no_staging, progress=args.progress)
     print(f"{len(data)} summaries written to {args.out}", file=sys.stderr)
+    return 0
+
+
+# Every row is judged before publication, even with --no-staging. The output path
+# is checked first, so a refused replacement costs no endpoint requests.
+def _cmd_judge(args):
+    # The new columns are named after --name and are used in filter expressions.
+    if not args.name.isidentifier():
+        raise DatasetError(f"--name {args.name!r} must be a column-name prefix of letters, digits, and "
+                           "underscores that does not start with a digit, for example strict")
+    validate_rows_outputs([args.out], args.force)
+    api_key = None
+    if args.api_key:
+        api_key = os.environ.get(args.api_key)
+        if not api_key:
+            raise DatasetError("--api-key names an environment variable, not the key itself; "
+                               "the selected variable is unset or empty. Export the key in that variable "
+                               "and pass its name, or omit --api-key if authentication is not required")
+    # The output keeps every reply, so the client keeps no per-response files.
+    endpoint = Endpoint(args.endpoint, args.model, api_key, args.timeout, args.retries, save_responses=False)
+    prompt = load_prompt(args.prompt, required=("text",), allowed=("text",))
+    data, dropped = judge.judge(
+        read_rows(args.input, progress=args.progress), endpoint, prompt, column=args.column, name=args.name,
+        votes=args.n, max_tokens=args.max_tokens, concurrency=args.concurrency, progress=args.progress,
+    )
+    write_rows(args.out, data, [args.input], force=args.force,
+               no_staging=args.no_staging, progress=args.progress)
+    counts = {answer: sum(row[args.name] == answer for row in data) for answer in ("Yes", "No", "Split")}
+    print(f"{len(data)} rows judged {args.n} times each and written to {args.out}: {counts['Yes']} all Yes, "
+          f"{counts['No']} all No, {counts['Split']} split; {dropped} left out after dropped requests",
+          file=sys.stderr)
     return 0
 
 
@@ -764,6 +795,48 @@ def build_parser():
                         "working directory, an exported value takes precedence; default: no Authorization header")
     p.add_argument("--strip-reasoning-tags", action="store_true",
                    help="discard a complete leading inline reasoning block; default: fail; unclosed blocks always fail")
+
+    p = add("judge", "ask a model a Yes/No question about every row, several times", _cmd_judge,
+            "Judge the rows of a saved dataset with a Yes/No prompt, without sampling again.\n\n"
+            "Each row's --column text replaces {text} in the --prompt file, and the result is sent\n"
+            "to the endpoint --n times as the only user message. The verdict of a reply is its\n"
+            "first standalone Yes or No; a reply with neither is retried. Every input column is\n"
+            "kept, and five columns named after --name are added: NAME (Yes, No, or Split when the\n"
+            "verdicts differ), NAME_yes (the share of Yes verdicts, 0 to 1), and NAME_votes,\n"
+            "NAME_reply, NAME_reasoning (lists in request order). No existing column changes;\n"
+            "select rows afterwards with dataset filter. A row with a request that is dropped\n"
+            "after its retries is left out and counted. Existing NAME columns are an error.",
+            "  dataset judge candidates.jsonl --out judged.jsonl --name strict \\\n"
+            "    --prompt strict.prompt --endpoint http://localhost:8000/v1 --n 8 --max-tokens 2048\n"
+            "  dataset judge notes.jsonl --out judged.jsonl --name clear --column text \\\n"
+            "    --prompt clear.prompt --endpoint https://api.example.com/v1 --model my-model \\\n"
+            "    --n 3 --max-tokens 1024 --api-key API_KEY")
+    p.add_argument("--name", required=True, metavar="NAME",
+                   help="prefix of the five added columns; letters, digits, underscores")
+    p.add_argument("--prompt", required=True, metavar="FILE",
+                   help="UTF-8 .prompt file with one {text} placeholder, asking for a Yes or No; "
+                        "relative to the working directory")
+    p.add_argument("--endpoint", required=True, metavar="URL",
+                   help="API base URL, including /v1 when required; /chat/completions is appended")
+    p.add_argument("--model", metavar="NAME",
+                   help="model name served by the endpoint; default: none sent, the endpoint answers with "
+                        "the model it serves")
+    p.add_argument("--n", type=int, required=True, metavar="COUNT",
+                   help="positive integer number of judge requests per row")
+    p.add_argument("--max-tokens", type=int, required=True, metavar="TOKENS",
+                   help="positive integer token limit per judge reply, reasoning included")
+    p.add_argument("--column", default="completion", metavar="COLUMN",
+                   help="column holding the text to judge; default: completion")
+    p.add_argument("--concurrency", type=int, default=ENDPOINT_CONCURRENCY, metavar="REQUESTS",
+                   help=f"maximum simultaneous requests; integer >= 1; default: {ENDPOINT_CONCURRENCY}")
+    p.add_argument("--timeout", type=float, default=ENDPOINT_TIMEOUT, metavar="SECONDS",
+                   help=f"finite positive timeout per request, in seconds; default: {ENDPOINT_TIMEOUT}")
+    p.add_argument("--retries", type=int, default=ENDPOINT_RETRIES, metavar="COUNT",
+                   help=f"integer retries after initial request, >= 0; transient failures and replies with no "
+                        f"verdict; default: {ENDPOINT_RETRIES}")
+    p.add_argument("--api-key", metavar="ENVVAR",
+                   help="environment variable holding the API key; read from the environment or .env in the "
+                        "working directory, an exported value takes precedence; default: no Authorization header")
 
     p = add("stats", "report length distributions; score responses with --model", _cmd_stats,
             "Report the length distribution of each column, and optionally how likely a model\n"
