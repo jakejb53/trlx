@@ -328,9 +328,11 @@ dataset fields pairs.jsonl --swap chosen=rejected --out swapped.jsonl
 dataset filter data.jsonl --where 'label == True' --out positive.jsonl
 dataset filter data.jsonl --max-length text=4000 --out short.jsonl
 
-# Chunk plain text, build preference pairs, or extract prompt/completion rows.
+# Chunk plain text, cut prompts with their continuations, build preference pairs, or extract
+# prompt/completion rows.
 dataset cpt source.txt --max-tokens 1024 --out chunks.jsonl
 dataset cpt source.txt --max-tokens 4096 --tokenizer MODEL --out chunks.jsonl
+dataset continuations source.txt --prompt-tokens 256 --completion-tokens 512 --out human.jsonl
 dataset pairs chosen.jsonl rejected.jsonl --strict --out pairs.jsonl
 dataset pairs messages.jsonl --out prompts.jsonl
 
@@ -356,6 +358,10 @@ dataset fields --help
   can run near 2 characters per token and exceed the limit. `cpt --tokenizer MODEL`
   enforces `--max-tokens` exactly with that model's tokenizer, special tokens included.
   `stats --model` loads weights for exact token counts and response log-probabilities.
+- `continuations` cuts a text into consecutive `prompt`/`completion` rows; the completion is
+  the text that follows the prompt, cut by the rule `trlx kto` applies to sampled completions,
+  so human and sampled completions have the same length window and ending. No text is in two
+  rows. Add `label` and `ended` with `fields --add`; remove `completion` for a prompt file.
 - `pairs` requires `messages` ending in an assistant turn. Two inputs align by
   user-turn content; unmatched rows are omitted unless `--strict` makes them fatal.
 - `heal` reports every repair, may drop a truncated final JSONL row, and writes

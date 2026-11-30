@@ -97,10 +97,10 @@ def chunk_text(text, max_tokens, *, count=estimate_tokens, progress=None):
     if max_tokens < 1:
         raise DatasetError(f"--max-tokens must be at least 1, got {max_tokens}")
     with stage(progress, "splitting source paragraphs"):
-        paragraphs = [p.strip() for p in _PARAGRAPH_BREAK.split(text) if p.strip()]
-    with stage(progress, "chunking source", total=len(paragraphs), unit="paragraphs") as activity:
+        source = paragraphs(text)
+    with stage(progress, "chunking source", total=len(source), unit="paragraphs") as activity:
         pieces = []
-        for p in paragraphs:
+        for p in source:
             if count(p) <= max_tokens:
                 pieces.append(p)
             else:
@@ -112,13 +112,24 @@ def chunk_text(text, max_tokens, *, count=estimate_tokens, progress=None):
         return chunks
 
 
-# Reads a text file and returns one {"text": chunk} row per chunk.
-def cpt_rows(path, max_tokens, *, count=estimate_tokens, progress=None):
+# Reads a UTF-8 text source whole. Shared with `dataset continuations`, so both
+# commands report an unreadable source the same way.
+def read_source(path, progress=None):
     try:
         with stage(progress, f"reading {path}"), open(path, encoding="utf-8") as f:
-            text = f.read()
+            return f.read()
     except OSError as e:
         raise DatasetError(f"{path}: cannot read: {e.strerror or e}; check the path and permissions")
     except UnicodeError:
         raise DatasetError(f"{path}: input is not valid UTF-8; convert the text to UTF-8")
+
+
+# The paragraphs of a source: split at blank lines, stripped, empty ones left out.
+def paragraphs(text):
+    return [p.strip() for p in _PARAGRAPH_BREAK.split(text) if p.strip()]
+
+
+# Reads a text file and returns one {"text": chunk} row per chunk.
+def cpt_rows(path, max_tokens, *, count=estimate_tokens, progress=None):
+    text = read_source(path, progress)
     return [{"text": chunk} for chunk in chunk_text(text, max_tokens, count=count, progress=progress)]

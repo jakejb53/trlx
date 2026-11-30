@@ -244,6 +244,8 @@ class DatasetOutputs(unittest.TestCase):
         ]}) + "\n", encoding="utf-8")
         text = self.root / "source.txt"
         text.write_text("A short source paragraph.", encoding="utf-8")
+        long_text = self.root / "long-source.txt"
+        long_text.write_text("One short paragraph.\n\n" + "A sentence of the text. " * 8, encoding="utf-8")
         broken = self.root / "repair.jsonl"
         broken.write_text("{'text': 'repairable'}\n", encoding="utf-8")
         question_prompt = self.root / "questions.prompt"
@@ -263,6 +265,7 @@ class DatasetOutputs(unittest.TestCase):
             "filter": ([self.source, "--where", "len(text)>0"], "filtering rows"),
             "sample": ([self.source, "--n", "1", "--head"], "sampling rows"),
             "cpt": ([text, "--max-tokens", "32"], "chunking source"),
+            "continuations": ([long_text, "--prompt-tokens", "8", "--completion-tokens", "16"], "cutting rows"),
             "pairs": ([messages, messages], "aligning preference pairs"),
             "heal": ([broken], "repairing JSONL lines"),
             "chat": ([text, "--questions-endpoint", "https://example.invalid/v1",

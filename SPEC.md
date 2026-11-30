@@ -556,6 +556,7 @@ Authoring saves append unique examples with mandatory staging, without requiring
 | `filter` | Keep rows by length limit on a column or a simple predicate. |
 | `sample` | Take N rows, random with seed or head. |
 | `cpt` | Text file to a `text` field dataset. Paragraph-aware chunks up to a token limit, estimated from characters or counted exactly with `--tokenizer MODEL`. |
+| `continuations` | Text file to consecutive `prompt`/`completion` rows, where the completion is the source text that follows the prompt. |
 | `pairs` | Two `messages` datasets into `prompt`/`chosen`/`rejected`, aligned by user-turn content with system messages excluded. Unmatched rows reported and dropped; `--strict` makes them fatal. One `messages` dataset into `prompt`/`completion` for distillation. |
 | `heal` | Deterministic JSON and JSONL repairs: truncated last line, trailing commas, unclosed final brace or bracket, single quotes, unquoted keys, Python literals, concatenated objects. Ambiguous errors are reported with line and column and left alone. Every repair is listed. |
 | `chat` | Text file to `messages` via endpoint. Pass 1: chunk plus instruction yields N questions. Pass 2: each question plus its chunk yields the answer. Each pass has its own endpoint, model, and prompt-file flags. Unparseable replies reported and skipped. Rows carry the answer's reasoning in a `reasoning` column, from the endpoint's reasoning field, `""` when it returns none. The endpoint must return reasoning in that field; a reply with reasoning inline in the content is fatal unless `--strip-reasoning-tags` removes it. |
@@ -621,6 +622,17 @@ omitted and counted. Publication follows §1.1. While requests run, stderr repor
 completed rows by verdict, and each completed row is appended, unstaged and as JSONL, to
 `OUTPUT.partial.jsonl`. That file remains after a stopped or failed run and is removed after
 publication; an existing one requires `--force`.
+
+`dataset continuations INPUT --out OUTPUT --prompt-tokens N --completion-tokens N` normalises
+the text as `cpt` does (paragraphs stripped, joined by a blank line) and cuts it into consecutive
+rows. Both limits use the character estimate. A prompt holds whole paragraphs within its limit;
+when the first paragraph exceeds it, the prompt ends at the last sentence end within the limit,
+else at the limit. The completion is the text directly after the prompt, starting with the
+separator found there, cut by the §2.12 cut at `--completion-tokens`. The next prompt starts at
+the first non-blank character after the completion; no text is in two rows. The end of the
+source makes no row when the rest fits in a prompt or the completion would be below 80% of its
+limit; the count of unused characters is reported. A source too short for one row is an error.
+Rows do not cross input files; boundaries between texts inside one file are not detected.
 
 `chat`, `eval-build`, and `judge` share explicit runtime-default exceptions: concurrency 4,
 timeout 120 seconds, retries 2. Optional CLI overrides require positive integer concurrency,

@@ -12,7 +12,7 @@ import json
 import os
 import sys
 
-from dataset import chat, context_builder, convert, cpt, env, eval_build, fields, heal, judge, pairs, rows, stats
+from dataset import chat, context_builder, continuations, convert, cpt, env, eval_build, fields, heal, judge, pairs, rows, stats
 from dataset.cli_parser import ArgumentParser
 from dataset.endpoint import Endpoint
 from dataset.failures import capture, render
@@ -117,6 +117,18 @@ def _cmd_cpt(args):
     data = cpt.cpt_rows(args.input, args.max_tokens, count=count, progress=args.progress)
     write_rows(args.out, data, [args.input], force=args.force, no_staging=args.no_staging, progress=args.progress)
     print(f"{len(data)} chunks")
+    return 0
+
+
+# Input is a plain text file, as for cpt. The unused end of the source goes to
+# stderr so stdout stays a clean summary.
+def _cmd_continuations(args):
+    data, unused = continuations.continuation_rows(args.input, args.prompt_tokens, args.completion_tokens,
+                                                   progress=args.progress)
+    write_rows(args.out, data, [args.input], force=args.force, no_staging=args.no_staging, progress=args.progress)
+    if unused:
+        print(f"the final {unused} characters of {args.input} made no row", file=sys.stderr)
+    print(f"{len(data)} rows")
     return 0
 
 
@@ -666,6 +678,23 @@ def build_parser():
     p.add_argument("--tokenizer", metavar="MODEL",
                    help="model directory or ID whose tokenizer counts --max-tokens exactly, "
                         "including its special tokens; default: character estimate")
+
+    p = add("continuations", "cut plain text into prompt rows with the text that follows", _cmd_continuations,
+            "Cut a plain-text file into consecutive rows of prompt and completion, where the\n"
+            "completion is the source text that follows the prompt.\n\n"
+            "A prompt holds whole paragraphs of at most --prompt-tokens; a paragraph over the\n"
+            "limit is split at a sentence end, then at the limit. The completion starts with the\n"
+            "separator found after the prompt and is cut to at most --completion-tokens by the\n"
+            "rule trlx kto applies to sampled completions, so both end the same way. The next\n"
+            "row starts after the completion; no text is in two rows. The end of the source makes\n"
+            "no row when its completion would be below 80% of the limit. Rows do not cross\n"
+            "input files; boundaries between texts inside one file are not detected.",
+            "  dataset continuations corpus.txt --prompt-tokens 256 --completion-tokens 512 --out human.jsonl",
+            input_help="UTF-8 plain text file")
+    p.add_argument("--prompt-tokens", type=int, required=True, metavar="TOKENS",
+                   help=f"positive integer prompt limit; {cpt.ESTIMATE_LABEL}")
+    p.add_argument("--completion-tokens", type=int, required=True, metavar="TOKENS",
+                   help=f"positive integer completion limit; {cpt.ESTIMATE_LABEL}")
 
     p = add("pairs", "build dpo/reward preference pairs, or prompt/completion rows", _cmd_pairs,
             "Build preference pairs for dpo and reward, or prompt/completion rows, from messages\n"
