@@ -1270,6 +1270,13 @@ stop; either way the run directory keeps the data:
 `kto-labelled.txt` grows while the run labels: each completion is appended when its label
 is decided, so `tail -f RUN_DIR/kto-labelled.txt` follows the rule gate and the judge live.
 
+Both long stages also keep their finished rows on disk while they run. Sampling appends
+each completion to `kto-samples.jsonl.partial.jsonl`, and labelling appends each labelled
+row to `kto-labelled.jsonl.partial.jsonl`, in the same form as the final files but in
+completion order. A partial file is removed when its stage's file is written. After a
+stopped or failed stage it remains: the labelled one is a usable labelled dataset for
+`dataset filter`; no command continues a run from either.
+
 A `kto` run leaves out any dataset row whose `label` is null and reports the count at
 startup, so a dataset built from rows with mixed verdicts still trains.
 

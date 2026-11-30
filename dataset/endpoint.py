@@ -422,9 +422,10 @@ class Endpoint:
 
     # sample() over many prompts with `concurrency` threads: one list of `n`
     # Samples per prompt, in prompt order, or None for a dropped request. `accept`
-    # is sample()'s reply check. Failure handling is complete_many_full's.
+    # is sample()'s reply check. Failure handling and `on_complete(index, samples)`
+    # are complete_many_full's.
     def sample_many(self, prompts, concurrency, n, max_tokens, *, sampling=None, progress=None, label="requests",
-                    accept=None):
+                    accept=None, on_complete=None):
         self._check_concurrency(concurrency)
 
         # One prompt's request, in the form that _many calls: the batch's activity,
@@ -433,7 +434,7 @@ class Endpoint:
             return self.sample(prompt, n, max_tokens, sampling=sampling, progress=activity, request=request,
                                _status=status, accept=accept)
 
-        return self._many(list(prompts), concurrency, one, progress=progress, label=label)
+        return self._many(list(prompts), concurrency, one, progress=progress, label=label, on_complete=on_complete)
 
     # Shared by both batch entry points; a bad value fails before any request.
     @staticmethod

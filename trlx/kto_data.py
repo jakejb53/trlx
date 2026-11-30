@@ -28,6 +28,7 @@ functions here read no run config and never start training.
 import copy
 import dataclasses
 import inspect
+import json
 import math
 import pathlib
 import random
@@ -52,6 +53,8 @@ TRAIN = "kto-train.jsonl"
 EVAL = "kto-eval.jsonl"
 # The command that trains on the generated files again (train._resume_command).
 RESUME = "resume-run.txt"
+# Added to a stage file's name for its partial file, as `dataset judge` names its own.
+PARTIAL_SUFFIX = ".partial.jsonl"
 
 
 # Operator [dataset] settings that generation consumes; they describe a split
@@ -184,7 +187,8 @@ def load_prompts(ref, progress):
 # A blank completion is accepted as it is, because it is kept as an undesirable
 # example. Returns (rows, places, dropped): `places` holds each row's
 # (prompt number, sample number) for display, `dropped` counts lost requests.
-def _sample(spec, prompts, progress):
+# `partial`, when given, receives each row as its completion arrives.
+def _sample(spec, prompts, progress, partial=None):
     # kto-samples.jsonl is the record of every reply, so the client keeps no per-response files.
     endpoint = Endpoint(spec.sampler.url, spec.sampler.model, None, spec.sampler.timeout, spec.sampler.retries,
                         route="completions", save_responses=False)
@@ -199,14 +203,23 @@ def _sample(spec, prompts, progress):
         return (f"completion stopped at {estimate_tokens(text)} estimated tokens, below "
                 f"--sample-min-tokens {spec.min_tokens}")
 
+    # One row of kto-samples.jsonl.
+    def row(prompt, samples):
+        return {"prompt": prompt, "completion": samples[0].text, "finish_reason": samples[0].finish_reason}
+
+    on_complete = None
+    if partial is not None:
+        def on_complete(position, samples):
+            partial.append(row(requests[position][2], samples))
+
     replies = endpoint.sample_many([prompt for _, _, prompt in requests], spec.sampler.concurrency, 1,
                                    spec.sampler.max_tokens, sampling=spec.sampling or None, progress=progress,
-                                   label="sampling completions", accept=accept)
+                                   label="sampling completions", accept=accept, on_complete=on_complete)
     rows, places = [], []
     for (number, sample, prompt), samples in zip(requests, replies):
         if samples is None:
             continue
-        rows.append({"prompt": prompt, "completion": samples[0].text, "finish_reason": samples[0].finish_reason})
+        rows.append(row(prompt, samples))
         places.append((number, sample))
     return rows, places, len(requests) - len(rows)
 
@@ -422,6 +435,37 @@ def _open_rendered(path):
         raise TrlxError(f"{path}: cannot create the labelled-completions file: {error}") from error
 
 
+# A stage's partial file: every finished row is appended and flushed at once,
+# unstaged and in completion order, so the work of a stage that is stopped or
+# fails stays on disk. The stage's own file is published only when the stage
+# completes; `discard` then removes the partial file, and nothing else does.
+class _Partial:
+    def __init__(self, final):
+        self.path = final.with_name(final.name + PARTIAL_SUFFIX)
+        try:
+            self._file = open(self.path, "w", encoding="utf-8")
+        except OSError as error:
+            raise TrlxError(f"{self.path}: cannot create the file for finished rows: {error}") from error
+
+    # Called from the endpoint client's collecting thread, serially.
+    def append(self, row):
+        try:
+            self._file.write(json.dumps(row, ensure_ascii=False) + "\n")
+            self._file.flush()
+        except OSError as error:
+            raise TrlxError(f"{self.path}: cannot write a finished row: {error}") from error
+
+    def close(self):
+        self._file.close()
+
+    def discard(self):
+        self.close()
+        try:
+            self.path.unlink()
+        except OSError as error:
+            raise TrlxError(f"{self.path}: cannot remove the partial file after its stage completed: {error}") from error
+
+
 # Publishes one stage's rows; the run directory is new, so nothing is replaced.
 def _write(path, rows, no_staging, progress):
     try:
@@ -435,19 +479,25 @@ def _write(path, rows, no_staging, progress):
 # is resolve_rules' result for spec.rules; the caller resolves before it
 # allocates the run directory, so a bad rule stops the job before any request.
 # `prompts` is load_prompts' result for spec.prompts, loaded then for the same reason.
-# A failed stage leaves the files of the stages before it.
+# A failed stage leaves the files of the stages before it, and its own partial
+# file (_Partial) with the rows it finished.
 # `before_judge(completions, to judge)`, when given, runs once after the rule gate
 # and before the first judge request, and only when a completion remains to judge
 # (the --judge-pause prompt; this module does no terminal I/O itself). A false
-# result cancels: build returns None, with the samples file and the rendered
-# rule-gate decisions as the only outputs.
+# result cancels: build returns None, with the samples file and the rule-gate
+# decisions (rendered, and as rows in the labelled partial file) as the only outputs.
 def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, progress=None, before_judge=None):
     directory = pathlib.Path(directory)
+    with stage(progress, "preparing the samples file", visible=True) as activity:
+        sampled = _Partial(directory / SAMPLES)
+        activity.note(f"each completion is written to {sampled.path} as it arrives")
     try:
-        samples, places, sample_dropped = _sample(spec, prompts, progress)
+        samples, places, sample_dropped = _sample(spec, prompts, progress, sampled)
     except DatasetError as error:
-        # No stage is complete, so the error names no files.
-        raise TrlxError(str(error)) from error
+        # No stage is complete; the partial file holds what arrived.
+        raise TrlxError(f"{error}; the completions received remain in {sampled.path}") from error
+    finally:
+        sampled.close()
     # The client drops single requests and continues (SPEC 2.10); with nothing left
     # there is no data to build, and the later stages would fail for unrelated reasons.
     if not samples:
@@ -457,6 +507,7 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
                         "--sample-retries, or lower --sample-min-tokens if completions stop before it.")
     # The samples file keeps the text as received; every later file holds the cut text.
     _write(directory / SAMPLES, samples, no_staging, progress)
+    sampled.discard()
     # The cut comes before both gates, so the rules, the judge, and the trainer see
     # the same text, and a defect in the discarded excess cannot decide a label.
     rows, cuts = [], {"whole": 0, "sentence": 0, "word": 0}
@@ -473,14 +524,17 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
     rendered_path = directory / RENDERED
     spans = [[] for _ in rows]
     judge_on = spec.judge is not None
+    decided_rows = _Partial(directory / LABELLED)
     try:
         with stage(progress, "applying rule gate", visible=True) as activity:
             fired = fired_rules(spec.rules, functions, rows, spans)
             activity.note(f"{sum(map(bool, fired))} of {len(rows)} completions flagged by {len(spec.rules)} rules")
-            activity.note(f"each completion is written to {rendered_path} when its label is decided")
+            activity.note(f"each completion is written to {rendered_path} and, as a row, to "
+                          f"{decided_rows.path} when its label is decided")
         # kto-labelled.txt is appended directly, never staged: it exists to be read
-        # while judging runs. After a failed judge stage it is the only record of the
-        # replies received, because kto-labelled.jsonl is published only on completion.
+        # while judging runs. The partial file gets the same rows at the same moment in
+        # the form of kto-labelled.jsonl, which is published only on completion; after a
+        # stopped or failed judge stage these two are the record of the replies received.
         with _open_rendered(rendered_path) as rendered:
 
             # Appends the block of row `index`; `reply` is its judge Reply, None when not judged.
@@ -488,12 +542,13 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
                 # A prompt can hold fewer than spec.n rows, so the numbers come from _sample.
                 heading = (f"Completion {index + 1} of {len(rows)} "
                            f"(prompt {places[index][0]}, sample {places[index][1]})")
+                labelled_row = label_row(rows[index], fired[index], reply, judge_on, spec.judge_n)
                 try:
-                    rendered.write(completions.render_labelled(
-                        heading, label_row(rows[index], fired[index], reply, judge_on, spec.judge_n), spans[index]))
+                    rendered.write(completions.render_labelled(heading, labelled_row, spans[index]))
                     rendered.flush()
                 except OSError as error:
                     raise TrlxError(f"{rendered_path}: cannot write labelled completions: {error}") from error
+                decided_rows.append(labelled_row)
 
             # Rule-flagged and blank completions are decided now; the rest when judged,
             # or now as well when the judge is off and the rule gate alone decides.
@@ -508,9 +563,13 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
                     return None
             replies, judge_dropped = _judge(spec, rows, fired, progress, show) if judge_on else ({}, set())
     except DatasetError as error:
-        raise TrlxError(f"{error}; the sampled completions remain in {directory / SAMPLES}") from error
+        raise TrlxError(f"{error}; the sampled completions remain in {directory / SAMPLES} and the rows "
+                        f"labelled so far in {decided_rows.path}") from error
+    finally:
+        decided_rows.close()
     labelled = label_rows(rows, fired, replies, judge_dropped, judge_on, spec.judge_n)
     _write(directory / LABELLED, labelled, no_staging, progress)
+    decided_rows.discard()
     # A completion whose verdicts differed has no label: it stays in kto-labelled.jsonl
     # as a record and enters neither split.
     decided = [row for row in labelled if row["label"] is not None]

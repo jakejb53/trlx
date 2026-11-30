@@ -224,6 +224,7 @@ by `-`; leading/trailing punctuation is removed. Exact inputs remain in the snap
   quality.jsonl    independent evaluation rounds with individual inputs, outputs, and scores
   synthetic-eval.jsonl  optional run-owned CPT summaries, retained across resume
   kto-samples.jsonl, kto-labelled.jsonl, kto-labelled.txt, kto-train.jsonl, kto-eval.jsonl  generated KTO data (§2.12)
+  kto-samples.jsonl.partial.jsonl, kto-labelled.jsonl.partial.jsonl  rows of an unfinished generation stage (§2.12)
   resume-run.txt   command that trains on the generated KTO data again (§2.12)
   verify.json
   checkpoint-N/    TRL checkpoint
@@ -520,6 +521,13 @@ when its stage completes. With `[judge] n` above 1, `kto-labelled.jsonl` also ha
 (the verdicts in request order) and `judge_yes` (the share of Yes verdicts, 0 to 1), and
 `judge_reply` and `judge_reasoning` are lists in the same order. These files are
 the only record of endpoint replies; no per-response files are written.
+
+While the sampling stage runs, each accepted completion is appended, unstaged and as JSONL, to
+`kto-samples.jsonl.partial.jsonl`, in the form of a `kto-samples.jsonl` row. While the labelling
+stage runs, each row is appended in the same way to `kto-labelled.jsonl.partial.jsonl`, in the
+form of a `kto-labelled.jsonl` row, when its label is decided. Rows are in completion order. A
+partial file is removed after its stage's file is published and remains after a stopped,
+cancelled, or failed stage. No command continues a run from a partial file.
 
 `kto-labelled.txt` renders the labelled rows for reading: prompt beside completion at 160
 columns with rule-reported ranges between `⟦ ⟧` (§2.4), then label, finish reason, fired rules,
