@@ -145,10 +145,10 @@ def _supervise_generated(args, document, source, physical, strategy_flag):
     # Config-only fatal checks run now as well as after the review: a setting that
     # would stop the job must not be discovered after hours of sampling and judging.
     preflight.check_config(planned, source, None, progress=progress)
-    # Rules resolve and prompts load before allocation, so a bad rule or prompt
-    # file leaves no run directory.
+    # Rules resolve and the prompts or saved samples load before allocation, so a bad
+    # rule or file leaves no run directory.
     functions = kto_data.resolve_rules(planned.generation.rules, rewards.resolve, progress=progress)
-    prompts = kto_data.load_prompts(planned.generation.prompts, progress)
+    prompts, samples = kto_data.load_source(planned.generation, progress)
     # A fraction that empties one side of the split is refused before any request.
     kto_data.held_out(len(set(prompts)), plan.eval_fraction)
     # The fit rule reads the model, the adapter setting, and the GPUs. Generation changes
@@ -156,8 +156,9 @@ def _supervise_generated(args, document, source, physical, strategy_flag):
     with stage(progress, "estimating model memory and selecting strategy"):
         strategy, why = launch.choose_strategy(strategy_flag, planned, physical)
     with stage(progress, "allocating run directory"):
-        # The run is labelled by its prompt file, the only dataset the operator named.
-        run_dir = run_dirs.allocate(planned.args.output_dir, planned.model.path, planned.generation.prompts)
+        # The run is labelled by its prompt or samples file, the only dataset the operator named.
+        run_dir = run_dirs.allocate(planned.args.output_dir, planned.model.path,
+                                    planned.generation.samples or planned.generation.prompts)
     with stage(progress, f"acquiring run ownership: {run_dir}"), run_dirs.locked(run_dir):
         try:
             seed = planned.args.data_seed if planned.args.data_seed is not None else planned.args.seed
@@ -167,7 +168,7 @@ def _supervise_generated(args, document, source, physical, strategy_flag):
             if generation.judge_pause:
                 before_judge = lambda total, pending: review.confirm_judge(  # noqa: E731
                     generation, run_dir / kto_data.SAMPLES, total, pending, progress=progress)
-            summary = kto_data.build(generation, plan, run_dir, seed, functions, prompts,
+            summary = kto_data.build(generation, plan, run_dir, seed, functions, prompts, samples=samples,
                                      no_staging=no_staging, progress=progress, before_judge=before_judge)
             # The operator quit at the judge pause: no labelled data exists, so there is
             # no resume command, and the prompt already named the samples file.
@@ -804,7 +805,7 @@ def check(args):
         # prompt file, or a fraction that empties one side of the split fail here.
         from trlx import rewards
         kto_data.resolve_rules(planned.generation.rules, rewards.resolve, progress=progress)
-        prompts = kto_data.load_prompts(planned.generation.prompts, progress)
+        prompts, _ = kto_data.load_source(planned.generation, progress)
         kto_data.held_out(len(set(prompts)), plan.eval_fraction)
         print("preflight: config checks passed; generated data is built by trlx "
               f"{args.method}, so the assessment and model checks were not run", file=sys.stderr)

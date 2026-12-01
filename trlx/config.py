@@ -162,12 +162,17 @@ class EndpointSpec:
 # record of how the run's dataset files were built; nothing regenerates from them.
 @dataclasses.dataclass(frozen=True)
 class GenerationSpec:
-    prompts: DatasetRef
-    sampler: EndpointSpec
+    # [sampling].samples (--samples-file): saved completions to label in place of
+    # sampling. When set, no sampling request is sent, and `prompts`, `sampler`, and
+    # `n` are None; otherwise this is None and those three are set.
+    samples: DatasetRef | None
+    prompts: DatasetRef | None
+    sampler: EndpointSpec | None
     # Completions requested per prompt.
-    n: int
+    n: int | None
     # Longest completion after the cut, in estimated tokens (dataset.cpt.estimate_tokens);
-    # always below sampler.max_tokens, so generation runs past the cut point.
+    # always below sampler.max_tokens, so generation runs past the cut point. With
+    # `samples`, every non-blank completion read must reach it.
     min_tokens: int
     # Optional temperature/top_p; only keys the operator set, so the server's
     # own defaults apply to the rest.
@@ -488,7 +493,29 @@ def resolve(path, method_name, overrides=None, resolved=False):
     # --no-judge stay, and _generation reports that contradiction.
     if overrides.get("sampling.judge") is False and not any(key.startswith("judge.") for key in overrides):
         doc.pop("judge", None)
+    # Saved samples replace sampling (SPEC 2.12). Configured request settings are
+    # not used and leave the document, as the blocks above do for --dataset. An
+    # explicit request option beside the samples file is a contradiction.
+    sampling = doc.get("sampling") if isinstance(doc.get("sampling"), dict) else {}
+    if "sampling.samples" in overrides or "samples" in sampling:
+        given = [SAMPLE_REQUEST_FLAGS[key] for key in SAMPLE_REQUEST_FLAGS if f"sampling.{key}" in overrides]
+        if given:
+            raise TrlxError(f"{path}: --samples-file ([sampling].samples) labels saved completions and sends no "
+                            f"sampling request, so it conflicts with {', '.join(given)}. Remove those options, or "
+                            "remove the samples file to sample again.")
+        for key in SAMPLE_REQUEST_FLAGS:
+            sampling.pop(key, None)
     return _apply_overrides(doc, overrides, path)
+
+
+# The [sampling] keys that describe sampling requests, with their CLI flags. A
+# samples file ([sampling].samples) replaces all of them.
+SAMPLE_REQUEST_FLAGS = {
+    "prompts": "--prompt-file", "endpoint": "--sample-endpoint", "model": "--sample-model",
+    "n": "--n-samples-per-prompt", "max_tokens": "--sample-max-tokens", "concurrency": "--sample-concurrency",
+    "timeout": "--sample-timeout", "retries": "--sample-retries", "temperature": "--sample-temperature",
+    "top_p": "--sample-top-p",
+}
 
 
 # The snapshot's method is mandatory; historical schemas receive no implicit conversion.
@@ -1119,7 +1146,15 @@ def _generation(path, blocks, rules):
         return None
     sampling = blocks["sampling"]
     _check_keys(path, "[sampling]", sampling, ("prompts", "endpoint", "model", "n", "max_tokens", "min_tokens",
-                                               "concurrency", "timeout", "retries", "temperature", "top_p", "judge"))
+                                               "concurrency", "timeout", "retries", "temperature", "top_p", "judge",
+                                               "samples"))
+    # Saved samples: no request is sent, so a request setting beside them is dead config.
+    saved = "samples" in sampling
+    if saved:
+        unused = [key for key in SAMPLE_REQUEST_FLAGS if key in sampling]
+        if unused:
+            raise TrlxError(f"{path}: [sampling].samples (--samples-file) labels saved completions and sends no "
+                            f"sampling request; remove [sampling] {', '.join(unused)}, or remove samples to sample.")
     # The judge gate is opt-in and stated, never inferred from the presence of its
     # settings: an absent key means no judge, and settings without the key are an
     # error so a configured judge cannot be dropped silently.
@@ -1172,19 +1207,22 @@ def _generation(path, blocks, rules):
                             "data does not use; the [judge] gate asks a model about each completion through an "
                             "endpoint. Remove this entry (--reward-fluency).")
     prompt_name = _require(path, "[judge]", judge, "prompt", str) if judged else None
-    sampler = _endpoint_spec(path, "[sampling]", sampling, "--sample")
+    sampler = None if saved else _endpoint_spec(path, "[sampling]", sampling, "--sample")
     # Each completion is cut back to min_tokens at a sentence end, so generation
     # must continue past the minimum: a completion that only reaches it has no text
     # beyond the cut to confirm a boundary with (SPEC 2.12).
     min_tokens = _positive(path, "[sampling]", sampling, "min_tokens", "--sample-min-tokens")
-    if min_tokens >= sampler.max_tokens:
+    if sampler is not None and min_tokens >= sampler.max_tokens:
         raise TrlxError(f"{path}: [sampling].min_tokens (--sample-min-tokens) is {min_tokens}, but "
                         f"[sampling].max_tokens (--sample-max-tokens) is {sampler.max_tokens}; max_tokens must "
                         "exceed min_tokens, for example twice its value, so each completion runs past the cut.")
     return GenerationSpec(
-        prompts=dataset_ref(path, "[sampling].prompts", _require(path, "[sampling]", sampling, "prompts", str)),
+        samples=(dataset_ref(path, "[sampling].samples", _require(path, "[sampling]", sampling, "samples", str))
+                 if saved else None),
+        prompts=(None if saved else
+                 dataset_ref(path, "[sampling].prompts", _require(path, "[sampling]", sampling, "prompts", str))),
         sampler=sampler,
-        n=_positive(path, "[sampling]", sampling, "n", "--n-samples-per-prompt"),
+        n=None if saved else _positive(path, "[sampling]", sampling, "n", "--n-samples-per-prompt"),
         min_tokens=min_tokens,
         sampling=optional,
         judge=_endpoint_spec(path, "[judge]", judge, "--judge") if judged else None,

@@ -11,12 +11,35 @@ from dataset.io import DatasetError
 from dataset.progress import stage
 
 
+# Groups rows by exact `key` value, in first-occurrence order, each group in
+# input order. Shared by --key of shuffle and split, so both mean the same rows.
+def _groups(rows, key):
+    groups = {}
+    for i, row in enumerate(rows):
+        if key not in row:
+            raise DatasetError(f"--key {key}: row {i} has no column '{key}'")
+        try:
+            groups.setdefault(row[key], []).append(row)
+        except TypeError:
+            # Lists and dicts cannot be dict keys; exact-match needs a scalar.
+            raise DatasetError(
+                f"--key {key}: row {i} value is {type(row[key]).__name__}; the key column must hold scalars"
+            )
+    return list(groups.values())
+
+
 # Seeded Fisher-Yates over a copy; the same seed always yields the same order.
-def shuffle(rows, seed, *, progress=None):
+# With `key`, the groups of equal key value are shuffled instead of the rows:
+# a group's rows stay adjacent and in input order.
+def shuffle(rows, seed, key=None, *, progress=None):
     with stage(progress, "shuffling rows"):
-        out = list(rows)
-        random.Random(seed).shuffle(out)
-        return out
+        if key is None:
+            out = list(rows)
+            random.Random(seed).shuffle(out)
+            return out
+        groups = _groups(rows, key)
+        random.Random(seed).shuffle(groups)
+        return [row for group in groups for row in group]
 
 
 # Resolves --n or --fraction to a row count. Exactly one must be given.
@@ -46,19 +69,8 @@ def split(rows, n=None, fraction=None, key=None, *, progress=None):
             first, rest = list(rows[:count]), list(rows[count:])
             activity.update(len(rows))
             return first, rest
-        groups = {}
-        for i, row in enumerate(rows):
-            if key not in row:
-                raise DatasetError(f"--key {key}: row {i} has no column '{key}'")
-            try:
-                groups.setdefault(row[key], []).append(row)
-            except TypeError:
-                # Lists and dicts cannot be dict keys; exact-match needs a scalar.
-                raise DatasetError(
-                    f"--key {key}: row {i} value is {type(row[key]).__name__}; the key column must hold scalars"
-                )
         first, rest = [], []
-        for group in groups.values():
+        for group in _groups(rows, key):
             if len(first) < count:
                 first.extend(group)
             else:

@@ -994,9 +994,10 @@ def confirm_judge(spec, samples_path, total, pending, *, progress=None):
             requests = "" if spec.judge_n == 1 else (f" {spec.judge_n} times each "
                                                      f"({pending * spec.judge_n:,} requests)")
             sys.stdout.write(
-                f"\nSampling is complete: {total:,} completions; {total - pending:,} decided by the rule gate "
+                f"\n{'Sampling is complete' if spec.sampler is not None else 'Saved samples are read'}: "
+                f"{total:,} completions; {total - pending:,} decided by the rule gate "
                 f"or blank; {pending:,} to judge{requests}.\n"
-                f"  sampled from: {served(spec.sampler)}\n"
+                f"  sampled from: {served(spec.sampler) if spec.sampler is not None else spec.samples.source}\n"
                 f"  judge:        {served(spec.judge)}\n")
             while True:
                 sys.stdout.write("Load the judge model, then press Enter to judge or q to quit: ")
@@ -1009,7 +1010,8 @@ def confirm_judge(spec, samples_path, total, pending, *, progress=None):
                 if answer == "":
                     return True
                 if answer.lower() == "q":
-                    sys.stdout.write(f"Judging cancelled; {kept}. A new run samples again.\n")
+                    sys.stdout.write(f"Judging cancelled; {kept}. --samples-file with that file labels them "
+                                     "in a new run without sampling again.\n")
                     sys.stdout.flush()
                     return False
                 sys.stdout.write("Enter an empty line to judge or q to quit.\n")

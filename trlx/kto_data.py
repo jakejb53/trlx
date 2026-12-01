@@ -180,6 +180,67 @@ def load_prompts(ref, progress):
     return prompts
 
 
+# The rows of a [sampling].samples dataset (--samples-file), in order, each
+# reduced to the columns of kto-samples.jsonl; other columns are not read. A
+# kto-samples.jsonl or its partial file from an earlier run has this form.
+# Sampling accepts a non-blank completion only when it reaches `min_tokens`, so
+# that every row is cut to one length window. A shorter one here would differ
+# from the other rows in length, and is an error and never skipped.
+def load_samples(ref, min_tokens, progress):
+    dataset = data_load.load_ref(ref, progress=progress)
+    missing = [name for name in ("prompt", "completion", "finish_reason") if name not in dataset.column_names]
+    if missing:
+        raise TrlxError(f"{ref.source}: --samples-file needs the columns of kto-samples.jsonl; missing: "
+                        f"{', '.join(missing)}; columns: {', '.join(dataset.column_names)}")
+    rows, short = [], []
+    with stage(progress, f"checking samples from {ref.source}", total=dataset.num_rows, unit="rows") as activity:
+        for number, (prompt, completion, finish_reason) in enumerate(
+                zip(dataset["prompt"], dataset["completion"], dataset["finish_reason"]), 1):
+            if not isinstance(prompt, str) or not prompt:
+                raise TrlxError(f"{ref.source}: row {number}: 'prompt' must be a nonempty string")
+            if not isinstance(completion, str):
+                raise TrlxError(f"{ref.source}: row {number}: 'completion' must be a string, got "
+                                f"{type(completion).__name__}")
+            if finish_reason is not None and not isinstance(finish_reason, str):
+                raise TrlxError(f"{ref.source}: row {number}: 'finish_reason' must be a string or null, got "
+                                f"{type(finish_reason).__name__}")
+            if completion.strip() and estimate_tokens(completion) < min_tokens:
+                short.append((number, estimate_tokens(completion)))
+            rows.append({"prompt": prompt, "completion": completion, "finish_reason": finish_reason})
+            activity.advance()
+    if short:
+        number, tokens = short[0]
+        raise TrlxError(f"{ref.source}: {len(short)} of {len(rows)} completions are below --sample-min-tokens "
+                        f"{min_tokens}, the first in row {number} with {tokens} estimated tokens. Every completion "
+                        "is cut to that length, so a shorter one would stand out by its length. Lower "
+                        "--sample-min-tokens to the value the samples were made with, or remove those rows.")
+    if not rows:
+        raise TrlxError(f"{ref.source}: --samples-file holds no rows")
+    return rows
+
+
+# What a generated-data run starts from, read before the run directory exists so
+# a bad file leaves none: (prompts, samples). With a samples file, `samples` is
+# load_samples' result and `prompts` its prompts in first-occurrence order;
+# otherwise `samples` is None and `prompts` is load_prompts' result.
+def load_source(spec, progress):
+    if spec.samples is None:
+        return load_prompts(spec.prompts, progress), None
+    samples = load_samples(spec.samples, spec.min_tokens, progress)
+    return list(dict.fromkeys(row["prompt"] for row in samples)), samples
+
+
+# The (prompt number, sample number) of each saved sample, for display: prompts
+# numbered by first occurrence, a prompt's samples in file order.
+def _places(samples):
+    numbers, counts, places = {}, {}, []
+    for row in samples:
+        number = numbers.setdefault(row["prompt"], len(numbers) + 1)
+        counts[number] = counts.get(number, 0) + 1
+        places.append((number, counts[number]))
+    return places
+
+
 # Stage 1: up to `n` completions per prompt, one row per completion in prompt
 # order. Each completion is its own request, so the client's retry count applies
 # to one completion: a failed request and a completion that stops before the
@@ -478,7 +539,9 @@ def _write(path, rows, no_staging, progress):
 # config.GenerationSpec, `plan` the Plan, `seed` the split seed. `functions`
 # is resolve_rules' result for spec.rules; the caller resolves before it
 # allocates the run directory, so a bad rule stops the job before any request.
-# `prompts` is load_prompts' result for spec.prompts, loaded then for the same reason.
+# `prompts` and `samples` are load_source's result, loaded then for the same reason.
+# With `samples` (--samples-file) the sampling stage sends no request: the rows read
+# become this run's kto-samples.jsonl, and every later stage is unchanged.
 # A failed stage leaves the files of the stages before it, and its own partial
 # file (_Partial) with the rows it finished.
 # `before_judge(completions, to judge)`, when given, runs once after the rule gate
@@ -486,18 +549,23 @@ def _write(path, rows, no_staging, progress):
 # (the --judge-pause prompt; this module does no terminal I/O itself). A false
 # result cancels: build returns None, with the samples file and the rule-gate
 # decisions (rendered, and as rows in the labelled partial file) as the only outputs.
-def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, progress=None, before_judge=None):
+def build(spec, plan, directory, seed, functions, prompts, *, samples=None, no_staging=False, progress=None,
+          before_judge=None):
     directory = pathlib.Path(directory)
-    with stage(progress, "preparing the samples file", visible=True) as activity:
-        sampled = _Partial(directory / SAMPLES)
-        activity.note(f"each completion is written to {sampled.path} as it arrives")
-    try:
-        samples, places, sample_dropped = _sample(spec, prompts, progress, sampled)
-    except DatasetError as error:
-        # No stage is complete; the partial file holds what arrived.
-        raise TrlxError(f"{error}; the completions received remain in {sampled.path}") from error
-    finally:
-        sampled.close()
+    sampled = None
+    if samples is not None:
+        places, sample_dropped = _places(samples), 0
+    else:
+        with stage(progress, "preparing the samples file", visible=True) as activity:
+            sampled = _Partial(directory / SAMPLES)
+            activity.note(f"each completion is written to {sampled.path} as it arrives")
+        try:
+            samples, places, sample_dropped = _sample(spec, prompts, progress, sampled)
+        except DatasetError as error:
+            # No stage is complete; the partial file holds what arrived.
+            raise TrlxError(f"{error}; the completions received remain in {sampled.path}") from error
+        finally:
+            sampled.close()
     # The client drops single requests and continues (SPEC 2.10); with nothing left
     # there is no data to build, and the later stages would fail for unrelated reasons.
     if not samples:
@@ -507,7 +575,8 @@ def build(spec, plan, directory, seed, functions, prompts, *, no_staging=False, 
                         "--sample-retries, or lower --sample-min-tokens if completions stop before it.")
     # The samples file keeps the text as received; every later file holds the cut text.
     _write(directory / SAMPLES, samples, no_staging, progress)
-    sampled.discard()
+    if sampled is not None:
+        sampled.discard()
     # The cut comes before both gates, so the rules, the judge, and the trainer see
     # the same text, and a defect in the discarded excess cannot decide a label.
     rows, cuts = [], {"whole": 0, "sentence": 0, "word": 0}

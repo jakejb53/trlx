@@ -39,7 +39,7 @@ def _cmd_convert(args):
 # Seeded reorder.
 def _cmd_shuffle(args):
     data = read_rows(args.input, progress=args.progress)
-    write_rows(args.out, rows.shuffle(data, args.seed, progress=args.progress), [args.input],
+    write_rows(args.out, rows.shuffle(data, args.seed, args.key, progress=args.progress), [args.input],
                force=args.force, no_staging=args.no_staging, progress=args.progress)
     return 0
 
@@ -571,9 +571,13 @@ def build_parser():
             "Reorder rows randomly with a fixed seed, so the order is reproducible.\n\n"
             "Shuffle before split when a file is ordered by source or topic, so both sides get\n"
             "the same mix, and after mix so training does not see one source then the next.\n"
-            "Columns are unchanged.",
-            "  dataset shuffle data.jsonl --seed 42 --out shuffled.jsonl")
+            "--key shuffles groups of rows with equal values in a column: a group's rows stay\n"
+            "adjacent and in input order. Columns are unchanged.",
+            "  dataset shuffle data.jsonl --seed 42 --out shuffled.jsonl\n"
+            "  dataset shuffle data.jsonl --seed 42 --key prompt --out shuffled.jsonl")
     p.add_argument("--seed", type=int, required=True, help="integer random seed; same input and seed reproduce order")
+    p.add_argument("--key", metavar="COLUMN",
+                   help="exact-match scalar column; rows with equal values stay adjacent, in input order")
 
     p = add("split", "divide rows into two files, e.g. training and evaluation", _cmd_split,
             "Divide one dataset into two files: a first part and the remainder, for example\n"

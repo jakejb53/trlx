@@ -663,11 +663,17 @@ def _add_generation_options(parser):
         "Give --prompt-file instead of a dataset: trlx samples completions, labels them with the rule gate and, "
         "with --judge, the judge, splits them by prompt, then shows the review. Requires --eval-fraction and "
         "every --sample option except --sample-model, --sample-temperature, and --sample-top-p. --judge requires "
-        "every --judge option except --judge-model.")
+        "every --judge option except --judge-model. --samples-file in place of --prompt-file labels saved "
+        "completions without sampling; it requires --sample-min-tokens and takes no other sampling option.")
     for flag, key, hint, description in (
         ("--prompt-file", "sampling.prompts", str,
          "Dataset with a string prompt column; each prompt is sent raw, without a chat template. "
          "Conflicts with every dataset source option."),
+        ("--samples-file", "sampling.samples", str,
+         "Dataset of saved completions with the columns of kto-samples.jsonl (prompt, completion, finish_reason), "
+         "for example that file or its partial file from an earlier run. They are cut, labelled, and split as "
+         "sampled completions are, and no sampling request is sent. Requires --sample-min-tokens; conflicts with "
+         "--prompt-file and every other --sample option."),
         ("--sample-endpoint", "sampling.endpoint", str,
          "OpenAI-compatible API base serving the model being trained, e.g. http://host:8000/v1; /completions is appended."),
         ("--sample-model", "sampling.model", str,

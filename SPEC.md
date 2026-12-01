@@ -461,6 +461,7 @@ the snapshot.
 | Config | CLI |
 |---|---|
 | `[sampling] prompts` | `--prompt-file` |
+| `[sampling] samples` (optional; replaces the sampling request keys) | `--samples-file` |
 | `[sampling] endpoint` | `--sample-endpoint` |
 | `[sampling] model` (optional) | `--sample-model` |
 | `[sampling] n` | `--n-samples-per-prompt` |
@@ -481,6 +482,15 @@ then assessment and review (§2.1), then training. `check` validates without gen
   requests of one completion each (§2.10). A completion is accepted when it is blank or its
   estimated token count (§3 `cpt`) reaches `min_tokens`; any other is a rejected reply.
   `max_tokens` must exceed `min_tokens`. Optional settings are sent only when set.
+- Saved samples: with `[sampling] samples`, no sampling request is sent. The named dataset
+  supplies the rows: string `prompt` and `completion`, and `finish_reason` (string or null);
+  other columns are not read. `kto-samples.jsonl` and its partial file have this form. The rows
+  become the run's `kto-samples.jsonl`, and every later stage is unchanged. `min_tokens` is
+  required and `judge` applies; `prompts`, `endpoint`, `model`, `n`, `max_tokens`, `concurrency`,
+  `timeout`, `retries`, `temperature`, and `top_p` are not used: a configured value is omitted
+  from the snapshot when `--samples-file` is given, an explicit CLI option for one is a conflict
+  error, and one beside a configured `samples` key is an error. A non-blank completion below
+  `min_tokens`, or a file without rows, is fatal. Prompts are numbered by first occurrence.
 - Cut: each accepted non-blank completion is cut before the rule gate to at most
   `min_tokens`. The cut is the last sentence end within the final 20% that is outside a
   double quotation closing later in its paragraph, else the last sentence end within the
@@ -527,7 +537,7 @@ While the sampling stage runs, each accepted completion is appended, unstaged an
 stage runs, each row is appended in the same way to `kto-labelled.jsonl.partial.jsonl`, in the
 form of a `kto-labelled.jsonl` row, when its label is decided. Rows are in completion order. A
 partial file is removed after its stage's file is published and remains after a stopped,
-cancelled, or failed stage. No command continues a run from a partial file.
+cancelled, or failed stage. `[sampling] samples` accepts the samples partial file.
 
 `kto-labelled.txt` renders the labelled rows for reading: prompt beside completion at 160
 columns with rule-reported ranges between `⟦ ⟧` (§2.4), then label, finish reason, fired rules,
@@ -557,7 +567,7 @@ Authoring saves append unique examples with mandatory staging, without requiring
 | Subcommand | Does |
 |---|---|
 | `convert` | Between file formats, and between TRL dataset formats (prompt/completion and messages). |
-| `shuffle` | Reorder rows with a seed. |
+| `shuffle` | Reorder rows with a seed. Optional exact-match key column: groups of equal keys are reordered, and a group's rows stay adjacent in input order. |
 | `split` | First N rows or a fraction to one output, remainder to another. Optional exact-match key column so equal keys land on one side. |
 | `mix` | Concatenate several inputs with per-source fractions. |
 | `fields` | Add constant or derived field, remove, rename, swap. |

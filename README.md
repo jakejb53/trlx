@@ -350,6 +350,9 @@ dataset fields --help
   and may exceed the requested count. It preserves input order.
 - `mix` fractions select a share of each input, not a share of the output.
   Sources are concatenated; shuffle afterward to interleave.
+- `shuffle --key COLUMN` reorders groups of rows with equal values in that column and keeps
+  each group's rows adjacent, in input order: after `mix A B`, the `A` row of a key comes
+  directly before its `B` row.
 - `fields` and `filter` expressions use column names or `row["column-name"]`;
   `len`, `str`, `int`, and `float` are available. Field operations run in the order
   add, remove, rename, swap. Flags may repeat; all filter conditions must pass.
@@ -1247,8 +1250,20 @@ Load the judge model, then press Enter to judge or q to quit:
 Unload the sampled model, load the judge, and press Enter. trlx does not check which
 model the endpoint serves. Without `--judge-model` the request names no model, so a
 server that still holds the sampled model answers as the judge. `q` stops the run
-and keeps `kto-samples.jsonl`, but no command judges saved samples, so a new run samples
-again. The pause is skipped when no completion remains to judge.
+and keeps `kto-samples.jsonl`. The pause is skipped when no completion remains to judge.
+
+Saved samples can be labelled again without sampling. Give `--samples-file` in place of
+`--prompt-file` and the other `--sample-*` options, and keep `--sample-min-tokens`:
+
+```bash
+trlx kto --samples-file RUN_DIR/kto-samples.jsonl --sample-min-tokens 512 --no-judge \
+  --reward ./rewards.py:tags --eval-fraction 0.1 --model MODEL
+```
+
+The run cuts, labels, and splits those completions as it does sampled ones, in a new run
+directory, with the judge on or off and with any judge prompt. The file is a
+`kto-samples.jsonl` or a `kto-samples.jsonl.partial.jsonl` from a stopped run. A non-blank
+completion shorter than `--sample-min-tokens` stops the run.
 
 A blank completion is undesirable. The labelled rows are then split by prompt, so every
 completion of a prompt is on one side, and shuffled.
@@ -1275,7 +1290,7 @@ each completion to `kto-samples.jsonl.partial.jsonl`, and labelling appends each
 row to `kto-labelled.jsonl.partial.jsonl`, in the same form as the final files but in
 completion order. A partial file is removed when its stage's file is written. After a
 stopped or failed stage it remains: the labelled one is a usable labelled dataset for
-`dataset filter`; no command continues a run from either.
+`dataset filter`, and `--samples-file` labels the samples one in a new run.
 
 A `kto` run leaves out any dataset row whose `label` is null and reports the count at
 startup, so a dataset built from rows with mixed verdicts still trains.
