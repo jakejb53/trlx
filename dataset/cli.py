@@ -12,7 +12,7 @@ import json
 import os
 import sys
 
-from dataset import chat, context_builder, continuations, convert, cpt, env, eval_build, fields, heal, judge, pairs, rows, stats
+from dataset import chat, context_builder, continuations, convert, cpt, cut, env, eval_build, fields, heal, judge, pairs, rows, stats
 from dataset.cli_parser import ArgumentParser
 from dataset.endpoint import Endpoint
 from dataset.failures import capture, render
@@ -128,6 +128,18 @@ def _cmd_continuations(args):
     write_rows(args.out, data, [args.input], force=args.force, no_staging=args.no_staging, progress=args.progress)
     if unused:
         print(f"the final {unused} characters of {args.input} made no row", file=sys.stderr)
+    print(f"{len(data)} rows")
+    return 0
+
+
+# Cuts one text column by the rule trlx kto applies to sampled completions. The
+# counts go to stderr so stdout stays a clean summary.
+def _cmd_cut(args):
+    data = read_rows(args.input, progress=args.progress)
+    data, kinds = cut.cut_rows(data, args.column, args.max_tokens, progress=args.progress)
+    write_rows(args.out, data, [args.input], force=args.force, no_staging=args.no_staging, progress=args.progress)
+    print(f"unchanged {kinds['whole']}, cut at a sentence end {kinds['sentence']}, "
+          f"cut at a word boundary {kinds['word']}", file=sys.stderr)
     print(f"{len(data)} rows")
     return 0
 
@@ -699,6 +711,19 @@ def build_parser():
                    help=f"positive integer prompt limit; {cpt.ESTIMATE_LABEL}")
     p.add_argument("--completion-tokens", type=int, required=True, metavar="TOKENS",
                    help=f"positive integer completion limit; {cpt.ESTIMATE_LABEL}")
+
+    p = add("cut", "cut a text column to a token limit at a sentence end", _cmd_cut,
+            "Cut the text in one column of every row to at most --max-tokens, by the rule trlx kto\n"
+            "applies to sampled completions.\n\n"
+            "The cut is the last sentence end in the final 20% before the limit that is outside an\n"
+            "open quotation, else the last sentence end there, else the last word boundary. Text\n"
+            "within the limit is unchanged. Every row and every other column is kept.",
+            "  dataset cut samples.jsonl --max-tokens 512 --out cut.jsonl\n"
+            "  dataset cut data.jsonl --column text --max-tokens 512 --out cut.jsonl")
+    p.add_argument("--column", default="completion", metavar="COLUMN",
+                   help="text column to cut; default: completion")
+    p.add_argument("--max-tokens", type=int, required=True, metavar="TOKENS",
+                   help=f"positive integer limit of the cut text; {cpt.ESTIMATE_LABEL}")
 
     p = add("pairs", "build dpo/reward preference pairs, or prompt/completion rows", _cmd_pairs,
             "Build preference pairs for dpo and reward, or prompt/completion rows, from messages\n"

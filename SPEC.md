@@ -575,6 +575,7 @@ Authoring saves append unique examples with mandatory staging, without requiring
 | `sample` | Take N rows, random with seed or head. |
 | `cpt` | Text file to a `text` field dataset. Paragraph-aware chunks up to a token limit, estimated from characters or counted exactly with `--tokenizer MODEL`. |
 | `continuations` | Text file to consecutive `prompt`/`completion` rows, where the completion is the source text that follows the prompt. |
+| `cut` | Cut one text column of every row to a token limit at a sentence end. |
 | `pairs` | Two `messages` datasets into `prompt`/`chosen`/`rejected`, aligned by user-turn content with system messages excluded. Unmatched rows reported and dropped; `--strict` makes them fatal. One `messages` dataset into `prompt`/`completion` for distillation. |
 | `heal` | Deterministic JSON and JSONL repairs: truncated last line, trailing commas, unclosed final brace or bracket, single quotes, unquoted keys, Python literals, concatenated objects. Ambiguous errors are reported with line and column and left alone. Every repair is listed. |
 | `chat` | Text file to `messages` via endpoint. Pass 1: chunk plus instruction yields N questions. Pass 2: each question plus its chunk yields the answer. Each pass has its own endpoint, model, and prompt-file flags. Unparseable replies reported and skipped. Rows carry the answer's reasoning in a `reasoning` column, from the endpoint's reasoning field, `""` when it returns none. The endpoint must return reasoning in that field; a reply with reasoning inline in the content is fatal unless `--strip-reasoning-tags` removes it. |
@@ -651,6 +652,12 @@ the first non-blank character after the completion; no text is in two rows. The 
 source makes no row when the rest fits in a prompt or the completion would be below 80% of its
 limit; the count of unused characters is reported. A source too short for one row is an error.
 Rows do not cross input files; boundaries between texts inside one file are not detected.
+
+`dataset cut INPUT --out OUTPUT --max-tokens N [--column COLUMN]` applies the §2.12 cut to the
+text in `COLUMN` (default `completion`) of every row. Text within the limit, blank text
+included, is unchanged. Row count, row order, and every other column are kept. A row without
+the column, or with a value that is not a string, is an error naming the row. stderr reports
+the rows unchanged, cut at a sentence end, and cut at a word boundary.
 
 `chat`, `eval-build`, and `judge` share explicit runtime-default exceptions: concurrency 4,
 timeout 120 seconds, retries 2. Optional CLI overrides require positive integer concurrency,

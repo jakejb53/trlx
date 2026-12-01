@@ -1,13 +1,16 @@
 """The completion cut (SPEC 2.12): one text cut to a token limit at a sentence end.
 
-Defined once for `trlx kto`, which cuts every sampled completion, and for
-`dataset continuations`, which cuts the human text after a prompt. Rows from
-both must end by the same rule, or the way a row ends would mark its source.
+Defined once for `trlx kto`, which cuts every sampled completion, for
+`dataset continuations`, which cuts the human text after a prompt, and for
+`dataset cut`, which cuts a column of saved rows. Rows from all three must end
+by the same rule, or the way a row ends would mark its source.
 """
 
 import re
 
 from dataset.cpt import CHARS_PER_TOKEN
+from dataset.io import DatasetError
+from dataset.progress import stage
 
 
 # The cut (SPEC 2.12). A sentence end is taken only within this share of the
@@ -111,3 +114,24 @@ def cut_completion(text, min_tokens):
         spaces = [offset for offset in range(floor, limit) if text[offset].isspace()]
         cut = spaces[-1] if spaces else limit
     return text[:cut].rstrip(), "word"
+
+
+# `dataset cut`: copies of `rows` with the text in `column` cut to at most
+# `max_tokens`, and the count of rows per cut kind. Text within the limit,
+# blank text included, is kept as it is, so no row is dropped or lengthened.
+def cut_rows(rows, column, max_tokens, *, progress=None):
+    if max_tokens < 1:
+        raise DatasetError(f"--max-tokens must be at least 1, got {max_tokens}")
+    out, kinds = [], {"whole": 0, "sentence": 0, "word": 0}
+    with stage(progress, f"cutting {column}", total=len(rows), unit="rows") as activity:
+        for i, row in enumerate(rows):
+            if column not in row:
+                raise DatasetError(f"--column {column}: row {i} has no column '{column}'")
+            if not isinstance(row[column], str):
+                raise DatasetError(f"--column {column}: row {i} value is {type(row[column]).__name__}; "
+                                   "the column must hold text")
+            text, kind = cut_completion(row[column], max_tokens)
+            kinds[kind] += 1
+            out.append({**row, column: text})
+            activity.advance()
+    return out, kinds

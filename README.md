@@ -333,6 +333,7 @@ dataset filter data.jsonl --max-length text=4000 --out short.jsonl
 dataset cpt source.txt --max-tokens 1024 --out chunks.jsonl
 dataset cpt source.txt --max-tokens 4096 --tokenizer MODEL --out chunks.jsonl
 dataset continuations source.txt --prompt-tokens 256 --completion-tokens 512 --out human.jsonl
+dataset cut samples.jsonl --max-tokens 512 --out cut.jsonl
 dataset pairs chosen.jsonl rejected.jsonl --strict --out pairs.jsonl
 dataset pairs messages.jsonl --out prompts.jsonl
 
@@ -365,6 +366,10 @@ dataset fields --help
   the text that follows the prompt, cut by the rule `trlx kto` applies to sampled completions,
   so human and sampled completions have the same length window and ending. No text is in two
   rows. Add `label` and `ended` with `fields --add`; remove `completion` for a prompt file.
+- `cut` shortens the text in `--column` (default `completion`) to at most `--max-tokens` at
+  a sentence end, by the rule `trlx kto` applies to sampled completions. Shorter text is
+  unchanged and no row is dropped. It adds no column; for KTO data, `trlx kto --samples-file`
+  cuts and also sets `ended`.
 - `pairs` requires `messages` ending in an assistant turn. Two inputs align by
   user-turn content; unmatched rows are omitted unless `--strict` makes them fatal.
 - `heal` reports every repair, may drop a truncated final JSONL row, and writes

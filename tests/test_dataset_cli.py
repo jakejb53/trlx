@@ -265,6 +265,7 @@ class DatasetOutputs(unittest.TestCase):
             "filter": ([self.source, "--where", "len(text)>0"], "filtering rows"),
             "sample": ([self.source, "--n", "1", "--head"], "sampling rows"),
             "cpt": ([text, "--max-tokens", "32"], "chunking source"),
+            "cut": ([self.source, "--column", "text", "--max-tokens", "2"], "cutting text"),
             "continuations": ([long_text, "--prompt-tokens", "8", "--completion-tokens", "16"], "cutting rows"),
             "pairs": ([messages, messages], "aligning preference pairs"),
             "heal": ([broken], "repairing JSONL lines"),
