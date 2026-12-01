@@ -334,6 +334,7 @@ dataset cpt source.txt --max-tokens 1024 --out chunks.jsonl
 dataset cpt source.txt --max-tokens 4096 --tokenizer MODEL --out chunks.jsonl
 dataset continuations source.txt --prompt-tokens 256 --completion-tokens 512 --out human.jsonl
 dataset cut samples.jsonl --max-tokens 512 --out cut.jsonl
+dataset clean samples.jsonl --rule quote-char --rule whitespace --out cleaned.jsonl
 dataset pairs chosen.jsonl rejected.jsonl --strict --out pairs.jsonl
 dataset pairs messages.jsonl --out prompts.jsonl
 
@@ -374,6 +375,11 @@ dataset fields --help
   user-turn content; unmatched rows are omitted unless `--strict` makes them fatal.
 - `heal` reports every repair, may drop a truncated final JSONL row, and writes
   output even when errors remain; remaining errors produce a nonzero exit.
+- `clean` applies named cleanup repairs of `scripts/clean_text.py` to one column, for example
+  `--rule quote-char --rule whitespace`; it drops no row and no line. `filter --exclude FILE
+  --key COLUMN` removes the rows whose key occurs in another file.
+  `scripts/select_cleanup_rows.py` picks rows that each have a defect of exactly one of those
+  rules, a set number per rule, for a dataset of before/after pairs.
 - `scripts/clean_text.py` cleans a plain text corpus before `dataset cpt`: it repairs or
   removes prose defects and has a `--dry-run` that shows every change. See [CPT.md](CPT.md).
 

@@ -34,6 +34,8 @@ import unicodedata
 
 try:
     from dataset import prose
+    # The repairs that work on one text are defined once, with `dataset clean`.
+    from dataset.clean import PROSE_REPAIRS, collapse_blank_lines, collapse_spaces
 except ImportError:
     print("clean_text: cannot import dataset.prose; install this project (pip install .) "
           "or run from the repository root with PYTHONPATH=.", file=sys.stderr)
@@ -45,17 +47,6 @@ RULES = ("mojibake", "mojibake-unrepaired", "symbol", "leading-space",
          "quote-space", "quote-char",
          "whitespace", "nonword-line", "short-line",
          "malformed-word-line", "figure-line", "caps-run-line", "blank-lines")
-
-# Repairs taken from the shared prose checks, in the order they are applied.
-# Footnote numbers go first: removing one after a comma ("about),10 the") also
-# restores the space the comma rule would otherwise have to insert. The quote
-# repairs go last and in this order: the space repair reads the direction of a
-# curly quote from its glyph, which the character repair then replaces.
-_PROSE_REPAIRS = (("footnote-number", prose.FOOTNOTE_NUMBERS), ("ellipsis", prose.ELLIPSIS_CHARACTER),
-                  ("ellipsis", prose.SPACED_DOTS), ("ellipsis", prose.ELLIPSIS_SPACE),
-                  ("bullet", prose.BULLETS), ("url", prose.URLS),
-                  ("tag", prose.TAGS), ("comma-space", prose.COMMA_SPACE),
-                  ("quote-space", prose.SPACED_QUOTES), ("quote-char", prose.QUOTE_VARIANTS))
 
 # Shared prose checks that have no mechanical repair. A line still holding one
 # of these defects after the repairs is dropped whole.
@@ -115,10 +106,6 @@ _FRAGMENT = re.compile(_char_class(0xC2, 0xF4) + _char_class(0x80, 0xBF) + "+")
 _NOT_PLAIN = re.compile(r"[^\x20-\x7e\t]")
 # Innermost round or square bracket group with its surrounding spaces.
 _BRACKET = re.compile(r"(?P<pre>[ \t]*)(?P<group>\([^()]*\)|\[[^\[\]]*\])(?P<post>[ \t]*)")
-# A run of ordinary spaces, tabs, and every Unicode space variant (category
-# Zs): non-breaking, thin, em, ideographic, and the rest. They look alike but
-# are distinct characters to a tokenizer.
-_SPACES = re.compile("[ \t   -   　]+")
 _DIGIT = re.compile(r"\d")
 _WORD = re.compile(r"[^\W\d_]{2,}")
 
@@ -265,7 +252,7 @@ def _unrepairable(line, records):
 # Apply each shared prose repair, one record per replacement. Ranges are
 # replaced right to left so earlier offsets stay valid; records keep reading order.
 def _repair_prose(line, records):
-    for rule, check in _PROSE_REPAIRS:
+    for rule, _, check in PROSE_REPAIRS:
         changes = []
         # Context is taken from the line as this rule found it, so one record
         # never shows another's replacement already applied.
@@ -279,27 +266,6 @@ def _repair_prose(line, records):
             line = line[:start] + replacement + line[end:]
         records.extend(reversed(changes))
     return line
-
-
-# Turn each run of spaces, tabs, and space variants into one ordinary space,
-# and into nothing at either edge of the line. A lone ordinary space between
-# words is already correct and is not counted. One record per changed line
-# keeps the dry run readable for text typed with two spaces after each stop.
-def _collapse_spaces(line, records):
-    runs = 0
-
-    def replace(match):
-        nonlocal runs
-        edge = match.start() == 0 or match.end() == len(match.string)
-        result = "" if edge else " "
-        if match.group(0) != result:
-            runs += 1
-        return result
-
-    cleaned = _SPACES.sub(replace, line)
-    if runs:
-        records.append(("whitespace", f"{runs} run{'' if runs == 1 else 's'}", ""))
-    return cleaned
 
 
 # Apply the per-line rules. Returns the cleaned line, or None when the line is
@@ -319,7 +285,7 @@ def _clean_line(line, minimum, records):
         return None
     # Spaces are normalised after every deletion that can leave a gap and
     # before the length test, so that test measures the final line.
-    line = _collapse_spaces(_repair_prose(debracketed, records), records)
+    line = collapse_spaces(_repair_prose(debracketed, records), records)
     if _nonword(line):
         records.append(("nonword-line", line, ""))
         return None
@@ -329,31 +295,6 @@ def _clean_line(line, minimum, records):
     if _unrepairable(line, records):
         return None
     return line
-
-
-# Collapse runs of blank lines so no three newlines are consecutive. A run
-# between two text lines keeps one blank line; a run touching either end of
-# the file has one fewer newline per blank line, so it keeps two.
-def _collapse_blank_lines(lines, records):
-    out = []
-    i = 0
-    while i < len(lines):
-        if lines[i][1]:
-            out.append(lines[i])
-            i += 1
-            continue
-        j = i
-        while j < len(lines) and not lines[j][1]:
-            j += 1
-        bounded = i > 0 and j < len(lines)
-        allowed = 1 if bounded else 2
-        if j - i > allowed:
-            extra = 1 if bounded else 0
-            records.append((lines[i + allowed][0], "blank-lines",
-                            "\\n" * (j - i + extra), "\\n" * (allowed + extra)))
-        out.extend(lines[i:min(j, i + allowed)])
-        i = j
-    return out
 
 
 # Clean a whole text. Returns the cleaned text and every change as
@@ -367,7 +308,7 @@ def clean(text, minimum):
         records.extend((number, *change) for change in changes)
         if cleaned is not None:
             kept.append((number, cleaned))
-    kept = _collapse_blank_lines(kept, records)
+    kept = collapse_blank_lines(kept, records)
     return "\n".join(line for _, line in kept), records
 
 

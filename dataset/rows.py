@@ -112,15 +112,37 @@ def mix(sources, seed, *, progress=None):
         return out
 
 
+# The set of `key` values in `rows`, for filter's --exclude. `source` names the
+# file in errors.
+def key_values(rows, key, source):
+    try:
+        return {row[key] for row in rows}
+    except KeyError:
+        raise DatasetError(f"--exclude {source}: a row has no column '{key}' (--key)")
+    except TypeError:
+        raise DatasetError(f"--exclude {source}: column '{key}' (--key) must hold scalars")
+
+
 # Keeps rows for which every --where expression is truthy and every
 # --max-length column is within its limit. Length is characters for strings
 # and items for lists; other types are an error naming the row.
-def filter_rows(rows, wheres=(), max_lengths=(), *, progress=None):
+# With `exclude`, a row is also dropped when its `key` value occurs in that set
+# (key_values' result for the --exclude file).
+def filter_rows(rows, wheres=(), max_lengths=(), *, key=None, exclude=None, progress=None):
     with stage(progress, "filtering rows", total=len(rows), unit="rows") as activity:
         compiled = [(expr, compile_expression(expr)) for expr in wheres]
         out = []
         for i, row in enumerate(rows):
             keep = True
+            if exclude is not None:
+                if key not in row:
+                    raise DatasetError(f"--key {key}: row {i} has no column '{key}'")
+                try:
+                    keep = row[key] not in exclude
+                except TypeError:
+                    raise DatasetError(
+                        f"--key {key}: row {i} value is {type(row[key]).__name__}; the key column must hold scalars"
+                    )
             for column, limit in max_lengths:
                 if column not in row:
                     raise DatasetError(f"--max-length {column}={limit}: row {i} has no column '{column}'")
@@ -133,7 +155,7 @@ def filter_rows(rows, wheres=(), max_lengths=(), *, progress=None):
                 if len(value) > limit:
                     keep = False
                     break
-            if keep:
+            if keep and compiled:
                 for expr, code in compiled:
                     if not evaluate(code, expr, row, i):
                         keep = False

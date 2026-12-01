@@ -571,7 +571,8 @@ Authoring saves append unique examples with mandatory staging, without requiring
 | `split` | First N rows or a fraction to one output, remainder to another. Optional exact-match key column so equal keys land on one side. |
 | `mix` | Concatenate several inputs with per-source fractions. |
 | `fields` | Add constant or derived field, remove, rename, swap. |
-| `filter` | Keep rows by length limit on a column or a simple predicate. |
+| `filter` | Keep rows by length limit on a column or a simple predicate. `--exclude FILE --key COLUMN` also drops every row whose key value occurs in `FILE`; the two options go together. |
+| `clean` | Apply named corpus cleanup repairs to one text column of every row. |
 | `sample` | Take N rows, random with seed or head. |
 | `cpt` | Text file to a `text` field dataset. Paragraph-aware chunks up to a token limit, estimated from characters or counted exactly with `--tokenizer MODEL`. |
 | `continuations` | Text file to consecutive `prompt`/`completion` rows, where the completion is the source text that follows the prompt. |
@@ -678,6 +679,22 @@ bare-number lines, web addresses, figure references, and runs of capitalised wor
 line by line and drops each line whose remaining defect has none. `--dry-run` writes nothing and
 prints every change with its line number, rule, and before and after text. Per-rule counts go to
 stderr. An existing output requires `--force`.
+
+`dataset/clean.py` holds the repairs that change characters inside one text and drop nothing;
+the script imports them. `dataset clean INPUT --out OUTPUT --rule NAME [--rule NAME ...]
+[--column COLUMN]` applies the named ones to `COLUMN` (default `completion`) of every row, in
+the script's order: `footnote-number`, `ellipsis`, `bullet`, `url`, `tag`, `comma-space`,
+`quote-space`, `quote-char`, `whitespace`, `blank-lines`. At least one rule is required. Rows,
+their order, and other columns are kept. Whitespace at the start and end of the text and at
+the start of a line is kept; a line of whitespace only counts as trailing spaces. stderr
+reports rows changed and changes per rule.
+
+`scripts/select_cleanup_rows.py INPUT --out OUTPUT --rule NAME [...] --per-rule N --max-changes M`
+selects rows of a JSONL file for a dataset of before/after pairs. A row is eligible for a rule
+when that rule alone changes its text and makes at most M changes. Each rule gets N rows, or
+all its eligible rows when there are fewer, divided over the items of the rule with the rarest
+item first, and taken evenly spaced through the input. Selected rows are written unchanged in
+input order; selected and eligible counts per rule and item go to stderr.
 
 `rewards.py` exposes one reward function per defect group. Each scores a completion from 0 (clean)
 to −1 (three or more hits) and reports its ranges for the display (§2.4).

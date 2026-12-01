@@ -12,7 +12,7 @@ import json
 import os
 import sys
 
-from dataset import chat, context_builder, continuations, convert, cpt, cut, env, eval_build, fields, heal, judge, pairs, rows, stats
+from dataset import chat, clean, context_builder, continuations, convert, cpt, cut, env, eval_build, fields, heal, judge, pairs, rows, stats
 from dataset.cli_parser import ArgumentParser
 from dataset.endpoint import Endpoint
 from dataset.failures import capture, render
@@ -95,8 +95,14 @@ def _cmd_filter(args):
         except ValueError:
             raise DatasetError(f"--max-length expects COLUMN=INT, got '{arg}'; "
                                "use e.g. --max-length text=8000 (characters) or --max-length messages=10 (items)")
+    if (args.exclude is None) != (args.key is None):
+        raise DatasetError("--exclude and --key go together: --exclude names the file whose rows are removed, "
+                           "and --key the column that identifies a row in both files")
     data = read_rows(args.input, progress=args.progress)
-    kept = rows.filter_rows(data, args.where, max_lengths, progress=args.progress)
+    exclude = None
+    if args.exclude is not None:
+        exclude = rows.key_values(read_rows(args.exclude, progress=args.progress), args.key, args.exclude)
+    kept = rows.filter_rows(data, args.where, max_lengths, key=args.key, exclude=exclude, progress=args.progress)
     write_rows(args.out, kept, [args.input], force=args.force, no_staging=args.no_staging, progress=args.progress)
     print(f"kept {len(kept)} of {len(data)} rows")
     return 0
@@ -128,6 +134,18 @@ def _cmd_continuations(args):
     write_rows(args.out, data, [args.input], force=args.force, no_staging=args.no_staging, progress=args.progress)
     if unused:
         print(f"the final {unused} characters of {args.input} made no row", file=sys.stderr)
+    print(f"{len(data)} rows")
+    return 0
+
+
+# Applies the named cleanup repairs to one text column. The counts go to stderr
+# so stdout stays a clean summary.
+def _cmd_clean(args):
+    data = read_rows(args.input, progress=args.progress)
+    data, totals = clean.clean_rows(data, args.column, args.rule, progress=args.progress)
+    write_rows(args.out, data, [args.input], force=args.force, no_staging=args.no_staging, progress=args.progress)
+    for rule, (changed, changes) in totals.items():
+        print(f"{rule}: {changed} rows, {changes} changes", file=sys.stderr)
     print(f"{len(data)} rows")
     return 0
 
@@ -658,13 +676,19 @@ def build_parser():
             "Use it to drop rows that would be cut at max_length, keep one label, or remove\n"
             "rows with empty fields. With no conditions, all rows are retained. Length limits\n"
             "count characters for strings and items for lists, not tokens; dataset stats\n"
-            "shows the token distribution to pick a limit from.\n\n" + expressions,
+            "shows the token distribution to pick a limit from. --exclude FILE --key COLUMN also\n"
+            "drops every row whose COLUMN value occurs in FILE.\n\n" + expressions,
             "  dataset filter data.jsonl --max-length text=8000 --out short.jsonl\n"
-            "  dataset filter data.jsonl --where 'label == True' --out positive.jsonl")
+            "  dataset filter data.jsonl --where 'label == True' --out positive.jsonl\n"
+            "  dataset filter prompts.jsonl --exclude used.jsonl --key prompt --out unused.jsonl")
     p.add_argument("--where", action="append", default=[], metavar="EXPR",
                    help="keep rows where the Python expression is truthy; repeatable; default: none")
     p.add_argument("--max-length", action="append", default=[], metavar="COLUMN=N",
                    help="inclusive integer limit: string characters or list items; repeatable; default: none")
+    p.add_argument("--exclude", metavar="FILE",
+                   help="dataset whose rows are removed from the input, matched by --key; default: none")
+    p.add_argument("--key", metavar="COLUMN",
+                   help="exact-match scalar column present in both files; required with --exclude")
 
     p = add("sample", "take N rows: a seeded random sample or the first N", _cmd_sample,
             "Take N rows: a random sample with a seed, or the first N.\n\n"
@@ -711,6 +735,20 @@ def build_parser():
                    help=f"positive integer prompt limit; {cpt.ESTIMATE_LABEL}")
     p.add_argument("--completion-tokens", type=int, required=True, metavar="TOKENS",
                    help=f"positive integer completion limit; {cpt.ESTIMATE_LABEL}")
+
+    p = add("clean", "apply corpus cleanup repairs to a text column", _cmd_clean,
+            "Apply the named cleanup repairs to the text in one column of every row. They are the\n"
+            "repairs scripts/clean_text.py makes on a corpus file, so a cleaned text and a cleaned\n"
+            "corpus have the same form.\n\n"
+            "Rules: " + ", ".join(clean.RULES) + ".\n"
+            "They run in that order whatever the order of the flags. No row is dropped. Whitespace\n"
+            "at the start and end of the text and at the start of a line is kept.",
+            "  dataset clean samples.jsonl --rule quote-char --rule whitespace --out cleaned.jsonl\n"
+            "  dataset clean data.jsonl --column text --rule ellipsis --out cleaned.jsonl")
+    p.add_argument("--rule", action="append", default=[], metavar="NAME", choices=clean.RULES,
+                   help="cleanup repair to apply; repeatable; at least one")
+    p.add_argument("--column", default="completion", metavar="COLUMN",
+                   help="text column to clean; default: completion")
 
     p = add("cut", "cut a text column to a token limit at a sentence end", _cmd_cut,
             "Cut the text in one column of every row to at most --max-tokens, by the rule trlx kto\n"
