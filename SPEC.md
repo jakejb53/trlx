@@ -695,7 +695,8 @@ reports rows changed and changes per rule.
 
 `scripts/select_cleanup_rows.py INPUT --out OUTPUT --rule NAME [...] --per-rule N --max-changes M`
 selects rows of a JSONL file for a dataset of before/after pairs. A row is eligible for a rule
-when that rule alone changes its text and makes at most M changes. Each rule gets N rows, or
+when that rule alone changes its text and makes at most M changes, and it holds no item named
+with `--exclude-item NAME` (repeatable; an unknown name is an error). Each rule gets N rows, or
 all its eligible rows when there are fewer, divided over the items of the rule with the rarest
 item first, and taken evenly spaced through the input. Selected rows are written unchanged in
 input order; selected and eligible counts per rule and item go to stderr.

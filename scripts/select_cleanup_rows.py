@@ -8,6 +8,8 @@ as one number learns from the rule with the most changes in the row and stops
 learning from the row when that rule is learned; one rule per row and few
 changes per row keep every rule learning.
 
+A row that holds an item named with --exclude-item is eligible for no rule.
+
 For each rule, --per-rule rows are selected, or every eligible row when there
 are fewer. The rows are divided over the items of the rule (for `ellipsis`:
 the ellipsis character, spaced dots, a space before an ellipsis), the rarest
@@ -64,13 +66,16 @@ def _select_rule(eligible, per_rule):
 
 
 # The selected row indices per rule. `inventory` holds one counts mapping per row.
-def select(inventory, rules, per_rule, max_changes):
+# A row that holds an item named in `excluded` is eligible for no rule: its
+# pair would teach that item's cleaned form.
+def select(inventory, rules, per_rule, max_changes, excluded=()):
     selected = {}
     for rule in clean.RULES:
         if rule not in rules:
             continue
         eligible = {i: counts for i, counts in enumerate(inventory)
-                    if counts and {owner for owner, _ in counts} == {rule} and sum(counts.values()) <= max_changes}
+                    if counts and {owner for owner, _ in counts} == {rule} and sum(counts.values()) <= max_changes
+                    and not any(item in excluded for _, item in counts)}
         selected[rule] = (_select_rule(eligible, per_rule), eligible)
     return selected
 
@@ -112,6 +117,9 @@ def main():
                         help="rows to select for each rule; a rule with fewer eligible rows gives all of them")
     parser.add_argument("--max-changes", type=_positive, required=True, metavar="N",
                         help="a row is eligible only when its rule makes at most N changes in it")
+    parser.add_argument("--exclude-item", action="append", default=[], metavar="NAME",
+                        help="a row that holds this item is not eligible; repeatable; item names are those "
+                             "of the report, for example 'spaced dots'")
     parser.add_argument("--column", default="completion", metavar="COLUMN",
                         help="text column the rules are checked on; default: completion")
     parser.add_argument("--force", action="store_true", help="replace an existing OUTPUT")
@@ -138,7 +146,12 @@ def main():
             inventory.append(clean.clean_text(text, args.rule)[1] if text.strip() else {})
         except DatasetError as error:
             _fail(str(error))
-    selected = select(inventory, args.rule, args.per_rule, args.max_changes)
+    # An item name that occurs in no row is a typing error, not a filter that matched nothing.
+    known = {item for counts in inventory for _, item in counts}
+    for name in args.exclude_item:
+        if name not in known:
+            _fail(f"--exclude-item {name!r}: no row holds such an item; items found: {', '.join(sorted(known))}")
+    selected = select(inventory, args.rule, args.per_rule, args.max_changes, set(args.exclude_item))
     chosen = sorted(i for rows_of_rule, _ in selected.values() for i in rows_of_rule)
     if not chosen:
         _fail("no row is changed by exactly one of the rules within --max-changes")
