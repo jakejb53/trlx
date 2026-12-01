@@ -185,6 +185,8 @@ def show_lines(run_dir, *, progress=None):
         records = metrics.read(pathlib.Path(run_dir) / metrics.FILENAME)
         activity.note(f"read {len(records)} metric records")
     with stage(progress, "rendering saved metrics"):
+        # The same table as the live line display, so a saved run reads as it did while it ran.
+        range_table = ranges.line_table(method, range_table)
         stream = render_lines.Stream(range_table, print, ranges.headline_keys(method),
                                      width=shutil.get_terminal_size().columns)
         for record, row in zip(records, ranges.evaluate(records, range_table)):

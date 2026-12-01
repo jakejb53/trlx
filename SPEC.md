@@ -264,7 +264,10 @@ evaluation measurement, and `learning_rate`. The pair's evaluation value remains
 and is retained across subsequent training rows, resume, and `show`. The learning rate appears on training
 rows only, at six fixed decimals, without a change column; `(w)` leads a rate applied inside the scheduler's
 warmup, recorded as `"warmup": true` in `metrics.jsonl`. A scheduler Transformers did not build is reported
-once and its rates are unmarked. `mean_token_accuracy` is labelled `tok_acc`. Other metrics continue to follow `[ranges]`.
+once and its rates are unmarked. `mean_token_accuracy` is labelled `tok_acc`. `kto` line displays also always
+include `entropy` on training rows and `eval_entropy` on evaluation rows, each with its change column, placed
+before the `[ranges]` metrics; without a `[ranges]` entry they have no interval and are never marked.
+Other metrics continue to follow `[ranges]`.
 Streaming line tables add `Baseline Δ` after the `Change` of each of the pair: the signed three-decimal difference
 from its first finite logged value (normally step zero for evaluation, first training log for training).
 Baselines are reconstructed from retained history on resume and `show`. Missing/non-finite values have
@@ -413,7 +416,8 @@ evaluation starts at the step-zero baseline. Missing/non-finite values remain un
 observations remain explicit after recovery.
 Every report with an ordinary evaluation contains an evaluation history: one row per evaluation by step,
 with each evaluation metric of the recap and its `Baseline Δ` against step zero, unavailable without a
-finite step-zero value. Headers omit the `eval_` prefix. The table is at most 120 columns; further metrics
+finite step-zero value. `kto` reports always include evaluation and training entropy in the recap, so the
+history has an entropy column. Headers omit the `eval_` prefix. The table is at most 120 columns; further metrics
 continue in column groups that repeat the step column. No row limit applies.
 Every report contains training and evaluation ASCII charts of the headline pair (§2.4) spanning step zero
 through the current step, including retained resume history. The pair is fixed at 100 columns with 13 plot rows.

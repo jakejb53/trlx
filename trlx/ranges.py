@@ -58,6 +58,23 @@ def headline_keys(method):
     return tuple(key for key, _ in headline(method))
 
 
+# Metrics a method's line display shows without a [ranges] entry, besides its
+# headline pair. The kto margin shows the two classes moving apart; entropy is
+# the logged value that shows the model changing as a whole, so a kto run must
+# not depend on configuration to show it.
+_ALWAYS_SHOWN = {"kto": ("entropy", "eval_entropy")}
+
+
+# The [ranges] table the line display uses: the method's always-shown metrics
+# first, then the configured ones. An always-shown metric the operator did not
+# configure has no bounds, so it is never marked out of range; a configured one
+# keeps its bounds and its place.
+def line_table(method, range_table):
+    unbounded = (float("-inf"), float("inf"))
+    return {**{name: unbounded for name in _ALWAYS_SHOWN.get(method, ()) if name not in range_table},
+            **range_table}
+
+
 # One metric's display cell for one record. `value` is None when the record
 # does not carry the metric (an eval record has no `loss`, a train record no
 # `eval_loss`). `change` is the difference from the previous record that

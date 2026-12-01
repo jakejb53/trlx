@@ -466,7 +466,8 @@ def _run_job(args, cfg, run_dir, physical, strategy, startup, *, assessment_repo
                 elif args.tui:
                     failure = _supervise_tui(run_dir, job, on_display_error)
                 else:
-                    failure = _supervise_lines(run_dir, cfg.ranges, ranges.headline_keys(cfg.method.name),
+                    failure = _supervise_lines(run_dir, ranges.line_table(cfg.method.name, cfg.ranges),
+                                               ranges.headline_keys(cfg.method.name),
                                                log_path, job, on_display_error, printed=retained)
             if failure is not None:
                 label, code = failure

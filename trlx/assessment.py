@@ -235,7 +235,9 @@ def _metric_comparisons(method, records, ranges):
         "kto": [("eval_rewards/chosen", "Evaluation chosen reward", False),
                 ("eval_rewards/rejected", "Evaluation rejected reward", False),
                 ("rewards/chosen", "Training chosen reward", False),
-                ("rewards/rejected", "Training rejected reward", False), ("kl", "KL", False)],
+                ("rewards/rejected", "Training rejected reward", False), ("kl", "KL", False),
+                # Always reported, like the line display (ranges.line_table).
+                ("eval_entropy", "Evaluation entropy", False), ("entropy", "Training entropy", False)],
         "reward": [("eval_accuracy", "Evaluation accuracy", True),
                    ("accuracy", "Training accuracy", True)],
         # Reward itself is the headline pair for these methods.
