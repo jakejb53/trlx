@@ -53,6 +53,14 @@ def _cmd_show(args):
     return 0
 
 
+# Set leaves a request for the run's own workers and waits for their answer
+# (SPEC 2.13); it loads no model and touches no trainer state itself.
+def _cmd_set(args):
+    from trlx import live_settings
+
+    return live_settings.request(args.run, args.eval_steps, args.learning_rate, force=args.force)
+
+
 # Check resolves the same config/CLI inputs as training, but launches no workers.
 def _cmd_check(args):
     from trlx import train
@@ -289,6 +297,32 @@ def build_parser(method=None):
     p.add_argument("--force", action="store_true", help="accepted for consistency; show only reads files")
     p.set_defaults(func=_cmd_show)
 
+    p = sub.add_parser("set", help="change a setting of a running training job",
+                       formatter_class=HelpFormatter,
+                       description="Change the evaluation interval or the learning rate of a running training job, "
+                                   "without a pause.\n\n"
+                                   "Run it in a second terminal. It leaves a request in the run directory and waits. "
+                                   "The run takes the request at the end of a training step and applies it on every "
+                                   "rank at that step, or refuses it with the reason. The console of the run, "
+                                   "log.txt, and this command show the old and new values and the outcome. An "
+                                   "applied change is written to the run's config.toml, so a resume starts with it.\n\n"
+                                   "The trainer evaluates at step numbers that are multiples of eval_steps, and at "
+                                   "the final step; the notice names the next evaluation step. Checkpoints follow "
+                                   "the new interval unless the run set save_steps itself. A new learning rate "
+                                   "replaces the scheduler's base rate: a warmup or decay factor continues to apply "
+                                   "to it. Both options in one command take effect at the same step.\n\n"
+                                   "Exit status: 0 applied, 1 refused. Ctrl+C withdraws a request the run has not "
+                                   "taken yet.",
+                       epilog="Examples:\n  trlx set RUN_DIR --eval-steps 100\n"
+                              "  trlx set RUN_DIR --learning-rate 0.00002\n"
+                              "  trlx set RUN_DIR --eval-steps 50 --learning-rate 0.00002\n\n"
+                              "RUN_DIR is the generated directory printed at training startup.")
+    p.add_argument("run", help="run directory of the active training job")
+    p.add_argument("--eval-steps", type=int, metavar="N", help="new evaluation interval in steps; a positive integer")
+    p.add_argument("--learning-rate", type=float, metavar="X", help="new base learning rate; zero or above")
+    p.add_argument("--force", action="store_true", help="replace a pending request the run has not taken yet")
+    p.set_defaults(func=_cmd_set)
+
     p = sub.add_parser("check", help="validate a training setup without training", formatter_class=HelpFormatter,
                        usage="trlx check METHOD [--config FILE] --model MODEL --dataset DATA [options]",
                        description="Validate a training setup without training: the full preflight on one GPU.\n\n"
@@ -461,7 +495,7 @@ def main(argv=None):
     if "--help" in argv or "-h" in argv:
         parse_args(argv)
         return 0
-    commands = METHODS + ["init", "show", "check", "verify", "merge", "replay-build"]
+    commands = METHODS + ["init", "show", "set", "check", "verify", "merge", "replay-build"]
     command = argv[0] if argv and argv[0] in commands else "command"
     label = f"trlx {command}"
     # Identify internal worker output even during library imports. This only labels

@@ -48,6 +48,7 @@ from trlx import (
     feedback,
     kto_data,
     launch,
+    live_settings,
     metrics,
     model as model_mod,
     preflight,
@@ -418,6 +419,9 @@ def _run_job(args, cfg, run_dir, physical, strategy, startup, *, assessment_repo
             run_dirs.write_atomic(run_dir / show.ASSESSMENT_FILENAME,
                                   json.dumps(assessment_report, ensure_ascii=False, indent=1) + "\n",
                                   no_staging=getattr(args, "no_staging", False))
+        # The supervisor owns the snapshot: a setting changed in the running job
+        # (SPEC 2.13) is written to it when rank zero reports the change as applied.
+        collector.setting_change = lambda settings: live_settings.record(snapshot, settings)
         try:
             log_file.write((startup + "\n").encode("utf-8"))
             log_file.flush()
@@ -710,7 +714,13 @@ def _train_worker(args):
     # callback because the forward-pass check is a collective under FSDP.
     # Other ranks' reports are discarded.
     report = preflight.Report()
+    # The save interval follows a changed evaluation interval when it was derived
+    # from it (config.from_document) and not given by the operator.
+    save_follows_eval = ("save_steps" not in cfg.document and cfg.args.save_strategy == "steps"
+                         and cfg.args.eval_strategy == "steps")
     callbacks = [worker_control.callback_class()(args.worker_control), cancellation.callback_class()(),
+                 live_settings.callback_class()(run_dir, rank, progress.events if progress is not None else None,
+                                                save_follows_eval),
                  preflight.callback_class()(cfg, processor, train_set, report, run_dir, rank,
                                             no_staging=getattr(args, "no_staging", False), progress=progress)]
     if synthetic_callback is not None:

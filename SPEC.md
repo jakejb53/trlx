@@ -98,6 +98,7 @@ counts instead of changing Accelerate's batch protocol. Checkpoint failures iden
 | `trlx init [--out <path>] [--force]` | Writes `run.toml` by default, all method sections, and `prompts/` beside the config (§2.2). Existing named outputs require `--force`, which resets config and generated prompt files, including edits. Other files are preserved. No method, model, dataset, or calibration run is required. |
 | `trlx <method> [--config <path>] [--model <model>] [--dataset <data>] [options]` | Uses `run.toml` by default. Explicit CLI settings override this run only. Runs preflight, training, and verification. Model/data must come from config or CLI. |
 | `trlx show <run> [--tui]` | Renders a run's `metrics.jsonl` with the same renderers. |
+| `trlx set <run> [--eval-steps <n>] [--learning-rate <x>]` | Changes a setting of the active run without a pause (§2.13). |
 | `trlx check <method> [--config <path>] [options]` | Preflight only, with the same training-setting overrides. |
 | `trlx verify <checkpoint> --base <model>` | Artifact checks only. |
 | `trlx merge --base <model> --adapter <dir> --out <dir> [--save-dtype auto\|float32\|bfloat16]` | Merge with adapter-load check. The merge is computed in float32. `--save-dtype auto` (the default) saves the result in the base checkpoint's dtype; `float32` loads the base as float32 and saves the float32 result; `bfloat16` casts the result to bfloat16 whatever the base's dtype. |
@@ -226,6 +227,7 @@ by `-`; leading/trailing punctuation is removed. Exact inputs remain in the snap
   kto-samples.jsonl, kto-labelled.jsonl, kto-labelled.txt, kto-train.jsonl, kto-eval.jsonl  generated KTO data (§2.12)
   kto-samples.jsonl.partial.jsonl, kto-labelled.jsonl.partial.jsonl  rows of an unfinished generation stage (§2.12)
   resume-run.txt   command that trains on the generated KTO data again (§2.12)
+  set-request.json, set-request.taken.json, set-result.json  a pending setting change and its outcome (§2.13)
   verify.json
   checkpoint-N/    TRL checkpoint
 ```
@@ -560,6 +562,37 @@ Other options are repeated as given. It is saved as `resume-run.txt` in the run 
 before the review (§1.1 publication policy). The review names that file directly above its
 prompt, and a completed run names it again. A run that stops after its data files exist, by
 cancellation at the review, by an error, or by interruption, prints the command itself.
+
+### 2.13 Setting changes in a running job
+
+`trlx set RUN [--eval-steps N] [--learning-rate X]` changes settings of the run that is
+active in `RUN`, without a pause. At least one option is required; `N` is a positive
+integer, `X` a finite number, zero or above. Both options take effect at the same step.
+
+- Request: the command refuses a directory without `config.toml` and a run whose directory
+  lock (§2.3 ownership) no training process holds. It writes `set-request.json` and waits for
+  the outcome; a pending request requires `--force` to replace. Ctrl+C withdraws a request
+  the run has not taken. Exit status: 0 applied, 1 refused.
+- Take: rank zero takes the request at the end of a training step and broadcasts it, so
+  every rank holds it at the same step. Each rank checks it against its own trainer state
+  and applies or refuses it there. A request is applied whole or not at all. A request
+  found at the start of training is refused.
+- Evaluation interval: the trainer evaluates at step numbers that are multiples of
+  `eval_steps`, not below `eval_delay`, and at the final step. The new interval holds from
+  the step after the change. The save interval changes with it when the run derived it from
+  `eval_steps` (§2.2).
+- Learning rate: the new value replaces the scheduler's base rate for every parameter
+  group; the schedule's factor for the current step continues to apply.
+- Refusals: the run is at its final step; `eval_strategy` is not `steps`;
+  `load_best_model_at_end` with an explicit `save_steps` that is not a multiple of the new
+  interval; a scheduler that does not compute its rate as base rate times a factor; parameter
+  groups with different base rates.
+- Notices: the console of the run, `log.txt`, and the command show one line when the request
+  is received and one when it is applied or refused, with the old and new values, or the
+  reason and the values that stay. An applied interval change names the next evaluation step.
+- Record: the supervisor writes applied values to the run's `config.toml`; a failure to
+  write is reported with the notice and does not stop the run. On resume, the values of
+  `config.toml` replace those stored in the checkpoint, with a notice when they differ.
 
 ## 3. dataset
 

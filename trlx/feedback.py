@@ -144,6 +144,9 @@ class Collector:
         self.worker_failure = None
         self.failure_reports = {}
         self.last_operations = {}
+        # Called with the settings of each applied live change (SPEC 2.13); the
+        # supervisor sets it to record them in the snapshot.
+        self.setting_change = None
 
     # The log file's enclosing context outlives every child pipe reader.
     def __enter__(self):
@@ -277,6 +280,14 @@ class Collector:
                             os.write(process._trlx_control_fd, worker_control.SHUTDOWN)
                     except OSError as error:
                         self.error = TrlxError(f"cannot authorize distributed shutdown: {error}")
+            # The workers already use the new values. A snapshot that cannot be
+            # updated is reported with the notice and does not stop the run.
+            if event["kind"] == "setting_change" and self.setting_change is not None:
+                try:
+                    self.setting_change(event["settings"])
+                except Exception as error:
+                    event = dict(event, message=f"{event['message']}\nThe change is not recorded in the run's "
+                                                f"config.toml: {error}")
             try:
                 identity = (f"{event['level']} {event['logger']}: "
                             if "logger" in event and "level" in event else "")
@@ -509,14 +520,14 @@ class View:
         # and base/checkpoint generation are distinct occurrences, never duplicates.
         key = ("workers" if source.startswith("rank ") else source,
                event.get("parent"), event.get("sequence"), kind, label,
-               event.get("completed"), message if kind == "note" else None)
+               event.get("completed"), message if kind in ("note", "setting_change") else None)
         if key in self.shown:
             return
         if kind == "count":
             if now - self.counters.get(label, 0) < COUNT_SECONDS:
                 return
             self.counters[label] = now
-        if kind in ("start", "end", "count", "note"):
+        if kind in ("start", "end", "count", "note", "setting_change"):
             self.shown.add(key)
             self.write(message)
 

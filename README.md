@@ -594,6 +594,22 @@ record carries `"discarded": true` and its row is tagged `discarded`. The thresh
 not saved in the run config, so pass it again on resume. It cannot be combined with
 `deepspeed`.
 
+To change the evaluation interval or the learning rate of a run that is training, use
+`trlx set` in a second terminal. The run does not pause:
+
+```sh
+trlx set RUN_DIR --eval-steps 100
+trlx set RUN_DIR --eval-steps 50 --learning-rate 0.00002
+```
+
+The run takes the request at the end of a training step and applies it on every rank at
+that step, or refuses it with the reason. The console of the run, `log.txt`, and the
+command show the old and new values and the outcome. The trainer evaluates at step numbers
+that are multiples of the interval, so the notice names the next evaluation step.
+Checkpoints follow the new interval unless the run set `save_steps` itself. A new learning
+rate replaces the scheduler's base rate; a warmup or decay factor continues to apply to it.
+An applied change is written to the run's `config.toml`, and a resume starts with it.
+
 Both tools report current operations, measured counts when available, retries, and
 final outcome with elapsed time. Opaque operations have no inferred percentage.
 After ten seconds without feedback, ordinary command waiting notices show elapsed
