@@ -702,6 +702,23 @@ all its eligible rows when there are fewer, divided over the items of the rule w
 item first, and taken evenly spaced through the input. Selected rows are written unchanged in
 input order; selected and eligible counts per rule and item go to stderr.
 
+`scripts/rule_gate.py INPUT --out OUTPUT --column COLUMN [...] [--reward PATH.py:FUNCTION ...]
+[--reject REGEX]` is the rule gate of §2.12 for a saved JSONL file. Each named column is scored
+as the completion with an empty prompt. A row is dropped when a rule scores a column below zero
+or the pattern, matched without regard to case, is found in one. Kept rows are written unchanged
+in input order; the count per rule and column goes to stderr.
+
+`scripts/balance_forms.py REFERENCE --prompts FILE --samples FILE --out OUTPUT --key COLUMN
+--form NAME=REGEX [...] --ratio R --seed N` reduces a prompt file before sampling. For each form
+it counts the share of sample rows that match and sets the target for the reference rows to
+that share times R. A reference row with a form stays with the form's keep fraction, one with
+several forms with the product; the fractions are solved so that all targets are met, and a
+form already at or below its target keeps all its rows. The draw inside each combination of
+forms is seeded. A key is one unit with the forms of all its reference rows; a key without a
+reference row is left out. The output is the prompt file without the removed keys, in input
+order, with at most as many rows of a key as the key has reference rows; the shares before and
+after go to stderr.
+
 `rewards.py` exposes one reward function per defect group. Each scores a completion from 0 (clean)
 to −1 (three or more hits) and reports its ranges for the display (§2.4).
 
