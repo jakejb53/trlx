@@ -690,8 +690,9 @@ the script imports them. `dataset clean INPUT --out OUTPUT --rule NAME [--rule N
 the script's order: `footnote-number`, `ellipsis`, `bullet`, `url`, `tag`, `comma-space`,
 `quote-space`, `quote-char`, `whitespace`, `blank-lines`. At least one rule is required. Rows,
 their order, and other columns are kept. Whitespace at the start and end of the text and at
-the start of a line is kept; a line of whitespace only counts as trailing spaces. stderr
-reports rows changed and changes per rule.
+the start of a line is kept; a line of whitespace only counts as trailing spaces. The start and
+the end of the text are cut points, not line edges: a repair whose evidence is the start or the
+end of a line is not made there. stderr reports rows changed and changes per rule.
 
 `scripts/select_cleanup_rows.py INPUT --out OUTPUT --rule NAME [...] --per-rule N --max-changes M`
 selects rows of a JSONL file for a dataset of before/after pairs. A row is eligible for a rule

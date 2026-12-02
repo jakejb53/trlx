@@ -113,16 +113,32 @@ def _space_item(match, line):
     return "other space character"
 
 
+# A character that is in no text: private-use, which the corpus cleanup deletes.
+def _edge_mark(line):
+    return next(chr(code) for code in range(0xE000, 0xF900) if chr(code) not in line)
+
+
 # Applies the selected prose repairs to one line and counts each replacement
 # under (rule, item). Ranges are replaced right to left so offsets stay valid.
-def _repair_line(line, rules, counts):
+# `first` and `last` say that the line starts or ends the text. A text is cut
+# out of something longer, so its start is not the start of a line and its end
+# is not the end of one: a completion that begins `" said he` begins with a
+# closing quote. A rule that reads a line edge (a quote that opens a line, a
+# bullet, a number that ends a line) has no evidence there. The edge is
+# therefore held by a mark that is neither a space nor a letter, and no repair
+# is made that includes it.
+def _repair_line(line, rules, counts, first=False, last=False):
+    mark = _edge_mark(line) if first or last else ""
+    line = (mark if first else "") + line + (mark if last else "")
     for rule, item, check in PROSE_REPAIRS:
         if rule not in rules:
             continue
         for start, end in reversed(check.find(line)):
+            if mark and mark in line[start:end]:
+                continue
             counts[(rule, item or _quote_item(line[start]))] += 1
             line = line[:start] + check.fix(line[start:end]) + line[end:]
-    return line
+    return line.replace(mark, "") if mark else line
 
 
 # Applies `rules` to one text and returns (text, counts), counts keyed by
@@ -138,10 +154,11 @@ def clean_text(text, rules):
     start = len(text) - len(text.lstrip())
     end = max(start, len(text.rstrip()))
     lines = []
-    for line in text[start:end].split("\n"):
+    source = text[start:end].split("\n")
+    for number, line in enumerate(source):
         stripped = line.lstrip()
         lead = line[:len(line) - len(stripped)] if stripped else ""
-        body = _repair_line(line[len(lead):], rules, counts)
+        body = _repair_line(line[len(lead):], rules, counts, first=number == 0, last=number == len(source) - 1)
         if "whitespace" in rules:
             out, last = [], 0
             for match, result in _space_runs(body):
