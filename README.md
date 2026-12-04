@@ -382,6 +382,30 @@ dataset fields --help
   rules, a set number per rule, for a dataset of before/after pairs.
 - `scripts/clean_text.py` cleans a plain text corpus before `dataset cpt`: it repairs or
   removes prose defects and has a `--dry-run` that shows every change. See [CPT.md](CPT.md).
+- Four scripts choose rows for a KTO dataset of pairs. Such a dataset teaches a model what
+  its desirable rows have more of than its undesirable rows, so each script controls one
+  kind of difference between the two. Each has `--help`, reports its counts on stderr, and
+  refuses to replace an output without `--force`.
+  - `scripts/rule_gate.py` keeps the rows of a saved file that pass a set of reward rules
+    and an optional `--reject` pattern: the rule gate of `trlx kto` for a file.
+  - `scripts/balance_forms.py` reduces a prompt file so that reference rows (for example
+    human text) hold each named form in a set fraction of the share that model samples
+    hold it in.
+  - `scripts/match_pairs.py` takes several samples per prompt and keeps, for each prompt,
+    the first sample that agrees with the reference row in every named form and, with
+    `--start`, in the kind of its first character.
+  - `scripts/flaw_pairs.py` takes several samples per prompt and writes pairs of a sample
+    with exactly one named flaw and a clean sample of the same prompt, a set number per
+    flaw. Both rows are the model's own text, so the flaw is the only consistent difference.
+
+```sh
+# Pairs of a flawed and a clean sample: 128 per flaw, clean rows must also pass a rule.
+python scripts/flaw_pairs.py samples.jsonl --key prompt --per-flaw 128 --seed 1 \
+  --flaw 'double-hyphen=(?<!-)--(?!-)' --flaw 'brackets=\[[^\]\n]*\]' \
+  --reward ./rewards.py:markup --out selected.jsonl
+dataset fields selected.jsonl --add 'ended=False' --remove flaw --out pairs.jsonl
+dataset shuffle pairs.jsonl --key prompt --seed 1 --out train.jsonl
+```
 
 ## Training cheat sheet
 
@@ -1321,6 +1345,14 @@ stopped or failed stage it remains: the labelled one is a usable labelled datase
 
 A `kto` run leaves out any dataset row whose `label` is null and reports the count at
 startup, so a dataset built from rows with mixed verdicts still trains.
+
+A `kto` run trains every plain-text row on the tokens of its prompt followed by the tokens
+of its completion text, each tokenized alone. A prompt may therefore end inside a word or
+with a space: the completion keeps its first tokens, and the model learns to continue from
+exactly the tokens it is given at inference. TRL by itself takes the completion from the
+joint tokenization and loses those tokens when a token spans the boundary; its warning
+"Mismatch between tokenized prompt and the start of tokenized prompt+completion" still
+appears in the log, and `trlx` replaces the tokens afterwards.
 
 To train again on data already generated, with different settings or after editing
 labels, name the files instead of the prompt file:

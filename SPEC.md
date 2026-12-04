@@ -505,6 +505,10 @@ then assessment and review (§2.1), then training. `check` validates without gen
   uncut completion the endpoint reported as stopped, false otherwise. `trlx kto` trains a row
   with `ended` false without the EOS token TRL appends to its completion (§5). A row with
   `ended` true, a null value, or a dataset without the column keeps the token.
+- Completion tokens: `trlx kto` trains every plain-text row, of generated data or of a named
+  dataset, on the tokens of the prompt alone followed by the tokens of the completion text
+  alone, without special tokens. A token never spans the boundary, so no part of the
+  completion is lost (§5). Conversational rows keep TRL's tokens.
 - Rule gate: `[rewards].funcs` entries (§2.2), optional. A completion any entry scores below
   zero is undesirable and is not judged. `weight`, `empty_completion`, `fluency`, and
   reward-model paths are rejected.
@@ -752,6 +756,31 @@ reference row is left out. The output is the prompt file without the removed key
 order, with at most as many rows of a key as the key has reference rows; the shares before and
 after go to stderr.
 
+`scripts/match_pairs.py SAMPLES --reference FILE --out OUTPUT --key COLUMN [--form NAME=REGEX ...]
+[--start]` chooses one sample per key for a dataset of pairs that must not differ in surface
+properties. SAMPLES holds one or more samples per key; the reference holds one row per sampled
+key, and a second row for such a key is an error. A sample agrees with its reference row when,
+for every form, both texts match the pattern or neither does, and, with `--start`, both texts
+start with the same kind of character: a letter, a space, a newline, anything else, or no
+character. At least one form or `--start` is required. For each key the first agreeing sample
+in file order is written unchanged, in the order of SAMPLES; a key without an agreeing sample
+or without a reference row gives no row. stderr reports the samples compared, the count that
+differs per condition, the place of each chosen sample among the samples of its key, and the
+keys with and without a chosen sample.
+
+`scripts/flaw_pairs.py SAMPLES --out OUTPUT --key COLUMN --flaw NAME=REGEX [...] --per-flaw N
+--seed N [--reward PATH.py:FUNCTION ...] [--rule-flag-allowed NAME ...]` builds pairs of a
+flawed and a clean sample of the same key. A text has a flaw when its pattern is found, and is
+rule-flagged when a rule scores it below zero (§2.12). A flawed row has exactly one named flaw,
+and a rule flag only when its flaw is named with `--rule-flag-allowed`. A clean row has no
+named flaw and no rule flag. A key gives at most one pair: its first flawed row for a flaw and
+its first clean row, in file order. The flaws are served in the order given, so a key goes to
+the first flaw it can serve; a flaw with more than N such keys gets N, drawn with the seed. The
+output holds each flawed row and then its clean row, unchanged, with the added columns `label`
+(false, then true) and `flaw` (the name, then null), the pairs in the order of the flaws. An
+input row with a `label` or `flaw` column is an error. stderr reports, per flaw, the samples
+with it, the keys with a pair, and the pairs written.
+
 `rewards.py` exposes one reward function per defect group. Each scores a completion from 0 (clean)
 to −1 (three or more hits) and reports its ranges for the display (§2.4).
 
@@ -769,6 +798,7 @@ to −1 (three or more hits) and reports its ranges for the display (§2.4).
 - `assistant_only_loss` applies to SFT only.
 - GRPO and RLOO require the TRL vLLM server for the policy, not stock vLLM, because of per-step weight sync.
 - KTOTrainer 1.13 appends the tokenizer's EOS token to every plain-text completion in `_prepare_dataset`, then derives `KL_completion_ids` from `completion_ids` by rotation within each `per_device_train_batch_size` batch. A blank completion is the EOS token alone.
+- KTOTrainer 1.13 takes the completion ids of a plain-text row as the ids of prompt plus completion after the id count of the prompt alone. When a token of the joint text spans the boundary (a prompt that ends inside a word or with a space), the counts differ and the completion loses its first tokens; TRL logs "Mismatch between tokenized prompt and the start of tokenized prompt+completion" and continues. Text generated after the prompt's own tokens rarely has such a token, so sampled rows are aligned and rows of other text are not.
 - SFTTrainer with `use_liger_kernel` sets `skip_logits=True` in training, so no logits exist for a KL term.
 - SFTTrainer's signature columns are `input_ids`, `labels`, `seq_lengths`; other columns are dropped.
 - SFTConfig 1.13 `loss_type` defaults to `chunked_nll`, which patches the model forward to compute cross-entropy from hidden states in chunks and returns `logits=None`. Only `nll` materialises logits. Extra dataset columns survive dataset preparation and are dropped by the signature-column rule alone.
