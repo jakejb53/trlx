@@ -783,6 +783,10 @@ def add_training_options(parser, method_name):
         ("--dtype", "model.dtype", str, "Weight dtype: bfloat16, float16, or float32; training precision flags are separate."),
         ("--trust-remote-code", "model.trust_remote_code", bool, "Allow model-provided Python code."),
         ("--attn-implementation", "model.attn_implementation", str, "Attention backend, for example sdpa or eager."),
+        ("--cpu-params", "model.cpu_params", bool,
+         "Keep in CPU memory the parameters the model declares as not placed on an accelerator, and put "
+         "all other weights on the GPU. Requires LoRA; not with --strategy fsdp or model-parallel. "
+         "Default: disabled."),
         ("--dataset", "dataset.source", str, "Source: .jsonl/.json/.csv/.parquet or org/name:split. To hold out evaluation rows, use --dataset PATH --split --eval-fraction 0.1."),
         ("--eval-fraction", "dataset.eval_fraction", float, "Evaluation share, strictly between 0 and 1; use with --dataset PATH --split, not --dataset-train or --dataset-eval."),
         ("--shuffle-eval-data", "dataset.shuffle_eval_data", bool,
@@ -807,6 +811,11 @@ def add_training_options(parser, method_name):
                         "one assistant response. Map in memory to the validated template's native field "
                         "for training, evaluation, and replay. Missing or conflicting reasoning, rendering "
                         "failures, and reasoning excluded by the loss mask are errors. Default: disabled."))
+        wrapper.append(("--response-template", "dataset.response_template", str,
+                        "JSON file with a Transformers response template that identifies the reasoning field "
+                        "and its boundaries for --include-reasoning. Use it for a model whose tokenizer has no "
+                        "response template and whose chat template TRL does not recognize. Replaces both for "
+                        "this run; not written to checkpoints. Requires --include-reasoning."))
         wrapper.append(("--synthetic-dataset-eval", "dataset.synthetic_dataset_eval", bool,
                         "CPT text only: generate one summary per trained source row with the starting model; "
                         "use --max-length as the generation limit. Train on all source rows, less any removed "

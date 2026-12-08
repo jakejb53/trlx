@@ -31,10 +31,10 @@ and combines them with the tools needed before, during, and after training:
 | Choose a training objective | SFT, DPO, KTO, reward modeling, GRPO, RLOO, and distillation, with trainer settings and per-run overrides. |
 | Prepare suitable data | Format conversion, text chunking, reusable source-backed generation Contexts, endpoint-generated Q&A and evaluation summaries, preference pairs, filtering, splitting, mixing, sampling, repair, and statistics. |
 | Check a setup before committing to training | Full dataset inspection, a review of effective tuning settings, and preflight checks for model, adapter, dataset, and trainer compatibility. |
-| Use available GPUs | Hardware-aware initialization, automatic data-parallel or sharded launch, and explicit device/strategy overrides without a separate launcher configuration. |
+| Use available GPUs | Hardware-aware initialization, automatic data-parallel or sharded launch, a model-parallel strategy for models that do not fit when sharded, and explicit device/strategy overrides without a separate launcher configuration. |
 | See what training is doing | Live metric tables or a full-screen TUI, loss charts, measured progress, complete diagnostic logs, and saved metrics that can be viewed later. |
 | Measure results | Step-zero evaluation, held-out or synthetic evaluation data, and optional independent quality benchmarks with per-example evidence. |
-| Train on reasoning or preserve earlier behavior | Native reasoning inclusion, reasoning-only loss, and SFT replay with optional KL regularization. |
+| Train on reasoning or preserve earlier behavior | Native reasoning inclusion, reasoning-only loss, response templates for models that ship none, and SFT replay with optional KL regularization. |
 | Continue and export work | Run-owned configuration and prompt snapshots, checkpoint resume, artifact verification, and LoRA merging. |
 | Merge without losing precision | Float32 merged models, so adapters trained in stages stack on exact weights instead of weights rounded at every merge. |
 | Handle failures and replacement safely | Contextual errors, coordinated cancellation and distributed failure cleanup, explicit replacement permission, and staged output publication. |
@@ -490,6 +490,9 @@ trlx sft --model MODEL --dataset reasoning.jsonl --include-reasoning --assistant
 
 # Train only on reasoning and its native boundaries.
 trlx sft --model MODEL --dataset reasoning.jsonl --reasoning-only-loss
+
+# A model that ships no response template: supply one.
+trlx sft --model MODEL --dataset reasoning.jsonl --include-reasoning --response-template TEMPLATE.json
 ```
 
 `reasoning.jsonl` must contain raw text `messages` rows with a separate nonempty
@@ -501,15 +504,40 @@ trlx sft --model MODEL --dataset reasoning.jsonl --reasoning-only-loss
 
 For SFT datasets with a separate `reasoning` column, add `--include-reasoning` to train on it.
 Each train/evaluation/replay row must contain nonempty reasoning and exactly one assistant response,
-at the end of its text conversation. The model's response metadata and chat template determine the
-native field; unsupported templates, conflicting fields, or selected reasoning lost to masks/packing
-are errors. Tokenizer offset mappings are required for validation. Source datasets are not rewritten.
+at the end of its text conversation. A response template determines the native field. trlx takes
+it from `--response-template FILE` when given, else from the tokenizer's response metadata, else
+from TRL's schema for a recognized chat template; unsupported templates, conflicting fields, or
+selected reasoning lost to masks/packing are errors. Validation uses the tokenizer's offset
+mappings. For a tokenizer that returns none, trlx derives the offsets from the token ids and fails
+the row when they do not reproduce the rendered conversation. Source datasets are not rewritten.
 When a row exceeds `--max-length`, native template structure is preserved and reasoning gets the
 token budget first, followed by the final answer, then the beginning of user/system content.
 Reasoning that cannot fit is truncated at its end. This happens automatically without truncation notices.
 The option defaults off, persists as `[dataset].include_reasoning`, and can be overridden with
 `--no-include-reasoning`. Use `--assistant-only-loss` independently to exclude user tokens from loss.
 Already embedded native reasoning continues through the normal template path without this option.
+
+`--response-template FILE` names a JSON response template in the Transformers form, for a model
+whose tokenizer has none and whose chat template TRL does not recognize. It must identify exactly
+one text field for reasoning beside `content`. For a model that writes its reasoning between
+`<think>` and `</think>` and ends its turn with `<|im_end|>`:
+
+```json
+{
+  "defaults": {"role": "assistant"},
+  "start_anchor": "<|im_start|>assistant\n",
+  "fields": {
+    "reasoning": {"open": "<think>", "close": "</think>", "content": "text"},
+    "content": {"close": "<|im_end|>", "content": "text"}
+  }
+}
+```
+
+The option requires `--include-reasoning` and persists as `[dataset].response_template`;
+`--response-template None` removes a configured value. A relative path resolves against the
+directory of the config file. The file is copied into the run directory, and resume uses that copy.
+It is not written to checkpoints or merged models, so a later run on a merged model needs the
+option again.
 
 Use `--reasoning-only-loss` to score only the reasoning and its native opening/closing boundaries.
 It implies `--include-reasoning`; user/system text, the final answer, and final-answer termination

@@ -106,13 +106,77 @@ def load_model(spec, kind, device_map=None, *, progress=None):
         kwargs["num_labels"] = 1
     try:
         with failures.context(model=spec.path, weight_dtype=spec.dtype, operation="loading model weights"), stage(progress, f"loading model weights {spec.path}", visible=True):
-            return cls.from_pretrained(spec.path, **kwargs)
+            model = cls.from_pretrained(spec.path, **kwargs)
+        # Without a device map the weights are in CPU memory here and the caller (the
+        # Trainer) moves the model to its GPU later; the pin must be in place before that.
+        if spec.cpu_params and device_map is None:
+            keep_unplaced_on_cpu(model, spec.path)
+        return model
     except torch.cuda.OutOfMemoryError as e:
         diagnostics.capture_resources(e)
         raise TrlxError(f"[model].path '{spec.path}': CUDA memory exhausted while loading weights; "
                         "free GPU memory or select a smaller model") from e
     except (OSError, ValueError, ImportError) as e:
         raise TrlxError(f"[model].path '{spec.path}': cannot load weights: {e}")
+
+
+# The parameters a model class declares as not placed on an accelerator, as
+# {qualified name: parameter}. transformers names them in `_no_placement_params`,
+# relative to the module that owns them. Empty when the class declares none.
+def unplaced_params(model):
+    suffixes = tuple(getattr(model, "_no_placement_params", None) or ())
+    return {name: parameter for name, parameter in model.named_parameters()
+            if any(name == suffix or name.endswith("." + suffix) for suffix in suffixes)}
+
+
+# [model].cpu_params is an error for a model whose class declares nothing to keep in CPU memory.
+def _require_unplaced(found, path):
+    if not found:
+        raise TrlxError(f"[model].path '{path}': [model].cpu_params is set, but this model declares no "
+                        "parameters to keep in CPU memory; use --no-cpu-params")
+    return found
+
+
+# The pin of [model].cpu_params (SPEC 2.5). Every device or dtype move of a module
+# (.to, .cuda, .float) goes through Module._apply, so a module whose _apply does
+# nothing keeps its tensors where they are, in CPU memory, while the Trainer moves
+# the rest of the model to its GPU. No accelerate hook is involved, so forward is
+# unchanged; the model's own code moves the lookup's inputs and result between the
+# devices. The pin holds a whole module, so a module that also owns tensors the
+# model did not declare cannot be pinned.
+def keep_unplaced_on_cpu(model, path):
+    pinned = _require_unplaced(unplaced_params(model), path)
+    declared = {id(parameter) for parameter in pinned.values()}
+    for name, module in model.named_modules():
+        own = list(itertools.chain(module.parameters(recurse=False), module.buffers(recurse=False)))
+        if not any(id(tensor) in declared for tensor in own):
+            continue
+        if not all(id(tensor) in declared for tensor in own):
+            raise TrlxError(f"[model].path '{path}': [model].cpu_params cannot keep '{name}' in CPU memory: "
+                            "the module also holds tensors the model does not declare as unplaced")
+        module._apply = lambda fn, recurse=True, _module=module: _module
+    return pinned
+
+
+# Weight bytes of the model at [model].dtype, from its structure on the meta device,
+# without weights: (bytes that go to a GPU, bytes kept in CPU memory). The second
+# is zero unless [model].cpu_params is set. Exact quantities, not estimates.
+def placement_bytes(spec, kind):
+    config = load_config(spec)
+    cls = model_class(spec, config, kind)
+    with torch.device("meta"):
+        model = cls(config)
+    itemsize = getattr(torch, spec.dtype).itemsize
+
+    # Floating tensors load at [model].dtype; integer buffers keep their own width.
+    def nbytes(tensor):
+        return tensor.numel() * (itemsize if tensor.is_floating_point() else tensor.element_size())
+
+    total = sum(nbytes(tensor) for tensor in itertools.chain(model.parameters(), model.buffers()))
+    held = 0
+    if spec.cpu_params:
+        held = sum(nbytes(parameter) for parameter in _require_unplaced(unplaced_params(model), spec.path).values())
+    return total - held, held
 
 
 # The device map of a model-parallel run (SPEC 2.5) and the weight bytes it

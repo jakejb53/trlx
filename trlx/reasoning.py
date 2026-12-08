@@ -2,6 +2,7 @@
 
 import collections
 import copy
+import json
 import re
 
 from datasets import Dataset
@@ -27,6 +28,11 @@ def _resolve(cfg, processor, progress):
     # Template cloning owns EOS after the configured EOS override, just as in SFTTrainer.
     if not getattr(cfg.args, "chat_template_path", None) and cfg.args.eos_token is not None:
         tokenizer.eos_token = cfg.args.eos_token
+    # Sources in order (SPEC 2.2): the operator's file, the tokenizer's own metadata, TRL's
+    # lookup. The file is set on this private view only, so it never reaches a checkpoint.
+    supplied = (getattr(cfg, "prompts", None) or {}).get("response_template")
+    if supplied is not None:
+        tokenizer.response_template = json.loads(supplied)
     if getattr(tokenizer, "response_template", None) is None:
         # This is an explicit library lookup by chat template, never a model-name guess.
         add_response_schema(view)
@@ -156,6 +162,32 @@ def _reasoning_bounds(rendered, start, end, definition):
     return candidates[0].start(), end + whitespace + close.end()
 
 
+# The most tokens that may share one derived span: the tokens of one character.
+_MAX_SHARED_SPAN_TOKENS = 8
+
+
+# Offsets for a tokenizer that returns none (SPEC 2.2), derived from the token ids and
+# proven against the rendered conversation. Tokens are decoded in order and matched at
+# the current position. Tokens that decode only together (one character split over
+# several tokens) share one span, so later checks treat them as one indivisible unit.
+# Ids that do not reproduce `rendered` exactly are an error: no offset is estimated.
+def _derive_offsets(tokenizer, ids, rendered):
+    offsets, pending, position = [], [], 0
+    for token in ids:
+        pending.append(token)
+        text = tokenizer.decode(pending, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        if rendered.startswith(text, position):
+            offsets.extend([(position, position + len(text))] * len(pending))
+            position += len(text)
+            pending = []
+        elif len(pending) >= _MAX_SHARED_SPAN_TOKENS:
+            break
+    if pending or position != len(rendered):
+        raise ValueError("tokenizer supplies no offset mappings and its token ids do not reproduce the "
+                         f"rendered conversation at character {position}; cannot verify reasoning supervision")
+    return offsets
+
+
 # Probe the field's exact rendered location, then verify real tokens and the selected loss mask.
 def _validate_row(row, messages, field, processor, template, args, number, *, reasoning_only=False):
     kwargs = {"chat_template": template, **data_profile._template_kwargs(row)}
@@ -190,7 +222,9 @@ def _validate_row(row, messages, field, processor, template, args, number, *, re
                             return_assistant_tokens_mask=args.assistant_only_loss)
     ids = encoded["input_ids"]
     offsets = encoded.get("offset_mapping")
-    if offsets is None or len(offsets) != len(ids):
+    if offsets is None:
+        offsets = _derive_offsets(getattr(processor, "tokenizer", processor), ids, rendered)
+    if len(offsets) != len(ids):
         raise ValueError("tokenizer must supply offset mappings to verify reasoning supervision")
     mask = encoded.get("assistant_masks") if args.assistant_only_loss else [1] * len(ids)
     if mask is None or len(mask) != len(ids):

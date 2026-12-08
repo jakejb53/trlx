@@ -761,6 +761,9 @@ def _train_worker(args):
                             discard_grad_norm_above=getattr(args, "discard_grad_norm_above", None))
     # Constructor-internal rank ordering must finish before any worker can leave.
     cancellation.checkpoint("trainer preparation end")
+    if cfg.model.cpu_params and rank == 0:
+        # The Trainer has moved the model by now, so this measures the real placement.
+        _report_cpu_params(trainer.model)
     if writer is not None:
         writer.bind(trainer)
     if completions_callback is not None:
@@ -795,6 +798,18 @@ def _train_worker(args):
         raise TrlxError(f"{e.filename or run_dir}: training I/O failed: {e}; "
                         "check available space and permissions") from e
     return 0
+
+
+# Placement under [model].cpu_params (SPEC 2.5), measured from the model's own
+# parameters and buffers after the Trainer placed it: weight bytes per device.
+def _report_cpu_params(model):
+    import itertools
+
+    sizes = collections.Counter()
+    for tensor in itertools.chain(model.parameters(), model.buffers()):
+        sizes[str(tensor.device)] += tensor.numel() * tensor.element_size()
+    print("placement: " + "; ".join(f"{'CPU memory' if device == 'cpu' else device}: {size / 2**30:.2f} GiB of weights"
+                                    for device, size in sorted(sizes.items())), flush=True)
 
 
 # Placement of a loaded model-parallel model (SPEC 2.5), measured from the
@@ -1094,6 +1109,13 @@ def _write_snapshot(cfg, run_dir, physical, strategy, *, no_staging=False):
             document["prompts"] = {}
             for key, text in cfg.prompts.items():
                 relative = f"prompts/{key.replace('_', '-')}.prompt"
+                if key == "response_template":
+                    # A JSON file that belongs to [dataset], not [prompts] (SPEC 2.2); it
+                    # shares only the copy-into-the-run rule with the prompt files.
+                    relative = "prompts/response-template.json"
+                    document["dataset"]["response_template"] = relative
+                    outputs.append((run_dir / relative, text))
+                    continue
                 outputs.append((run_dir / relative, text))
                 if key.startswith("reward_"):
                     index = int(key.removeprefix("reward_"))

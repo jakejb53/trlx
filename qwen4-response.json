@@ -1,0 +1,8 @@
+{
+  "defaults": {"role": "assistant"},
+  "start_anchor": "<|im_start|>assistant\n",
+  "fields": {
+    "reasoning": {"open": "<think>", "close": "</think>", "content": "text"},
+    "content": {"close": "<|im_end|>", "content": "text"}
+  }
+}

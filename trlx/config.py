@@ -12,6 +12,7 @@ Errors are TrlxError with the config path and the key involved.
 import copy
 import dataclasses
 import enum
+import json
 import pathlib
 import re
 import tomllib
@@ -79,7 +80,11 @@ MODEL_PARALLEL_METHODS = frozenset({"sft"})
 MODEL_PARALLEL_LOSS = "nll"
 MODEL_PARALLEL_REJECTED_LOSS = "chunked_nll"
 
-MODEL_KEYS = ("path", "dtype", "trust_remote_code", "attn_implementation")
+MODEL_KEYS = ("path", "dtype", "trust_remote_code", "attn_implementation", "cpu_params")
+
+# cpu_params keeps parameters in CPU memory, so the strategies that place
+# parameters themselves are refused with it (SPEC 2.5).
+CPU_PARAMS_REFUSED_STRATEGIES = frozenset({"fsdp", MODEL_PARALLEL})
 
 # PeftConfig-level fields are set by trlx (task_type) or by peft on save; an
 # operator value in [peft] would be overridden or meaningless.
@@ -96,6 +101,9 @@ class ModelSpec:
     # None means the key was absent and transformers' own default applies.
     trust_remote_code: bool | None
     attn_implementation: str | None
+    # True keeps the parameters the model class declares as not placed on an
+    # accelerator (_no_placement_params) in CPU memory (SPEC 2.5). False when absent.
+    cpu_params: bool = False
 
 
 # One dataset reference. A file is any path with a dataset.io extension; anything
@@ -119,6 +127,9 @@ class DatasetSpec:
     shuffle_eval_data: bool = False
     include_reasoning: bool = False
     reasoning_only_loss: bool = False
+    # Path of an operator-supplied JSON response template for reasoning inclusion
+    # (SPEC 2.2), as configured; its text is Config.prompts["response_template"].
+    response_template: str | None = None
     # Remove rows preparation would truncate instead of truncating them (train.py applies it).
     exclude_truncated_rows: bool = False
 
@@ -362,6 +373,9 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
                             "Set skip_prepare_dataset = false in dataset_kwargs and supply rows with a text column.")
     assessment = _assessment(path, blocks["assessment"], method_name) if "assessment" in blocks else None
     prompt_texts = _prompts(path, blocks.get("prompts", {}), dataset, assessment)
+    if dataset.response_template is not None:
+        # Carried with the prompt texts so the snapshot copies it into the run (train._write_snapshot).
+        prompt_texts["response_template"] = _read_response_template(path, dataset.response_template)
     if assessment is not None:
         assessment = dataclasses.replace(assessment, prompts={
             key: text for key, text in prompt_texts.items() if key.startswith("quality_")
@@ -381,13 +395,27 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
     generation = None if method.trains_on_rewards else _generation(path, blocks, reward_entries)
     if generation is not None and generation.judge_prompt is not None:
         prompt_texts["judge"] = generation.judge_prompt
+    model = model_spec(path, "model", blocks["model"])
+    peft = _peft(path, method, blocks["peft"]) if "peft" in blocks else None
+    if model.cpu_params:
+        # A parameter held in CPU memory cannot be trained on the GPU, and the strategies
+        # below place parameters themselves. Whether the model declares such parameters
+        # is known only from its class: launch.choose_strategy and model.load_model check it.
+        if peft is None:
+            raise TrlxError(f"{path}: [model].cpu_params requires LoRA; a full fine-tune trains every parameter, "
+                            "so none can stay in CPU memory. Remove --no-lora, or use --no-cpu-params.")
+        strategy = run_settings(doc, path)["strategy"]
+        if strategy in CPU_PARAMS_REFUSED_STRATEGIES:
+            raise TrlxError(f"{path}: [model].cpu_params cannot be used with [run].strategy {strategy}; "
+                            "that strategy places every parameter itself. Use --strategy auto or ddp, "
+                            "or --no-cpu-params.")
     return RunConfig(
         method=method,
         args=args,
-        model=model_spec(path, "model", blocks["model"]),
+        model=model,
         teacher=model_spec(path, "teacher", blocks["teacher"]) if "teacher" in blocks else None,
         dataset=dataset,
-        peft=_peft(path, method, blocks["peft"]) if "peft" in blocks else None,
+        peft=peft,
         ranges=ranges.parse(path, blocks["ranges"]),
         preflight=_preflight(path, blocks["preflight"]) if "preflight" in blocks else None,
         rewards=objective,
@@ -410,6 +438,30 @@ def _read_prompt(config_path, name, required=(), allowed=()):
         return load_prompt(target, required=required, allowed=allowed)
     except DatasetError as error:
         raise TrlxError(f"{config_path}: {error}") from error
+
+
+# The text of an operator-supplied response template (SPEC 2.2): a JSON object in
+# the Transformers response-template form. The path resolves like a prompt path.
+# Only the JSON shape is checked here; reasoning.py decides if it identifies the
+# reasoning field. Failing here stops the run before weights load.
+def _read_response_template(config_path, name):
+    if not name.strip():
+        raise TrlxError(f"{config_path}: response_template path must not be empty")
+    target = pathlib.Path(name)
+    if not target.is_absolute():
+        target = pathlib.Path(config_path).absolute().parent / target
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise TrlxError(f"{config_path}: response_template {target}: cannot read file: {error}") from error
+    try:
+        value = json.loads(text)
+    except ValueError as error:
+        raise TrlxError(f"{config_path}: response_template {target}: invalid JSON: {error}") from error
+    if not isinstance(value, dict):
+        raise TrlxError(f"{config_path}: response_template {target}: must be a JSON object, "
+                        f"got {type(value).__name__}")
+    return text
 
 
 # Inactive features require no files; active features have no implicit path or text defaults.
@@ -974,6 +1026,7 @@ def model_spec(path, block, table):
         dtype=dtype,
         trust_remote_code=_typed(path, where, table, "trust_remote_code", bool) if "trust_remote_code" in table else None,
         attn_implementation=_typed(path, where, table, "attn_implementation", str) if "attn_implementation" in table else None,
+        cpu_params=_typed(path, where, table, "cpu_params", bool) if "cpu_params" in table else False,
     )
 
 
@@ -998,7 +1051,7 @@ def _dataset(path, table):
         raise TrlxError(f"{path}: [dataset].train is no longer supported; use eval_fraction (for example 0.1)")
     _check_keys(path, block, table, ("split", "dataset", "eval_fraction", "dataset_train", "dataset_eval",
                                     "synthetic_dataset_eval", "shuffle_eval_data", "include_reasoning",
-                                    "reasoning_only_loss", "exclude_truncated_rows"))
+                                    "reasoning_only_loss", "response_template", "exclude_truncated_rows"))
     split = _require(path, block, table, "split", bool)
     reasoning_only_loss = (_require(path, block, table, "reasoning_only_loss", bool)
                            if "reasoning_only_loss" in table else False)
@@ -1011,7 +1064,17 @@ def _dataset(path, table):
                             "to supply reasoning to the loss, or --no-reasoning-only-loss to disable that objective.")
         # Persist the implication so workers and resume compare the same inputs.
         table["include_reasoning"] = include_reasoning = True
-    shuffle = _require(path, block, table, "shuffle_eval_data", bool) if "shuffle_eval_data" in table else False
+    # "None" is the CLI's reset of a configured value.
+    response_template = table.get("response_template")
+    if response_template == "None":
+        response_template = None
+    if response_template is not None:
+        response_template = _require(path, block, table, "response_template", str)
+        if not include_reasoning:
+            raise TrlxError(f"{path}: response_template requires include_reasoning; it only identifies the "
+                            "reasoning field for that feature. Use --include-reasoning, or remove "
+                            "--response-template and the 'response_template' config entry.")
+    shuffle =_require(path, block, table, "shuffle_eval_data", bool) if "shuffle_eval_data" in table else False
     exclude_truncated = (_require(path, block, table, "exclude_truncated_rows", bool)
                          if "exclude_truncated_rows" in table else False)
     if shuffle and not split:
@@ -1045,7 +1108,8 @@ def _dataset(path, table):
                             "Supply --dataset FILE, not --dataset-train, or set dataset = \"FILE\" under [dataset].")
         return DatasetSpec(True, dataset_ref(path, "[dataset].dataset", table["dataset"]), float(fraction), None,
                            shuffle_eval_data=shuffle, include_reasoning=include_reasoning,
-                           reasoning_only_loss=reasoning_only_loss, exclude_truncated_rows=exclude_truncated)
+                           reasoning_only_loss=reasoning_only_loss, response_template=response_template,
+                           exclude_truncated_rows=exclude_truncated)
     for wrong in ("dataset", "eval_fraction"):
         if wrong in table:
             raise TrlxError(f"{path}: [dataset] split = false uses 'dataset_train' and 'dataset_eval'; '{wrong}' is for split = true. "
@@ -1057,7 +1121,8 @@ def _dataset(path, table):
     eval_ref = dataset_ref(path, "[dataset].dataset_eval", table["dataset_eval"]) if "dataset_eval" in table else None
     return DatasetSpec(False, dataset_ref(path, "[dataset].dataset_train", table["dataset_train"]),
                        None, eval_ref, synthetic, include_reasoning=include_reasoning,
-                       reasoning_only_loss=reasoning_only_loss, exclude_truncated_rows=exclude_truncated)
+                       reasoning_only_loss=reasoning_only_loss, response_template=response_template,
+                       exclude_truncated_rows=exclude_truncated)
 
 
 # PEFT validates field combinations after nullable CLI/config values are decoded.

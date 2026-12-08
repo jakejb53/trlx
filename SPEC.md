@@ -136,7 +136,7 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
 - `output_dir` is the parent for fresh runs; init writes `runs/<method>` in each method section. Each run gets its own subdirectory (§2.3). `run_name` is a display label, defaulting to that generated directory name.
 - `init` omits `save_strategy` and `save_steps`. By default, checkpoints follow evaluation's strategy and interval; with evaluation disabled, only the final checkpoint is saved (`save_strategy = "steps"`, `save_steps = 0`). Explicit save settings override these defaults. An explicit step strategy without evaluation or a save interval retains TRL's interval default.
 - `[run]`: `gpus` (`all` or comma-separated visible indices), `strategy` (`auto`, `ddp`, `fsdp`, `model-parallel`), `tui` and `verify` (booleans). CLI forms are `--gpus`, `--strategy`, `--tui`/`--no-tui`, `--verify`/`--no-verify`.
-- `[model]`: `path`, `dtype`, `trust_remote_code`, `attn_implementation`. Class is read from the model's own config, never hardcoded. `reward` resolves the sequence-classification variant of that architecture.
+- `[model]`: `path`, `dtype`, `trust_remote_code`, `attn_implementation`, `cpu_params`. Class is read from the model's own config, never hardcoded. `reward` resolves the sequence-classification variant of that architecture.
   Registered architecture metadata may also select a bundled Python message encoder when the model has no Jinja
   chat template. The encoder implements the same processor contract for every trainer and shared evaluation path;
   an explicit `chat_template_path` still overrides it. DeepSeek-V4 uses its native encoding automatically, with
@@ -153,8 +153,13 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
   - SFT `--include-reasoning` / `include_reasoning = true` maps each nonempty separate `reasoning`
     string into the native reasoning field of its sole, final assistant message. Requires raw text
     `messages` rows in training, evaluation, and replay. Conflicting native reasoning is rejected.
-    Tokenizer response metadata or TRL's recognized-template schema supplies the field; the effective
+    `response_template = "FILE"` / `--response-template FILE`, tokenizer response metadata, or TRL's
+    recognized-template schema supplies the field, in that order; the effective
     training template must render it and supervise the selected reasoning tokens after packing.
+    The file is a JSON response template in the Transformers form. It follows `rubric_file`'s path
+    and snapshot rules, requires reasoning inclusion, and is not written to checkpoints. For a
+    tokenizer without offset mappings, offsets are derived from its token ids; ids that do not
+    reproduce the rendered conversation fail the row.
     Oversized rows preserve native structure and allocate tokens to reasoning first, then the answer,
     then user/system prefixes. Reasoning exceeding the remaining budget is truncated at its end.
     Fitting is automatic and silent; the limit must accommodate template structure and a reasoning token.
@@ -312,7 +317,8 @@ includes elapsed time, with artifact locations displayed alongside the results.
   draining are bounded. Shutdown reports progress and preserves the original failure. Cancelled runs
   skip completion-only work and verification, returning 130 without a cancellation traceback.
 - Strategy: trlx chooses data-parallel when the model at its dtype fits one selected GPU with headroom, sharded otherwise. A sharded run whose per-rank estimate, the training state divided by the rank count plus any unsharded original copy (2.9), still exceeds the smallest selected GPU is refused, forced or not. `--strategy` overrides. Choice printed at startup and recorded in the snapshot.
-- `model-parallel`: explicit only; `auto` never chooses it. `sft` only; other methods are refused. One worker holds the whole model, with its weights spread evenly over the selected GPUs and each unit the model declares indivisible on one GPU. At least two selected GPUs are required. A training-state estimate above the total memory of the selected GPUs refuses the run. Any part of the model placed on CPU or disk is fatal. An absent `loss_type` becomes `nll`, stated at startup and recorded in the snapshot; an explicit `chunked_nll` is an error naming both settings.
+- `model-parallel`: explicit only; `auto` never chooses it. `sft` only; other methods are refused. One worker holds the whole model on the selected GPUs, under a device map trlx computes from the model's structure. In module order, each GPU except the last takes whole units up to an even share of the weight bytes; the last takes the remainder. A unit the model declares indivisible stays on one GPU, and units that share tied weights stay on one GPU. At least two selected GPUs are required. A training-state estimate above the total memory of the selected GPUs, or weights for one GPU that reach its memory, refuses the run before loading. The startup line states the weights per GPU. After loading, any part of the model outside the selected GPUs is fatal. An absent `loss_type` becomes `nll`, stated at startup and recorded in the snapshot; an explicit `chunked_nll` is an error naming both settings.
+- `cpu_params` (`[model]`; `--cpu-params` / `--no-cpu-params`; absent means false): the parameters the model class declares as not placed on an accelerator (`_no_placement_params`) stay in CPU memory in every training worker and in `check`. All other weights go to the worker's GPU. A model that declares none, a full fine-tune, `fsdp`, and `model-parallel` are errors. Weight bytes for one GPU that reach the memory of the smallest selected GPU refuse the run at startup; otherwise `auto` selects `ddp` on several GPUs. The startup line states the weight bytes per GPU, the bytes held in CPU memory, and the GPU memory that remains. The worker reports the measured bytes. Activation memory is not checked.
 
 ### 2.6 Preflight
 

@@ -77,14 +77,24 @@ def physical_ids(gpus, count):
 # it is accepted only as an override, and refused when the estimate exceeds
 # the selected GPUs' total memory. All estimates are parameter-count
 # heuristics that ignore activations (PRINCIPLES: labelled estimates).
+# [model].cpu_params replaces the estimate with an exact rule (_cpu_params_fit)
+# and selects ddp on several GPUs.
 # Returns (strategy, explanation) where the explanation names the numbers
 # the decision rested on, for the startup line and the log.
 def choose_strategy(override, cfg, physical):
+    # [model].cpu_params has its own rule, on exact byte counts (SPEC 2.5).
+    held = _cpu_params_fit(cfg, physical) if cfg.model.cpu_params else None
     if len(physical) == 1:
         if override is not None:
             raise TrlxError(f"--strategy {override}: one GPU selected; use --strategy auto for "
                             "single-GPU training, or select multiple visible GPUs with --gpus")
-        return "single", "one GPU"
+        return "single", "one GPU" + (f"; {held}" if held else "")
+    if held:
+        # config.from_document already refused fsdp and model-parallel from [run];
+        # every worker holds the GPU weights whole, so ddp is the one strategy left.
+        if override in config_mod.CPU_PARAMS_REFUSED_STRATEGIES:
+            raise TrlxError(f"--strategy {override} cannot be used with --cpu-params; use --strategy auto or ddp")
+        return "ddp", ("forced by --strategy; " if override is not None else "") + held
     weights, multiplier, copy = _estimate(cfg)
     need = weights * (multiplier + copy)
     memory = _total_memory(physical)
@@ -129,6 +139,22 @@ def choose_strategy(override, cfg, physical):
     if override is not None:
         return override, f"forced by --strategy; {explanation}"
     return strategy, explanation
+
+
+# The fit rule of [model].cpu_params (SPEC 2.5). Every worker holds on its GPU
+# all weights except the parameters kept in CPU memory. Both byte counts are
+# exact, so the rule refuses only a run that cannot fit: weights that reach the
+# smallest selected GPU. Activation memory is not known before the first step;
+# the remaining GPU memory is reported and not checked. Returns the figures
+# for the startup line.
+def _cpu_params_fit(cfg, physical):
+    on_gpu, on_cpu = model_mod.placement_bytes(cfg.model, cfg.method.model_kind)
+    smallest = min(_total_memory(physical))
+    figures = (f"cpu_params: {on_gpu / 2**30:.2f} GiB of weights per GPU, {on_cpu / 2**30:.2f} GiB held in "
+               f"CPU memory per worker, smallest GPU has {smallest / 2**30:.2f} GiB")
+    if on_gpu >= smallest:
+        raise TrlxError(f"--cpu-params: the weights for one GPU do not fit it; {figures}")
+    return f"{figures}, {(smallest - on_gpu) / 2**30:.2f} GiB remains for training state and activations"
 
 
 # Parameter bytes at [model].dtype, the fit multiplier for the training

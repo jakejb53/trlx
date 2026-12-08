@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 # Exact pins per PLAN.md. torch is installed by the operator for their CUDA.
 dependencies = [
     "trl==1.13.0",
-    "transformers==5.17.0",
+    "transformers==5.27.0",
     "peft==0.21.0",
     "accelerate==1.15.0",
     "datasets==5.0.1",
