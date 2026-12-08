@@ -137,25 +137,48 @@ def _require_unplaced(found, path):
     return found
 
 
-# The pin of [model].cpu_params (SPEC 2.5). Every device or dtype move of a module
-# (.to, .cuda, .float) goes through Module._apply, so a module whose _apply does
-# nothing keeps its tensors where they are, in CPU memory, while the Trainer moves
-# the rest of the model to its GPU. No accelerate hook is involved, so forward is
-# unchanged; the model's own code moves the lookup's inputs and result between the
-# devices. The pin holds a whole module, so a module that also owns tensors the
-# model did not declare cannot be pinned.
+# The attribute, on the loaded model, that records the tensors [model].cpu_params holds.
+_CPU_PARAMS_ATTRIBUTE = "_trlx_cpu_params"
+
+
+# [model].cpu_params (SPEC 2.5): each declared parameter stops being a registered
+# parameter of its module and becomes a plain tensor attribute of the same name, in
+# CPU memory. Two consequences are the purpose:
+#   - .to()/.cuda() move only registered tensors, so the Trainer moves the rest of the
+#     model to its GPU and leaves these where they are. No accelerate hook is involved,
+#     so forward is unchanged; the model's own code moves the lookup's inputs and
+#     result between the devices.
+#   - DistributedDataParallel rejects a module whose registered parameters, frozen or
+#     not, are on more than one device type. An unregistered tensor is not in
+#     parameters(), so ddp accepts the model.
+# The cost: the tensors are also absent from state_dict(), so the in-memory model
+# must not be saved whole. LoRA checkpoints hold the adapter only, and config.py
+# refuses a full fine-tune with this setting. Counts taken from parameters() exclude
+# them; cpu_params() returns them so reports can state them separately.
 def keep_unplaced_on_cpu(model, path):
-    pinned = _require_unplaced(unplaced_params(model), path)
-    declared = {id(parameter) for parameter in pinned.values()}
-    for name, module in model.named_modules():
-        own = list(itertools.chain(module.parameters(recurse=False), module.buffers(recurse=False)))
-        if not any(id(tensor) in declared for tensor in own):
-            continue
-        if not all(id(tensor) in declared for tensor in own):
-            raise TrlxError(f"[model].path '{path}': [model].cpu_params cannot keep '{name}' in CPU memory: "
-                            "the module also holds tensors the model does not declare as unplaced")
-        module._apply = lambda fn, recurse=True, _module=module: _module
-    return pinned
+    declared = _require_unplaced(unplaced_params(model), path)
+    held = {}
+    for module_name, module in model.named_modules():
+        for name, parameter in list(module._parameters.items()):
+            if parameter is None or not any(parameter is other for other in declared.values()):
+                continue
+            del module._parameters[name]
+            # Directly in __dict__: Module.__setattr__ would register a Parameter again.
+            module.__dict__[name] = parameter.detach()
+            held[f"{module_name}.{name}" if module_name else name] = module.__dict__[name]
+    setattr(model, _CPU_PARAMS_ATTRIBUTE, held)
+    return held
+
+
+# The tensors keep_unplaced_on_cpu holds for `model`, as {qualified name: tensor};
+# empty without [model].cpu_params. `model` can be a wrapper (PeftModel) around the
+# loaded model, so every module is searched for the record.
+def cpu_params(model):
+    for module in model.modules():
+        held = module.__dict__.get(_CPU_PARAMS_ATTRIBUTE)
+        if held is not None:
+            return held
+    return {}
 
 
 # Weight bytes of the model at [model].dtype, from its structure on the meta device,

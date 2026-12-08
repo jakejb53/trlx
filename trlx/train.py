@@ -800,13 +800,14 @@ def _train_worker(args):
     return 0
 
 
-# Placement under [model].cpu_params (SPEC 2.5), measured from the model's own
-# parameters and buffers after the Trainer placed it: weight bytes per device.
+# Placement under [model].cpu_params (SPEC 2.5), measured after the Trainer placed
+# the model: weight bytes per device. The held tensors are not registered parameters
+# (model.keep_unplaced_on_cpu), so they are counted from the model's own record.
 def _report_cpu_params(model):
     import itertools
 
     sizes = collections.Counter()
-    for tensor in itertools.chain(model.parameters(), model.buffers()):
+    for tensor in itertools.chain(model.parameters(), model.buffers(), model_mod.cpu_params(model).values()):
         sizes[str(tensor.device)] += tensor.numel() * tensor.element_size()
     print("placement: " + "; ".join(f"{'CPU memory' if device == 'cpu' else device}: {size / 2**30:.2f} GiB of weights"
                                     for device, size in sorted(sizes.items())), flush=True)

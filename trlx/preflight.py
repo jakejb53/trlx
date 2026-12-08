@@ -286,8 +286,14 @@ def _tokenizer(processor):
 # sees at a glance which towers `target_modules` reached. Nothing here knows
 # what a tower is; the names are the model's own (SPEC design rule).
 def _check_targets(cfg, model, report):
+    from trlx import model as model_mod
+
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    total = sum(p.numel() for p in model.parameters())
+    # [model].cpu_params holds some parameters outside model.parameters()
+    # (model.keep_unplaced_on_cpu). They are part of the model, so the total includes
+    # them, and their count is also stated on its own.
+    held = sum(tensor.numel() for tensor in model_mod.cpu_params(model).values())
+    total = sum(p.numel() for p in model.parameters()) + held
     if cfg.peft is not None:
         from peft.tuners.lora import LoraLayer
 
@@ -305,6 +311,9 @@ def _check_targets(cfg, model, report):
         raise TrlxError("trainable parameter count is zero")
     report.facts["parameters"] = {"trainable": trainable, "total": total}
     report.note(f"trainable parameters: {trainable:,} of {total:,}")
+    if held:
+        report.facts["parameters"]["cpu_memory"] = held
+        report.note(f"parameters held in CPU memory: {held:,} of {total:,}")
 
 
 # Module path with peft's wrapper prefix removed, cut before the first

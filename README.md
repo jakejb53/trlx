@@ -31,7 +31,7 @@ and combines them with the tools needed before, during, and after training:
 | Choose a training objective | SFT, DPO, KTO, reward modeling, GRPO, RLOO, and distillation, with trainer settings and per-run overrides. |
 | Prepare suitable data | Format conversion, text chunking, reusable source-backed generation Contexts, endpoint-generated Q&A and evaluation summaries, preference pairs, filtering, splitting, mixing, sampling, repair, and statistics. |
 | Check a setup before committing to training | Full dataset inspection, a review of effective tuning settings, and preflight checks for model, adapter, dataset, and trainer compatibility. |
-| Use available GPUs | Hardware-aware initialization, automatic data-parallel or sharded launch, a model-parallel strategy for models that do not fit when sharded, and explicit device/strategy overrides without a separate launcher configuration. |
+| Use available GPUs | Hardware-aware initialization, automatic data-parallel or sharded launch, CPU placement of parameters that a model declares as not needing a GPU, a model-parallel strategy for models that do not fit when sharded, and explicit device/strategy overrides without a separate launcher configuration. |
 | See what training is doing | Live metric tables or a full-screen TUI, loss charts, measured progress, complete diagnostic logs, and saved metrics that can be viewed later. |
 | Measure results | Step-zero evaluation, held-out or synthetic evaluation data, and optional independent quality benchmarks with per-example evidence. |
 | Train on reasoning or preserve earlier behavior | Native reasoning inclusion, reasoning-only loss, response templates for models that ship none, and SFT replay with optional KL regularization. |
@@ -1023,6 +1023,7 @@ trlx sft --model MODEL --dataset DATA --no-lora
 trlx sft --model MODEL --dataset DATA --gpus 0
 trlx sft --model MODEL --dataset DATA --gpus 0,1 --strategy fsdp
 trlx sft --model MODEL --dataset DATA --gpus 0,1 --strategy model-parallel
+trlx sft --model MODEL --dataset DATA --gpus 0,1 --cpu-params
 ```
 
 `init` detects the visible hardware; it does not inspect models/data or run calibration.
@@ -1036,6 +1037,19 @@ Training uses all visible GPUs by default and estimates whether to use data para
 or sharding. `--strategy auto` retains that choice; `ddp`, `fsdp`, or `model-parallel`
 forces a strategy and requires multiple GPUs. `--gpus` indexes the currently visible
 devices. No separate Accelerate configuration or launcher is needed.
+
+`--cpu-params` keeps in CPU memory the parameters that a model declares as not placed on an
+accelerator, and puts all other weights on each worker's GPU. Some models hold a very large
+lookup table of this kind: the lookup runs on the CPU, and only its result moves to the GPU.
+The setting requires LoRA, cannot be combined with `fsdp` or `model-parallel`, and is an
+error for a model that declares no such parameters. With it, `auto` selects `ddp` on several
+GPUs, and every worker holds its own copy of those parameters in system memory. The
+`strategy:` startup line states the weight bytes per GPU, the bytes held in CPU memory, and
+the GPU memory that remains; a run whose weights alone do not fit one GPU is refused at
+startup. Activation memory is not checked, so choose a batch size that fits what remains.
+The option persists as `[model].cpu_params` and also applies to `check`. When a model
+supports it, prefer it to `model-parallel`: it keeps one worker per GPU and the default
+loss, and it does not restrict the training method.
 
 `--strategy model-parallel` (`sft` only) runs one process that holds the whole model
 across the selected GPUs. `auto` never selects it. Use it when a model larger than one
