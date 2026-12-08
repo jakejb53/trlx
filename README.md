@@ -29,6 +29,7 @@ and combines them with the tools needed before, during, and after training:
 | Need | What trlx provides |
 | --- | --- |
 | Choose a training objective | SFT, DPO, KTO, reward modeling, GRPO, RLOO, and distillation, with trainer settings and per-run overrides. |
+| Fine-tune Qwen4 MoE models | SFT for `qwen4_moe` models, including training on reasoning: the model's 38 GiB n-gram table stays in CPU memory, and Qwen's response template is packaged as `qwen4-response.json`. See [QWEN4-MOE.md](QWEN4-MOE.md). |
 | Prepare suitable data | Format conversion, text chunking, reusable source-backed generation Contexts, endpoint-generated Q&A and evaluation summaries, preference pairs, filtering, splitting, mixing, sampling, repair, and statistics. |
 | Check a setup before committing to training | Full dataset inspection, a review of effective tuning settings, and preflight checks for model, adapter, dataset, and trainer compatibility. |
 | Use available GPUs | Hardware-aware initialization, automatic data-parallel or sharded launch, CPU placement of parameters that a model declares as not needing a GPU, a model-parallel strategy for models that do not fit when sharded, and explicit device/strategy overrides without a separate launcher configuration. |
@@ -48,6 +49,7 @@ of TRL, so its preparation tools are useful outside a trlx training run.
 ## Guide
 
 - [Start here](#start-here) and [installing updates](#installing-updates)
+- [Fine-tune Qwen4 MoE models](QWEN4-MOE.md)
 - [Concepts](#concepts): [choosing a method](#choosing-a-method), [RL with rewards](#reinforcement-learning-with-rewards), [preserving behavior](#preserving-behavior-replay), [what evaluation measures](#evaluation-what-each-option-measures), [the run lifecycle](#the-run-lifecycle)
 - [Start the web UI and author datasets interactively](#interactive-dataset-authoring)
 - [Author through the CLI](#stateless-cli-authoring) and [author datasets with an agent](#agent-assisted-dataset-authoring)

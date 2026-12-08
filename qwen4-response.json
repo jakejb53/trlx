@@ -1,8 +1,39 @@
 {
-  "defaults": {"role": "assistant"},
+  "defaults": {
+    "role": "assistant"
+  },
   "start_anchor": "<|im_start|>assistant\n",
   "fields": {
-    "reasoning": {"open": "<think>", "close": "</think>", "content": "text"},
-    "content": {"close": "<|im_end|>", "content": "text"}
+    "reasoning_content": {
+      "open": "<think>",
+      "close": "</think>",
+      "content": "text"
+    },
+    "tool_calls": {
+      "open_pattern": "<tool_call>\\r?\\n<function=(?P<name>.*?)>",
+      "close": "</tool_call>",
+      "repeats": true,
+      "content": "xml-inline",
+      "content_args": {
+        "tag_pattern": "<parameter=(?P<key>.*?)>\\r?\\n(?P<value>.*?)\\r?\\n</parameter>",
+        "value_parser": {
+          "name": "text",
+          "args": {
+            "strip": false
+          }
+        }
+      },
+      "transform": {
+        "type": "function",
+        "function": {
+          "name": "{name}",
+          "arguments": "{content}"
+        }
+      }
+    },
+    "content": {
+      "close_pattern": "<\\|im_end\\|>\\s*",
+      "content": "text"
+    }
   }
 }
