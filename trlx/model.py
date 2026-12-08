@@ -11,6 +11,8 @@ different class from the saved one by design, and transformers' own
 config-keyed mapping is the authority on which class that is.
 """
 
+import itertools
+
 import torch
 import transformers
 from transformers import AutoConfig, AutoProcessor
@@ -111,6 +113,92 @@ def load_model(spec, kind, device_map=None, *, progress=None):
                         "free GPU memory or select a smaller model") from e
     except (OSError, ValueError, ImportError) as e:
         raise TrlxError(f"[model].path '{spec.path}': cannot load weights: {e}")
+
+
+# The device map of a model-parallel run (SPEC 2.5) and the weight bytes it
+# puts on each device: (map, bytes per device). Devices are positions in the
+# selected GPU set. Computed from the model's structure on the meta device,
+# without weights, so the supervisor and the worker derive the same map.
+#
+# trlx owns this placement because accelerate's "balanced" and "sequential"
+# modes both reserve the largest indivisible module on top of a GPU's budget;
+# with one very large module that fills the first GPU with weights and leaves
+# it no room for activations.
+#
+# Rule, in module order: every device except the last has an even share of the
+# bytes as its budget and the last takes the remainder. A module that fits the
+# current device is placed whole. One that does not fit is divided into its own
+# tensors and its children, unless the model declares its class indivisible
+# (_no_split_modules) or it has no children; such a unit starts the next
+# device, or stays when the current device is still empty. Placement does not
+# return to an earlier device, so the forward pass crosses each device boundary
+# once. The exception is tied weights, which are one tensor object on the meta
+# device: a unit that shares a tensor with a placed unit goes to that unit's
+# device, because one tensor cannot serve modules on two devices; a shared
+# tensor is counted once. An indivisible unit larger than the even share
+# exceeds its device's budget; the caller compares the returned bytes with real
+# device memory.
+def even_device_map(spec, kind, device_count):
+    config = load_config(spec)
+    cls = model_class(spec, config, kind)
+    with torch.device("meta"):
+        model = cls(config)
+    itemsize = getattr(torch, spec.dtype).itemsize
+    indivisible = set(getattr(model, "_no_split_modules", None) or ())
+
+    # Floating tensors load at [model].dtype; integer buffers keep their own width.
+    def tensor_bytes(tensor):
+        return tensor.numel() * (itemsize if tensor.is_floating_point() else tensor.element_size())
+
+    placement, used = {}, [0] * device_count
+    device = 0
+    # id(tensor) -> device of the unit that holds it. Identifies tied weights
+    # and keeps a shared tensor from being counted twice.
+    owner = {}
+
+    def tensors(module):
+        return list(itertools.chain(module.parameters(), module.buffers()))
+
+    def unplaced_bytes(unit):
+        return sum(tensor_bytes(t) for t in unit if id(t) not in owner)
+
+    share = unplaced_bytes(tensors(model)) / device_count
+
+    # The last device accepts everything that remains.
+    def fits(size):
+        return device == device_count - 1 or used[device] + size <= share
+
+    # Place `unit` (the tensors of one map entry) whole.
+    def assign(name, unit):
+        nonlocal device
+        size = unplaced_bytes(unit)
+        tied = {owner[id(t)] for t in unit if id(t) in owner}
+        if tied:
+            target = min(tied)
+        else:
+            # An empty device takes a unit of any size; skipping it would waste the device.
+            if not fits(size) and used[device] > 0:
+                device += 1
+            target = device
+        placement[name] = target
+        used[target] += size
+        for tensor in unit:
+            owner.setdefault(id(tensor), target)
+
+    def place(name, module):
+        unit = tensors(module)
+        children = list(module.named_children())
+        if fits(unplaced_bytes(unit)) or type(module).__name__ in indivisible or not children:
+            return assign(name, unit)
+        prefix = f"{name}." if name else ""
+        # A divided module's own tensors are units of their own, placed before its children.
+        for own, tensor in itertools.chain(module.named_parameters(recurse=False), module.named_buffers(recurse=False)):
+            assign(prefix + own, [tensor])
+        for child_name, child in children:
+            place(prefix + child_name, child)
+
+    place("", model)
+    return placement, used
 
 
 # Tokenizer or processor for the model. Architecture metadata selects any

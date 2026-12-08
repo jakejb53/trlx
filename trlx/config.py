@@ -62,6 +62,23 @@ REWARD_DERIVED = frozenset({"reward_weights"})
 # rejected, the same pattern as VLLM_FORCED.
 REPLAY_KL_FORCED = {"loss_type": "nll"}
 
+# One worker holds the whole model across the selected GPUs (SPEC 2.5).
+# Explicit only: `auto` never resolves to it, so [run].strategy alone
+# identifies such a run at config time, in the supervisor and in the worker.
+MODEL_PARALLEL = "model-parallel"
+RUN_STRATEGIES = ("auto", "ddp", "fsdp", MODEL_PARALLEL)
+
+# Device handling is verified for the SFT loss path only; every other
+# method is refused under model-parallel.
+MODEL_PARALLEL_METHODS = frozenset({"sft"})
+
+# Under model-parallel an absent SFT loss_type becomes "nll". TRL's default
+# "chunked_nll" cannot patch a forward that accelerate's dispatch hook has
+# replaced, and it reads lm_head.weight without aligning devices; the
+# standard loss moves the labels to the device of the logits.
+MODEL_PARALLEL_LOSS = "nll"
+MODEL_PARALLEL_REJECTED_LOSS = "chunked_nll"
+
 MODEL_KEYS = ("path", "dtype", "trust_remote_code", "attn_implementation")
 
 # PeftConfig-level fields are set by trlx (task_type) or by peft on save; an
@@ -251,7 +268,13 @@ def load(path, method_name, fsdp=None, overrides=None, resolved=False):
 # Instantiate once the supervisor has applied the resolved GPU visibility.
 def from_document(doc, method_name, fsdp=None, path="run.toml"):
     method = trainers.get(method_name)
-    run_settings(doc, path)
+    # Refused before any other validation: no other setting can make the
+    # strategy valid for this method.
+    model_parallel = run_settings(doc, path)["strategy"] == MODEL_PARALLEL
+    if model_parallel and method_name not in MODEL_PARALLEL_METHODS:
+        raise TrlxError(f"{path}: [run].strategy {MODEL_PARALLEL} supports only "
+                        f"{', '.join(sorted(MODEL_PARALLEL_METHODS))}, not {method_name}. "
+                        f"Use --strategy auto, ddp, or fsdp for trlx {method_name}.")
 
     allowed_blocks = trainers.UNIVERSAL_BLOCKS | method.blocks
     all_blocks = trainers.UNIVERSAL_BLOCKS.union(*(m.blocks for m in trainers.METHODS.values()))
@@ -318,7 +341,7 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
     reward_entries = _rewards(path, blocks["rewards"]) if "rewards" in blocks else None
     # Only grpo and rloo hand rewards to the trainer; kto's entries are its rule gate.
     objective = reward_entries if method.trains_on_rewards else None
-    args = _build_args(path, method, top, dataset.eval_enabled, fsdp, replay, objective)
+    args = _build_args(path, method, top, dataset.eval_enabled, fsdp, replay, objective, model_parallel)
     if objective:
         _empty_completion_settings(path, method_name, args, objective)
     if dataset.include_reasoning and (args.dataset_kwargs or {}).get("skip_prepare_dataset"):
@@ -428,10 +451,10 @@ def run_settings(doc, path="run.toml"):
     if not gpus.strip():
         raise TrlxError(f"{path}: [run].gpus must be all or comma-separated visible device indices. "
                         "Use --gpus all or --gpus 0,1 for devices visible to this process; do not supply an empty value.")
-    if strategy not in ("auto", "ddp", "fsdp"):
-        raise TrlxError(f"{path}: [run].strategy must be auto, ddp, or fsdp. "
-                        "Use --strategy auto to let trlx choose, or select --strategy ddp / --strategy fsdp "
-                        "with multiple visible GPUs.")
+    if strategy not in RUN_STRATEGIES:
+        raise TrlxError(f"{path}: [run].strategy must be auto, ddp, fsdp, or {MODEL_PARALLEL}. "
+                        "Use --strategy auto to let trlx choose, or select --strategy ddp / --strategy fsdp / "
+                        f"--strategy {MODEL_PARALLEL} with multiple visible GPUs.")
     return {"gpus": gpus, "strategy": strategy,
             "tui": _require(path, "[run]", table, "tui", bool),
             "verify": _require(path, "[run]", table, "verify", bool)}
@@ -715,7 +738,9 @@ def admits_none(hint):
 # `replay` is the parsed [replay] block or None; its KL term forces a field.
 # `rewards` is the parsed [rewards].funcs list (methods with a rewards block)
 # or None; its entries' weights become reward_weights.
-def _build_args(path, method, top, eval_enabled, fsdp, replay, rewards):
+# `model_parallel` is true for [run].strategy = model-parallel; it constrains
+# loss_type (MODEL_PARALLEL_LOSS).
+def _build_args(path, method, top, eval_enabled, fsdp, replay, rewards, model_parallel=False):
     cls = method.config_cls
     fields = {f.name: f for f in dataclasses.fields(cls)}
     hints = typing.get_type_hints(cls)
@@ -748,6 +773,14 @@ def _build_args(path, method, top, eval_enabled, fsdp, replay, rewards):
                 f"logits, so trlx sets {key} = {REPLAY_KL_FORCED[key]!r}. "
                 f"Remove --{key.replace('_', '-')} and the '{key}' config entry to keep replay KL, "
                 "or use --replay-kl-coef 0 for plain replay mixing."
+            )
+        # Only the one incompatible value is refused; other explicit loss types stay the operator's choice.
+        if model_parallel and key == "loss_type" and value == MODEL_PARALLEL_REJECTED_LOSS:
+            raise TrlxError(
+                f"{path}: loss_type = {value!r} cannot be used with [run].strategy {MODEL_PARALLEL}; "
+                "this loss does not support a model placed across several GPUs. "
+                f"Remove --loss-type and the 'loss_type' config entry so trlx sets {MODEL_PARALLEL_LOSS!r}, "
+                f"or use --strategy auto, ddp, or fsdp to keep {value!r}."
             )
         if key not in fields:
             raise TrlxError(f"{path}: unknown key '{key}'; not a setting for {method.name} or a trlx block. "
@@ -794,6 +827,9 @@ def _build_args(path, method, top, eval_enabled, fsdp, replay, rewards):
         kwargs["reward_weights"] = [entry.weight for entry in rewards]
     if kl_forced:
         kwargs.update(REPLAY_KL_FORCED)
+    if model_parallel:
+        # Absent only: an explicit compatible loss type was accepted above.
+        kwargs.setdefault("loss_type", MODEL_PARALLEL_LOSS)
     # Resolve save defaults before the dataclass validates coupled save/eval settings.
     # Explicit strategies retain their library defaults when evaluation is disabled.
     save_strategy_given = "save_strategy" in kwargs

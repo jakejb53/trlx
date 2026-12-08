@@ -66,7 +66,10 @@ def _check_direct_inputs(target, base, adapter):
 
 # Validate trained adapter weights before publishing the model and its processor together.
 # `save_dtype` is None (option absent), "auto" (the base checkpoint's dtype), "float32", or "bfloat16".
-def merge(base, adapter, out, *, force=False, no_staging=False, save_dtype=None, progress=None):
+# `trust_remote_code` is None (option absent: the library default applies), True, or False; it
+# governs every load of the base: config, class, weights, and processor.
+def merge(base, adapter, out, *, force=False, no_staging=False, save_dtype=None, trust_remote_code=None,
+          progress=None):
     if save_dtype not in (None, "auto", "float32", "bfloat16"):
         raise TrlxError(f"--save-dtype must be auto, float32, or bfloat16, got {save_dtype!r}")
     try:
@@ -83,8 +86,8 @@ def merge(base, adapter, out, *, force=False, no_staging=False, save_dtype=None,
     kind = model.SEQUENCE_CLASSIFICATION if task_type == "SEQ_CLS" else model.CAUSAL
     # dtype "auto" loads the base in its checkpoint's own dtype, so the sum is computed at
     # the base's precision. Only --save-dtype float32 loads a wider dtype than the checkpoint's.
-    spec = ModelSpec(path=base, dtype="float32" if save_dtype == "float32" else "auto", trust_remote_code=None,
-                     attn_implementation=None)
+    spec = ModelSpec(path=base, dtype="float32" if save_dtype == "float32" else "auto",
+                     trust_remote_code=trust_remote_code, attn_implementation=None)
     base_model = model.load_model(spec, kind, device_map="auto", progress=progress)
     print(f"loaded {type(base_model).__name__} from {base}")
 

@@ -744,8 +744,11 @@ def add_run_settings(parser, training):
     _option(parser, "--gpus", "run.gpus", str, "Visible device indices, e.g. 0,1, or all.")
     if training:
         _option(parser, "--strategy", "run.strategy", str,
-                "Launch strategy; auto is selected after this review; ddp/fsdp require multiple GPUs.",
-                choices=["auto", "ddp", "fsdp"])
+                "Launch strategy; auto is selected after this review and chooses ddp or fsdp; "
+                "ddp/fsdp/model-parallel require multiple GPUs. model-parallel (sft only) holds the "
+                "model in one process across the selected GPUs.",
+                # config.RUN_STRATEGIES as literals: help must not import torch through trlx.config.
+                choices=["auto", "ddp", "fsdp", "model-parallel"])
         _option(parser, "--tui", "run.tui", bool, "Use the full-screen training display.")
         _option(parser, "--verify", "run.verify", bool, "Verify the final checkpoint after training.")
 

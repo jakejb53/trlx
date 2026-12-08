@@ -23,6 +23,7 @@ metrics.jsonl is the single metric source (SPEC 2.3). Live line mode presents
 useful feedback; complete diagnostics remain in log.txt for the TUI and inspection.
 """
 
+import collections
 import contextlib
 import copy
 import json
@@ -101,7 +102,10 @@ def _supervise(args):
     config_mod.require_assessment(cfg, source)
     _check_discard_supported(args, cfg)
     truncated = []
-    assessment_report = _assess(cfg, len(physical), truncated=truncated, progress=progress)
+    # The assessment projects batches per data-parallel worker. Only an explicit
+    # strategy changes that count from one per GPU, so the flag is enough here.
+    assessment_report = _assess(cfg, len(launch.worker_devices(strategy_flag, physical)),
+                                truncated=truncated, progress=progress)
     # Metadata and full data scans inform consent; weights and run mutation still wait.
     # Workers consume the saved snapshot later and never repeat this prompt.
     if not review.confirm(cfg, progress=progress, assessment=assessment_report, truncated=truncated):
@@ -446,7 +450,8 @@ def _run_job(args, cfg, run_dir, physical, strategy, startup, *, assessment_repo
                 print(startup, file=sys.stderr, flush=True)
         except Exception as error:
             on_display_error(error)
-        with stage(progress, "starting training workers", total=len(physical), unit="workers") as activity:
+        with stage(progress, "starting training workers", total=len(launch.worker_devices(strategy, physical)),
+                   unit="workers") as activity:
             workers = launch.spawn(args.command, str(snapshot), strategy, physical, collector,
                                    force=getattr(args, "force", False), no_staging=getattr(args, "no_staging", False),
                                    discard_grad_norm_above=getattr(args, "discard_grad_norm_above", None))
@@ -677,7 +682,18 @@ def _train_worker(args):
     _attach_logging(progress)
     feedback.configure_worker_progress(rank)
 
-    model = model_mod.load_model(cfg.model, cfg.method.model_kind, progress=progress)
+    # model-parallel: this one worker sees every selected GPU and loads with the
+    # even placement the supervisor already checked (model.even_device_map). The
+    # Trainer detects the placement and neither moves the model nor wraps it for
+    # data parallelism.
+    model_parallel = args._strategy == config_mod.MODEL_PARALLEL
+    device_map = None
+    if model_parallel:
+        with stage(progress, "computing model placement"):
+            device_map, _ = model_mod.even_device_map(cfg.model, cfg.method.model_kind, torch.cuda.device_count())
+    model = model_mod.load_model(cfg.model, cfg.method.model_kind, device_map=device_map, progress=progress)
+    if model_parallel:
+        _check_placement(model, cfg.model.path)
     processor = model_mod.load_processor(cfg.model, progress=progress)
     train_set, eval_set = data_load.load(cfg.dataset, cfg.method.dataset_format, progress=progress,
                                         text_field=getattr(cfg.args, "dataset_text_field", None),
@@ -781,12 +797,34 @@ def _train_worker(args):
     return 0
 
 
+# Placement of a loaded model-parallel model (SPEC 2.5), measured from the
+# parameters and buffers themselves rather than from the requested map. Any
+# tensor outside a GPU (CPU, or the meta device of disk offload) would train
+# through silent offload, so it is fatal. Device indices are positions in the
+# selected GPU set. Reports the weight bytes on each GPU.
+def _check_placement(model, path):
+    import itertools
+
+    sizes = collections.Counter()
+    for tensor in itertools.chain(model.parameters(), model.buffers()):
+        sizes[tensor.device] += tensor.numel() * tensor.element_size()
+    outside = {str(device): size for device, size in sizes.items() if device.type != "cuda"}
+    if outside:
+        shown = ", ".join(f"{device} {size / 2**30:.2f} GiB" for device, size in sorted(outside.items()))
+        raise TrlxError(f"[model].path '{path}': --strategy {config_mod.MODEL_PARALLEL} left weights outside "
+                        f"the selected GPUs ({shown}); select more GPUs with --gpus or free GPU memory",
+                        context={"model": path, "bytes_outside_gpus": outside})
+    print("placement: " + "; ".join(f"selected GPU {device.index}: {sizes[device] / 2**30:.2f} GiB of weights"
+                                    for device in sorted(sizes, key=lambda device: device.index)), flush=True)
+
+
 # `trlx check <method> [--config <path>]`: preflight alone (SPEC 2.6).
 # One process on the first selected GPU, loading and building the trainer as a
 # single-GPU worker does, so the checks see what training would see; the
 # Trainer places the model. Not device_map="auto": accelerate's dispatch
 # hooks replace `forward` with a partial, which TRL's SFTTrainer cannot
-# patch. A model too large for one GPU is refused with a message; its
+# patch for its default loss_type "chunked_nll" (a model-parallel run uses
+# "nll", config.MODEL_PARALLEL_LOSS). A model too large for one GPU is refused with a message; its
 # preflight runs inside the training run under the chosen strategy. No
 # strategy is chosen here, so the resume check compares sharding only in a
 # run. Nothing is written; the run directory belongs to a training run.
@@ -1043,6 +1081,11 @@ def _write_snapshot(cfg, run_dir, physical, strategy, *, no_staging=False):
     document = copy.deepcopy(cfg.document)
     document["run_name"] = cfg.args.run_name
     document["launch"] = {"method": cfg.method.name, "strategy": strategy, "gpus": list(physical)}
+    # model-parallel resolves an absent loss_type (config.MODEL_PARALLEL_LOSS) and the
+    # snapshot records the resolved value (SPEC 2.5). The replay KL term owns the key
+    # and rejects an explicit one, so there it stays absent and is forced again on load.
+    if strategy == config_mod.MODEL_PARALLEL and not _replay_kl_on(cfg):
+        document["loss_type"] = cfg.args.loss_type
     try:
         # Fresh workers read only run-owned copies of the exact text reviewed by the supervisor.
         # Resume keeps those files in place; edits to the operator's originals have no effect.

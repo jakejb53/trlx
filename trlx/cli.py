@@ -13,7 +13,9 @@ from trlx.options import (HelpFormatter, Parser, add_run_settings, add_training_
 # Stable TRL trainers only. Order is the order shown in --help.
 METHODS = ["sft", "dpo", "grpo", "kto", "rloo", "reward", "distillation"]
 
-STRATEGIES = ["ddp", "fsdp"]
+# The explicit strategies of config.RUN_STRATEGIES, repeated as literals so
+# that help does not import torch through trlx.config.
+STRATEGIES = ["ddp", "fsdp", "model-parallel"]
 
 
 # Init needs only hardware metadata; task inputs belong to the training command.
@@ -30,7 +32,7 @@ def _cmd_merge(args):
     from trlx import merge
 
     merge.merge(args.base, args.adapter, args.out, force=args.force, no_staging=args.no_staging,
-                save_dtype=args.save_dtype, progress=args.progress)
+                save_dtype=args.save_dtype, trust_remote_code=args.trust_remote_code, progress=args.progress)
     return 0
 
 
@@ -391,6 +393,10 @@ def build_parser(method=None):
                    help="dtype of the saved model: auto is the base checkpoint's dtype (the behaviour when omitted); "
                         "float32 keeps the exact float32 result; bfloat16 rounds the result to bfloat16, for the "
                         "final merge on a float32 base")
+    # Absent is None: nothing is passed and the library default applies.
+    p.add_argument("--trust-remote-code", action=argparse.BooleanOptionalAction,
+                   help="allow or forbid the base model's own code for every load of the base and its processor; "
+                        "when omitted, the library default applies")
     p.add_argument("--force", action="store_true", help="replace the output directory and all its contents, including inputs")
     p.add_argument("--no-staging", action="store_true",
                    help="write directly; failure can destroy old output; unavailable when replacing an input or its ancestor")

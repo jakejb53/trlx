@@ -461,6 +461,9 @@ trlx show RUN_DIR --tui
 trlx verify CHECKPOINT --base BASE
 trlx merge --base BASE --adapter ADAPTER --out merged-model
 
+# Merge onto a base that needs its own model code.
+trlx merge --base BASE --adapter ADAPTER --out merged-model --trust-remote-code
+
 # Merge at full precision: an exact float32 model to stack further adapters on.
 trlx merge --base BASE --adapter ADAPTER --out merged-f32 --save-dtype float32
 
@@ -991,21 +994,34 @@ trlx sft --model MODEL --dataset DATA --lora-r 16 --lora-alpha 32
 trlx sft --model MODEL --dataset DATA --no-lora
 trlx sft --model MODEL --dataset DATA --gpus 0
 trlx sft --model MODEL --dataset DATA --gpus 0,1 --strategy fsdp
+trlx sft --model MODEL --dataset DATA --gpus 0,1 --strategy model-parallel
 ```
 
 `init` detects the visible hardware; it does not inspect models/data or run calibration.
 It selects native BF16 when every visible GPU supports it, otherwise FP32. Small
 batches and gradient checkpointing are conservative starting settings, not a fit or
 throughput guarantee. Default training uses one example per GPU and accumulates eight
-batches per update. Nominal effective batch = per-GPU batch x accumulation x GPU count.
+batches per update. Nominal effective batch = per-GPU batch x accumulation x worker count: one worker per
+GPU, or one worker in total under `model-parallel`.
 
 Training uses all visible GPUs by default and estimates whether to use data parallelism
-or sharding. `--strategy auto` retains that choice; `ddp` or `fsdp` forces a strategy
-and requires multiple GPUs. `--gpus` indexes the currently visible devices.
-No separate Accelerate configuration or launcher is needed.
+or sharding. `--strategy auto` retains that choice; `ddp`, `fsdp`, or `model-parallel`
+forces a strategy and requires multiple GPUs. `--gpus` indexes the currently visible
+devices. No separate Accelerate configuration or launcher is needed.
+
+`--strategy model-parallel` (`sft` only) runs one process that holds the whole model
+across the selected GPUs. `auto` never selects it. Use it when a model larger than one
+GPU does not fit under `fsdp`: `fsdp` gathers the full weights of each layer on every
+GPU during the forward pass, so a model with one very large layer can exceed a GPU even
+when its shards fit. trlx places whole layers on each GPU up to an even share of the
+weights, puts the remainder on the last GPU, and keeps tied weights on one GPU. The
+`strategy:` startup line shows the weights per GPU, and the run is refused before
+loading when they do not fit. An absent `loss_type` becomes `nll`, stated in the same
+line; `--loss-type chunked_nll` is rejected, because that loss does not support a model
+placed across several GPUs.
 
 `check` loads the model on the first selected GPU, so it must fit there. Larger
-sharded runs receive preflight during training. If moving the config to different
+sharded or model-parallel runs receive preflight during training. If moving the config to different
 hardware, review precision settings or run `init --out NEW_CONFIG` on that host.
 
 ### Understanding failures
@@ -1103,8 +1119,10 @@ Each run retains the inputs and evidence needed to inspect its results:
 
 `trlx merge` loads the base using its model metadata, checks the loaded adapter, and
 writes a merged model to `--out`. An existing destination requires `--force`; replacing
-the base or adapter requires staging. Keep the original run to retain its metrics and
-diagnostics alongside the exported model.
+the base or adapter requires staging. `--trust-remote-code` allows a base that needs its
+own model code and `--no-trust-remote-code` forbids it; without either, the library
+default applies. Keep the original run to retain its metrics and diagnostics alongside
+the exported model.
 
 ### Full-precision merges
 

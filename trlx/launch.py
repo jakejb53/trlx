@@ -15,7 +15,7 @@ import time
 
 import torch
 
-from trlx import TrlxError, model as model_mod, processes
+from trlx import TrlxError, config as config_mod, model as model_mod, processes
 
 # Bytes-per-parameter multipliers for the fit rule (PLAN.md multi-GPU design):
 # a peft run holds frozen weights plus a small adapter and its optimizer
@@ -73,7 +73,9 @@ def physical_ids(gpus, count):
 # fsdp: ddp when the whole training state plus any original copy fits the
 # smallest selected GPU; else fsdp, where the training state is spread over
 # the ranks but the copy is not, and a per-rank estimate that still does not
-# fit refuses the run, forced or not. Both estimates are parameter-count
+# fit refuses the run, forced or not. model-parallel is never chosen here:
+# it is accepted only as an override, and refused when the estimate exceeds
+# the selected GPUs' total memory. All estimates are parameter-count
 # heuristics that ignore activations (PRINCIPLES: labelled estimates).
 # Returns (strategy, explanation) where the explanation names the numbers
 # the decision rested on, for the startup line and the log.
@@ -85,13 +87,35 @@ def choose_strategy(override, cfg, physical):
         return "single", "one GPU"
     weights, multiplier, copy = _estimate(cfg)
     need = weights * (multiplier + copy)
-    smallest = min(_total_memory(physical))
-    explanation = (
+    memory = _total_memory(physical)
+    smallest = min(memory)
+    needs = (
         f"model needs about {need / 2**30:.1f} GiB at {cfg.model.dtype} x{multiplier}"
         f"{' (peft)' if cfg.peft is not None else ' (full fine-tune)'}"
-        f"{' plus an original copy' if copy else ''}, "
-        f"smallest GPU has {smallest / 2**30:.1f} GiB"
+        f"{' plus an original copy' if copy else ''}"
     )
+    if override == config_mod.MODEL_PARALLEL:
+        # One worker holds everything, so the estimate is compared with the
+        # selected GPUs together.
+        total = sum(memory)
+        explanation = f"{needs}, the {len(physical)} selected GPUs have {total / 2**30:.1f} GiB in total"
+        if need >= total:
+            raise TrlxError(f"--strategy {override}: the model does not fit the selected GPUs; {explanation}")
+        # The worker loads with this same map. Its bytes are weights only, so a
+        # device they fill cannot train; refuse before the run directory exists.
+        _, placed = model_mod.even_device_map(cfg.model, cfg.method.model_kind, len(physical))
+        weights_per_gpu = ", ".join(f"GPU {gpu} {size / 2**30:.1f} GiB" for gpu, size in zip(physical, placed))
+        for gpu, size, capacity in zip(physical, placed, memory):
+            if size >= capacity:
+                raise TrlxError(f"--strategy {override}: the weights placed on GPU {gpu} need {size / 2**30:.1f} GiB "
+                                f"but it has {capacity / 2**30:.1f} GiB (weights per GPU: {weights_per_gpu}); "
+                                "select more GPUs with --gpus")
+        explanation += f"; one worker holds the model across them, weights per GPU: {weights_per_gpu}"
+        # Stated here (SPEC 2.5) when the operator gave no loss_type and config.py resolved it.
+        if "loss_type" not in cfg.document:
+            explanation += f"; loss_type = {cfg.args.loss_type!r} set by trlx"
+        return override, f"forced by --strategy; {explanation}"
+    explanation = f"{needs}, smallest GPU has {smallest / 2**30:.1f} GiB"
     strategy = override if override is not None else ("ddp" if need < smallest else "fsdp")
     if strategy == "fsdp":
         world = len(physical)
@@ -137,17 +161,27 @@ def _child_env(**extra):
     return dict(os.environ, COLUMNS=str(shutil.get_terminal_size().columns), **extra)
 
 
-# Starts one worker per selected device over the supervisor's resolved snapshot.
+# The CUDA_VISIBLE_DEVICES value of each worker, in rank order: one worker
+# per selected device, except model-parallel, whose single worker sees every
+# selected device (SPEC 2.5). The length is the worker count.
+def worker_devices(strategy, physical):
+    if strategy == config_mod.MODEL_PARALLEL:
+        return [",".join(physical)]
+    return list(physical)
+
+
+# Starts the workers over the supervisor's resolved snapshot.
 # The collector drains feedback and raw output into log.txt. With one
-# device no distributed variables are set, so accelerate runs single-process.
+# worker no distributed variables are set, so accelerate runs single-process.
 # Complete the cohort before propagating Ctrl+C: a subset cannot rendezvous.
 @processes.defer_interrupt()
 def spawn(method, config_path, strategy, physical, collector, *, force=False, no_staging=False,
           discard_grad_norm_above=None):
-    world = len(physical)
+    devices = worker_devices(strategy, physical)
+    world = len(devices)
     port = _free_port() if world > 1 else None
     procs = []
-    for rank, device in enumerate(physical):
+    for rank, device in enumerate(devices):
         env = _child_env(CUDA_VISIBLE_DEVICES=device)
         # The worker control thread owns communicator abort and observes NCCL errors.
         # PyTorch's experimental abort API forbids competing watchdog cleanup.
