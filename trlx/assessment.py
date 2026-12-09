@@ -164,11 +164,18 @@ def run_metrics_report(method, records, *, completed_steps, planned_steps, range
                 history=history, notices=notices)
 
 
+# Evaluation history metrics that also show a Change against the previous
+# evaluation row (SPEC 2.11).
+_HISTORY_CHANGE_KEYS = ("eval_loss",)
+
+
 # Every ordinary evaluation by step, with each selected metric's value and its
 # difference from the step-zero baseline. `metrics` is [(key, percentage)]. A
 # missing or non-finite value is None, and so is every difference when step zero
 # holds no finite value: as in the recap, only the step-zero evaluation is a
-# baseline. The last record wins at a repeated step.
+# baseline. The last record wins at a repeated step. A metric in
+# _HISTORY_CHANGE_KEYS also gets `changes`: its difference from the previous
+# evaluation row, None on the first row and when either side is None.
 def _evaluation_history(records, metrics):
     by_step = {r["step"]: r.get("log", {}) for r in records if r.get("eval") and not r.get("quality")}
 
@@ -177,13 +184,20 @@ def _evaluation_history(records, metrics):
         return raw if _finite(raw) else None
 
     rows = []
-    for step in sorted(by_step):
+    steps = sorted(by_step)
+    for index, step in enumerate(steps):
         values = {key: value(step, key) for key, _ in metrics}
         deltas = {key: values[key] - value(0, key)
                   if values[key] is not None and 0 in by_step and value(0, key) is not None else None
                   for key, _ in metrics}
-        rows.append(dict(step=step, values=values, deltas=deltas))
-    return dict(metrics=[dict(key=key, percentage=percentage) for key, percentage in metrics], rows=rows)
+        # Change compares adjacent evaluation rows only: a failed measurement is
+        # never bridged by an older finite value.
+        changes = {key: values[key] - value(steps[index - 1], key)
+                   if index and values[key] is not None and value(steps[index - 1], key) is not None else None
+                   for key, _ in metrics if key in _HISTORY_CHANGE_KEYS}
+        rows.append(dict(step=step, values=values, deltas=deltas, changes=changes))
+    return dict(metrics=[dict(key=key, percentage=percentage, change=key in _HISTORY_CHANGE_KEYS)
+                         for key, percentage in metrics], rows=rows)
 
 
 # A recap preserves the actual first/last records, including failed endpoints.

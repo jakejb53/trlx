@@ -843,8 +843,10 @@ _HISTORY_WIDTH = 120
 
 
 # One row per evaluation: its step, then each selected metric with its Baseline Δ
-# (difference from step zero). Headers drop the `eval_` prefix because every
-# column is an evaluation metric. Metric pairs that do not fit _HISTORY_WIDTH
+# (difference from step zero). A metric the history marks with `change` also
+# has a Change column (difference from the previous evaluation row) between the
+# two. Headers drop the `eval_` prefix because every column is an evaluation
+# metric. A metric's columns stay together; those that do not fit _HISTORY_WIDTH
 # continue in further column groups, each repeating the step column. Returns no
 # lines when the run has no evaluation or no selected evaluation metric.
 def _history_lines(history):
@@ -862,14 +864,20 @@ def _history_lines(history):
     pairs = []
     for metric in history["metrics"]:
         key, percentage = metric["key"], metric["percentage"]
-        pairs.append(([key.removeprefix("eval_"), *(cell(row["values"][key], percentage, False)
-                                                    for row in history["rows"])],
-                      ["Baseline Δ", *(cell(row["deltas"][key], percentage, True) for row in history["rows"])]))
+        columns = [[key.removeprefix("eval_"), *(cell(row["values"][key], percentage, False)
+                                                 for row in history["rows"])]]
+        if metric["change"]:
+            # The first row has no previous evaluation, so its cell is blank;
+            # a later row with a missing side says so.
+            columns.append(["Change", *("" if index == 0 else cell(row["changes"][key], percentage, True)
+                                        for index, row in enumerate(history["rows"]))])
+        columns.append(["Baseline Δ", *(cell(row["deltas"][key], percentage, True) for row in history["rows"])])
+        pairs.append(columns)
 
     def width(column):
         return max(map(len, column))
 
-    # Greedy grouping keeps a metric beside its own Baseline Δ.
+    # Greedy grouping keeps a metric beside its own Change and Baseline Δ.
     groups, current, used = [], [], 2 + width(steps)
     for pair in pairs:
         needed = sum(2 + width(column) for column in pair)

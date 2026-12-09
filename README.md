@@ -703,7 +703,8 @@ training metrics remain in `metrics.jsonl`. Startup shows only problems, includi
 Every evaluation and completion shows factual metric comparisons, an evaluation history, and
 training/evaluation charts of the method's headline pair, without assessment prose or tuning advice.
 The evaluation history has one row per evaluation: its step, then each evaluation metric of the
-comparison with its `Baseline Δ` from step zero. It is up to 120 columns wide, and further metrics
+comparison with its `Baseline Δ` from step zero. The `loss` column also has `Change`, its difference
+from the previous evaluation. It is up to 120 columns wide, and further metrics
 continue in a second group. The two charts occupy 100 columns with 13 plot rows;
 each uses its own observed Y range and the complete run through the current optimizer step, including
 resume history. Missing data is explicit; non-finite measurements break chart lines.
@@ -735,16 +736,16 @@ Metrics — step 320/658
   Evaluation token accuracy  41.94% (step 280)   42.03% (step 320)   +0.08 pp
 
 Evaluation history
-  eval   loss  Baseline Δ  mean_token_accuracy  Baseline Δ
-     0  3.048      +0.000               40.55%    +0.00 pp
-    40  2.950      -0.099               41.59%    +1.05 pp
-    80  2.954      -0.094               41.53%    +0.98 pp
-   120  2.953      -0.096               41.52%    +0.97 pp
-   160  2.946      -0.103               41.53%    +0.98 pp
-   200  2.937      -0.111               41.67%    +1.13 pp
-   240  2.928      -0.120               41.76%    +1.21 pp
-   280  2.918      -0.130               41.94%    +1.40 pp
-   320  2.910      -0.138               42.03%    +1.48 pp
+  eval   loss  Change  Baseline Δ  mean_token_accuracy  Baseline Δ
+     0  3.048              +0.000               40.55%    +0.00 pp
+    40  2.950  -0.098      -0.099               41.59%    +1.05 pp
+    80  2.954  +0.004      -0.094               41.53%    +0.98 pp
+   120  2.953  -0.001      -0.096               41.52%    +0.97 pp
+   160  2.946  -0.007      -0.103               41.53%    +0.98 pp
+   200  2.937  -0.009      -0.111               41.67%    +1.13 pp
+   240  2.928  -0.009      -0.120               41.76%    +1.21 pp
+   280  2.918  -0.010      -0.130               41.94%    +1.40 pp
+   320  2.910  -0.008      -0.138               42.03%    +1.48 pp
 
                   TRAINING LOSS                                     EVALUATION LOSS                 
   3.077 |* *          *             *           |    3.048 |*                                      |
@@ -783,16 +784,16 @@ Metrics — step 160/178
   eval_loss                   0.437214 (step 140)  0.43373 (step 160)    -0.00348377 (-0.797%)
 
 Evaluation history
-  eval  rewards/margins  Baseline Δ  rewards/chosen  Baseline Δ  rewards/rejected  Baseline Δ   loss  Baseline Δ
-     0            0.000      +0.000           0.000      +0.000             0.000      +0.000  0.542      +0.000
-    20            0.374      +0.374          -1.184      -1.184            -1.558      -1.558  0.515      -0.027
-    40            2.086      +2.086          -3.783      -3.783            -5.869      -5.869  0.524      -0.019
-    60            1.241      +1.241          -1.223      -1.223            -2.465      -2.465  0.476      -0.067
-    80            1.775      +1.775          -1.327      -1.327            -3.102      -3.102  0.472      -0.070
-   100            2.056      +2.056          -1.369      -1.369            -3.426      -3.426  0.463      -0.080
-   120            1.948      +1.948          -1.202      -1.202            -3.150      -3.150  0.456      -0.086
-   140            1.782      +1.782          -0.828      -0.828            -2.610      -2.610  0.437      -0.105
-   160            2.379      +2.379          -0.991      -0.991            -3.370      -3.370  0.434      -0.109
+  eval  rewards/margins  Baseline Δ  rewards/chosen  Baseline Δ  rewards/rejected  Baseline Δ   loss  Change  Baseline Δ
+     0            0.000      +0.000           0.000      +0.000             0.000      +0.000  0.542              +0.000
+    20            0.374      +0.374          -1.184      -1.184            -1.558      -1.558  0.515  -0.027      -0.027
+    40            2.086      +2.086          -3.783      -3.783            -5.869      -5.869  0.524  +0.009      -0.019
+    60            1.241      +1.241          -1.223      -1.223            -2.465      -2.465  0.476  -0.048      -0.067
+    80            1.775      +1.775          -1.327      -1.327            -3.102      -3.102  0.472  -0.004      -0.070
+   100            2.056      +2.056          -1.369      -1.369            -3.426      -3.426  0.463  -0.009      -0.080
+   120            1.948      +1.948          -1.202      -1.202            -3.150      -3.150  0.456  -0.007      -0.086
+   140            1.782      +1.782          -0.828      -0.828            -2.610      -2.610  0.437  -0.019      -0.105
+   160            2.379      +2.379          -0.991      -0.991            -3.370      -3.370  0.434  -0.003      -0.109
 
               TRAINING REWARD MARGIN                            EVALUATION REWARD MARGIN            
   6.664 |                      *                |    2.379 |                                      *|

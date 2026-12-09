@@ -427,7 +427,9 @@ evaluation starts at the step-zero baseline. Missing/non-finite values remain un
 observations remain explicit after recovery.
 Every report with an ordinary evaluation contains an evaluation history: one row per evaluation by step,
 with each evaluation metric of the recap and its `Baseline Δ` against step zero, unavailable without a
-finite step-zero value. `kto` reports always include evaluation and training entropy in the recap, so the
+finite step-zero value. `loss` also has a `Change` column before its `Baseline Δ`: the difference from the
+previous evaluation row, blank on the first row and unavailable when either value is not finite.
+`kto` reports always include evaluation and training entropy in the recap, so the
 history has an entropy column. Headers omit the `eval_` prefix. The table is at most 120 columns; further metrics
 continue in column groups that repeat the step column. No row limit applies.
 Every report contains training and evaluation ASCII charts of the headline pair (§2.4) spanning step zero
