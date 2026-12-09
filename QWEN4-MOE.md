@@ -29,16 +29,12 @@ solution. All figures are for Qwen4-35B-A3B on two 95 GiB GPUs with `transformer
 
 Qwen4 MoE is separate from the dense Qwen4 architecture, which this file does not cover.
 
-## 1. The model class is in `transformers`, from 5.26.0
+## 1. `transformers` 5.27.0 is required
 
-**Difference.** The architecture is part of `transformers`: `Qwen4MoeForCausalLM` for text and
-`Qwen4MoeForConditionalGeneration` for image and video input. Both arrived in 5.26.0.
-
-**Problem.** trlx pinned `transformers` 5.17.0, which predates the architecture.
-
-**Solution.** `pyproject.toml` pins `transformers==5.27.0`. Every result in this file was
-measured with it. 5.27.0 also contains fixes for this architecture, among them "Fix CPU and
-disk offload of Qwen4-Exp and Qwen4 MoE" (#51715). trlx was not run with 5.26.0.
+The architecture is part of `transformers`: `Qwen4MoeForCausalLM` for text and
+`Qwen4MoeForConditionalGeneration` for image and video input. trlx pins 5.27.0, and every
+result in this file was measured with it. The classes exist from 5.26.0; trlx was not run
+with that version.
 
 ## 2. The tokenizer is a reference implementation in Python
 
@@ -184,33 +180,44 @@ trlx uses only its `reasoning_content` field and that field's markers. A relativ
 resolves against the directory of the config file. The template is not written to checkpoints
 or merged models.
 
-## 5. LoRA adapts a small part of the weights
+## 5. What LoRA `all-linear` adapts
 
-The routed experts and the routers are plain parameter tensors, not linear modules, and the
-n-gram table is an embedding. LoRA with `all-linear` reaches none of them. Its 714 target
-modules, 63,478,912 trainable parameters at rank 16, are in the attention projections, the
-shared experts, the PLE projections, the hyper-connections, and the vision tower: 602 in
-`model.language_model.layers`, 2 in `hyper_connection_mixer`, 108 in `model.visual.blocks`,
-and 2 in `model.visual.merger`. Use `--lora-target-modules` to exclude the vision tower.
+`all-linear` adapts 714 linear modules: 604 in the language model and 110 in the vision
+tower. In the language model they are the attention projections, the shared experts, the PLE
+projections, and the hyper-connections. The routed experts are stored as parameter tensors,
+not as linear modules, so LoRA does not adapt them.
 
-## Other properties
+To train text only, exclude the vision tower:
 
-- **Kernel.** Without the `causal_conv1d` package, `causal_conv1d_fn` uses a reference
-  implementation that is correct and much slower. The linear-attention layers and the PLE use it.
-- **Router loss.** `output_router_logits` is false in the model config, so no load-balancing
-  loss is part of training.
-- **End token.** The tokenizer's end token is `<|im_end|>` (248046) and the model config has
-  248044. `transformers` aligns them at the start of training and prints a warning.
-- **BF16 rounding.** The same tokens give different outputs at a different sequence length: a
-  row's loss moved by up to 0.08 in our measurement. Compare losses only between runs with the
-  same rows and batch shapes.
+```sh
+--lora-target-modules '.*\.language_model\..*(proj(_[abz]|_qkv)?|weight(_up|_down)?|shared_expert_gate)'
+```
+
+This selects the same 604 language modules: 55,524,992 trainable parameters at rank 16,
+against 63,478,912 with `all-linear`.
+
+## Warnings printed during a run
+
+- **`causal_conv1d_fn` is falling back to its reference PyTorch implementation.** No action
+  is needed. The `causal_conv1d` package is installed. The message comes from one convolution
+  in the PLE, which uses a dilation that the package does not support. The whole PLE layer
+  takes 1.5% of a forward pass.
+- **The tokenizer has new PAD/BOS/EOS tokens.** `transformers` writes the tokenizer's end
+  token, `<|im_end|>` (248046), into the model's text config, which had 248044. Training, loss
+  evaluation, and merged models are not affected. Generation in batches with left padding
+  during a run is affected: the n-gram lookup resets its context at padding with this value,
+  so the first tokens of a left-padded row get a different context than at inference. In trlx
+  this applies to independent quality checks with a generative preset and a
+  `quality_batch_size` above 1. With a batch size of 1 no row is padded. Synthetic evaluation
+  and `replay-build` generate one row at a time and are not affected.
 
 ## Warnings and limits
 
 - **Do not use `--packing` or `--padding-free`.** TRL marks row boundaries only by restarted
   position ids. This model then treats a packed block as one sequence, so each later row is
-  trained with the earlier rows as context. The model separates packed rows only when it
-  receives `seq_idx` and the `causal_conv1d` package is installed; TRL sends no `seq_idx`.
+  trained with the earlier rows as context. The model can separate packed rows only when
+  it receives `seq_idx` and its PLE convolution runs on a hub kernel; TRL sends no `seq_idx`,
+  and trlx does not enable hub kernels.
 - **Answer-only data needs `reasoning_effort` `off`.** Without reasoning, the encoder renders
   `<think></think>` under "Reasoning effort is set to high." Give each such row a
   `chat_template_kwargs` column with `{"reasoning_effort": "off"}`, which renders
@@ -233,7 +240,10 @@ and 2 in `model.visual.merger`. Use `--lora-target-modules` to exclude the visio
 | Architecture values | `config.json` and `README.md` of `Qwen/Qwen4-35B-A3B`; the installed model file | 2026-12-08 |
 | The tokenizer statements | `README-tokenizer.md` of the original; the three Python files, identical in the original and the trained checkpoint | 2026-12-08 |
 | `qwen4-response.json` equals Qwen's template and gives the same tokens and labels as the earlier hand-written file | Comparison with the original file; reasoning preparation of 155 rows in both loss modes | 2026-12-08 |
-| Packing mixes rows; the model is causal; the BF16 rounding figure | A tiny model of the same class in 32-bit floats; one pair of rows on the real model | 2026-12-08 |
+| Packing mixes rows; the model is causal | A tiny model of the same class in 32-bit floats; one pair of rows on the real model | 2026-12-08 |
+| The end-token value changes outputs only with left padding | A tiny model of the same class in 32-bit floats; `_generate_batch` in `trlx/quality.py` | 2026-12-08 |
+| The LoRA pattern selects 604 language modules and no vision module | PEFT on the model's structure | 2026-12-08 |
+| The PLE layer takes 1.5% of a forward pass | Timing on the real model, batch 2 × 2,048 | 2026-12-08 |
 | Rendering of rows without reasoning at each effort level | The model's tokenizer | 2026-12-08 |
 | The experts figure | Arithmetic from `config.json`, not measured | 2026-12-08 |
 | Release statements | Release notes of `transformers` 5.26.0 and 5.27.0, PyTorch 2.14.0 to 2.15.0 | 2026-12-08 |
