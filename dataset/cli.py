@@ -222,6 +222,12 @@ def _cmd_chat(args):
             raise DatasetError("--api-key names an environment variable, not the key itself; "
                                "the selected variable is unset or empty. Export the key in that variable "
                                "and pass its name, or omit --api-key if authentication is not required")
+    # A bad Context must fail here: pass 2 would otherwise find it after pass 1 is paid for.
+    context = []
+    if args.context_file is not None:
+        from dataset import authoring
+
+        context = authoring.read_context_file(args.context_file)
     q_url, q_model = args.questions_endpoint, args.questions_model
     a_url = args.answers_endpoint if args.answers_endpoint else q_url
     a_model = args.answers_model if args.answers_model else q_model
@@ -242,7 +248,7 @@ def _cmd_chat(args):
         load_prompt(args.questions_prompt, required=("n", "chunk"), allowed=("n", "chunk")),
         load_prompt(args.answers_prompt, required=("chunk", "question"), allowed=("chunk", "question")),
         args.concurrency, args.strip_reasoning_tags, exclude_reasoning=args.exclude_reasoning,
-        eval_n=args.eval_n, progress=args.progress,
+        eval_n=args.eval_n, context=context, progress=args.progress,
     )
     for s in skipped:
         print(f"skipped {s}", file=sys.stderr)
@@ -479,14 +485,7 @@ def _cmd_generate(args):
         raise DatasetError("stdin: context is supplied only through optional --context-file PATH")
     body = authoring.validate(authoring.Generation, value)
     if args.context_file is not None:
-        try:
-            with open(args.context_file, encoding="utf-8") as stream:
-                context = authoring.read_json(stream, args.context_file)
-        except (OSError, ValueError) as error:
-            raise DatasetError(f"{args.context_file}: cannot open Context file: {error}") from None
-        if not isinstance(context, list) or any(not isinstance(message, dict) for message in context):
-            raise DatasetError(f"{args.context_file}: Context must be a JSON array of message objects")
-        body.context = context
+        body.context = authoring.read_context_file(args.context_file)
     # Resolve only after type validation; neither request values nor secrets enter diagnostics.
     if body.api_key:
         if "=" in body.api_key or "\0" in body.api_key:
@@ -803,7 +802,9 @@ def build_parser():
             "Omit the answers flags to reuse the questions endpoint for both passes. Duplicate\n"
             "questions across chunks are dropped, first occurrence kept; empty answers are\n"
             "reported and skipped. --eval-n sends the last N questions of each chunk to --eval-out\n"
-            "for held-out evaluation with the same distribution as the training rows.\n\n"
+            "for held-out evaluation with the same distribution as the training rows.\n"
+            "--context-file sends a JSON messages array before each answer request, as dataset\n"
+            "generate does; build one with dataset context.\n\n"
             "Reasoning the endpoint returns separately is kept in a reasoning column, which\n"
             "trlx sft --include-reasoning can train on. Reasoning inline in the answer text is an\n"
             "error unless --strip-reasoning-tags removes it. Completion length is controlled by\n"
@@ -851,6 +852,10 @@ def build_parser():
                         "[[...]] includes its text when all enclosed placeholders have values; "
                         "default: ./prompts/chat-answers.prompt relative to the working directory; missing files "
                         "fail; run trlx init to create defaults or supply a file; no built-in fallback")
+    answers.add_argument("--context-file", metavar="PATH",
+                   help="UTF-8 JSON array of message objects, sent unchanged before the user message of every "
+                        "answer request; question requests do not receive it; not written to output rows; "
+                        "relative to the working directory; default: no Context")
     requests = p.add_argument_group("requests and credentials (both passes)")
     requests.add_argument("--concurrency", type=int, default=ENDPOINT_CONCURRENCY, metavar="REQUESTS",
                    help=f"maximum simultaneous API requests per pass; integer >= 1; default: {ENDPOINT_CONCURRENCY}")

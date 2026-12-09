@@ -67,8 +67,11 @@ def parse_questions(reply, n):
 
 # Runs both passes. Returns (training, evaluation, skipped); skipped lists messages for
 # chunks that yielded no questions, duplicate questions, and empty answers.
+# `context` is a list of message objects sent unchanged before every answer request;
+# question requests and output rows never carry it.
 def build(text, max_tokens, n, questions_endpoint, answers_endpoint, questions_prompt,
-          answers_prompt, concurrency, strip_reasoning_tags=False, *, exclude_reasoning=False, eval_n=0, progress=None):
+          answers_prompt, concurrency, strip_reasoning_tags=False, *, exclude_reasoning=False, eval_n=0,
+          context=(), progress=None):
     if not isinstance(eval_n, int) or isinstance(eval_n, bool) or not 0 <= eval_n < n:
         raise DatasetError("--eval-n must be an integer >= 0 and smaller than --n")
     with stage(progress, "chunking source text") as activity:
@@ -107,7 +110,7 @@ def build(text, max_tokens, n, questions_endpoint, answers_endpoint, questions_p
             evaluation_questions.update(retained[-eval_n:])
 
     requests = [
-        [{"role": "user", "content": fill(answers_prompt, chunk=chunks[i], question=q)}]
+        [*context, {"role": "user", "content": fill(answers_prompt, chunk=chunks[i], question=q)}]
         for i, q in pairs
     ]
     replies = answers_endpoint.complete_many_full(requests, concurrency, progress=progress, label="answers")

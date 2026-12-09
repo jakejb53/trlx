@@ -103,6 +103,20 @@ def read_json(stream, source):
         raise DatasetError(f"{source}: cannot read UTF-8 JSON with finite representable numbers") from None
 
 
+# Load a Context for requests that send it unchanged. Only the array-of-objects shape is checked:
+# message fields belong to the endpoint, so tool-call structure is not validated here
+# (context_builder.validate_context does that for files it edits).
+def read_context_file(path):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            context = read_json(stream, path)
+    except (OSError, ValueError) as error:
+        raise DatasetError(f"{path}: cannot open Context file: {error}") from None
+    if not isinstance(context, list) or any(not isinstance(message, dict) for message in context):
+        raise DatasetError(f"{path}: Context must be a JSON array of message objects")
+    return context
+
+
 # One output has no persistent state; provider-owned context fields pass through unchanged.
 def generate(body, *, progress=None):
     if not body.model.strip() or not body.user.strip():

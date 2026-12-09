@@ -647,6 +647,11 @@ are defined in `SPEC-context-packages.md`.
 `chat --exclude-reasoning` omits the separate `reasoning` column. Its default is false.
 It is independent of `--strip-reasoning-tags` and does not disable endpoint reasoning.
 
+`chat --context-file PATH` reads a UTF-8 JSON array of message objects and sends it unchanged
+before the user message of every answer request. Question requests do not receive it. The file
+is read before any request; an unreadable file or another shape is an error. Output rows do not
+contain it. Omission means no Context.
+
 `chat` always removes exact duplicate questions across all chunks before answer generation,
 after list-marker and surrounding-whitespace cleanup. Keep the first occurrence in source
 order and report each removal. Case, internal whitespace, and punctuation remain significant.
