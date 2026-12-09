@@ -2,6 +2,7 @@
 
 import copy
 import string
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -217,6 +218,107 @@ class DeepSeekV4EncodingTests(unittest.TestCase):
             loaded = model.load_processor(spec)
         self.assertIs(loaded, processor)
         self.assertTrue(chat_encoding.is_non_jinja(loaded))
+
+
+# Stand-in for a tokenizer that ships its encoder as model code: one token per character.
+class EncoderTokenizer:
+    def tokenize_segment(self, text):
+        return [ord(character) for character in text]
+
+
+# Stand-in for the model's encoder. The adapter finds it by this class name in the tokenizer's
+# module and reads only `encode` and `to_tokens_and_labels`. Segments are (text, trainable).
+class Qwen4ChatEncoder:
+    def __init__(self, tok):
+        self.tok = tok
+
+    def encode(self, messages, tools=None, *, add_generation_prompt=False, reasoning_effort=None):
+        segments = []
+        for message in messages:
+            segments.append((f"<{message['role']}>", False))
+            if message["role"] == "assistant":
+                # Like the real encoder, an empty think block carries no loss with the effort off.
+                segments.append(("</think>", reasoning_effort != "off"))
+            segments.append((message["content"], message["role"] == "assistant"))
+        return segments
+
+    def to_tokens_and_labels(self, segments):
+        ids, labels = [], []
+        for text, trainable in segments:
+            tokens = self.tok.tokenize_segment(text)
+            ids.extend(tokens)
+            labels.extend(tokens if trainable else [-100] * len(tokens))
+        return ids, labels
+
+
+# Stand-in for the model's processor: it renders through the encoder, emits a batch dimension,
+# and refuses both Jinja templates and mask requests, as the Qwen4 processor does.
+class EncoderProcessor:
+    encoder_cls = Qwen4ChatEncoder
+
+    def __init__(self):
+        self.tokenizer = EncoderTokenizer()
+        self.chat_template = None
+        self.extra_tokens = []
+
+    def apply_chat_template(self, conversation, chat_template=None, tokenize=False, return_dict=False, **kwargs):
+        if chat_template is not None or self.chat_template is not None:
+            raise ValueError("no Jinja template")
+        if kwargs.pop("return_assistant_tokens_mask", False):
+            raise NotImplementedError("no assistant masks")
+        # The class is read through its own name here, so a test can remove the module name
+        # the adapter looks up without breaking this renderer.
+        encoder = self.encoder_cls(self.tokenizer)
+        ids, _ = encoder.to_tokens_and_labels(encoder.encode(conversation, **kwargs))
+        return {"input_ids": [ids + self.extra_tokens]}
+
+
+class Qwen4MoeMaskTests(unittest.TestCase):
+    messages = [{"role": "user", "content": "question"}, {"role": "assistant", "content": "answer"}]
+
+    def adapted(self):
+        config = SimpleNamespace(architectures=[chat_encoding.QWEN4_MOE_ARCHITECTURES[0]])
+        return chat_encoding.adapt_processor(EncoderProcessor(), config)
+
+    def trained_text(self, processor, **kwargs):
+        encoded = processor.apply_chat_template(self.messages, tokenize=True, return_dict=True,
+                                                return_assistant_tokens_mask=True, **kwargs)
+        (ids,), (mask,) = encoded["input_ids"], encoded["assistant_masks"]
+        self.assertEqual(len(ids), len(mask))
+        return "".join(chr(token) for token, flag in zip(ids, mask, strict=True) if flag)
+
+    # The mask is the encoder's trainable flags on the processor's own ids, with rendering options forwarded.
+    def test_mask_follows_encoder_labels(self):
+        processor = self.adapted()
+        self.assertTrue(chat_encoding.is_non_jinja(processor))
+        self.assertEqual(self.trained_text(processor), "</think>answer")
+        self.assertEqual(self.trained_text(processor, reasoning_effort="off"), "answer")
+        plain = processor.apply_chat_template(self.messages, tokenize=True, return_dict=True)
+        self.assertNotIn("assistant_masks", plain)
+
+    # Ids the encoder does not reproduce must fail: a mask for other tokens would be a guess.
+    def test_token_mismatch_is_an_error(self):
+        processor = self.adapted()
+        processor.extra_tokens = [0]
+        with self.assertRaisesRegex(ValueError, "do not match the processor's token ids for conversation 0"):
+            self.trained_text(processor)
+
+    # A model revision without the encoder class fails at the mask request and names the requirement.
+    def test_missing_encoder_is_an_error(self):
+        processor = self.adapted()
+        with patch.object(sys.modules[__name__], "Qwen4ChatEncoder", SimpleNamespace):
+            with self.assertRaisesRegex(ValueError, "Qwen4ChatEncoder.encode and .to_tokens_and_labels"):
+                processor.apply_chat_template(self.messages, tokenize=True, return_dict=True,
+                                              return_assistant_tokens_mask=True)
+
+    # The trainer capability marker never reaches a processor that rejects Jinja templates.
+    def test_capability_marker_is_hidden_from_the_processor(self):
+        processor = self.adapted()
+        with chat_encoding.trainer_capabilities(processor):
+            self.assertIsNotNone(processor.chat_template)
+            self.assertEqual(self.trained_text(processor, chat_template=processor.chat_template), "</think>answer")
+            self.assertIsNotNone(processor.chat_template)
+        self.assertIsNone(processor.chat_template)
 
 
 if __name__ == "__main__":

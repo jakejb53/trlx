@@ -2,6 +2,8 @@
 
 import contextlib
 import copy
+import inspect
+import sys
 import types
 from collections.abc import Callable
 
@@ -12,6 +14,11 @@ from trlx import deepseek_v4_encoding
 
 
 DEEPSEEK_V4_ARCHITECTURE = "DeepseekV4ForCausalLM"
+# Qwen4 MoE ships its chat encoder as model code; trlx adds only the assistant mask (QWEN4-MOE.md).
+QWEN4_MOE_ARCHITECTURES = ("Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration")
+# The encoder class the Qwen4 tokenizer module exposes, and the two methods the mask needs.
+_QWEN4_ENCODER_CLASS = "Qwen4ChatEncoder"
+_QWEN4_ENCODER_METHODS = ("encode", "to_tokens_and_labels")
 _ADAPTER_ATTRIBUTE = "_trlx_chat_encoding"
 _ORIGINAL_RESPONSE_ATTRIBUTE = "_trlx_original_response_template"
 # TRL inspects this string during SFT construction even though rendering is owned by Python.
@@ -261,31 +268,129 @@ def _apply_deepseek_v4_template(
     return encoded
 
 
-# The architecture registry is the only place model metadata selects a non-Jinja implementation.
-def adapt_processor(processor, model_config):
-    architectures = getattr(model_config, "architectures", None) or []
-    if DEEPSEEK_V4_ARCHITECTURE not in architectures:
-        return processor
+# The encoder is model code loaded with the tokenizer, so it is found in the tokenizer's own
+# module. A model revision without the expected class or methods fails here, at the mask
+# request, and never yields an unverified mask.
+def _qwen4_encoder(processor):
+    tokenizer = getattr(processor, "tokenizer", processor)
+    module = sys.modules.get(type(tokenizer).__module__)
+    encoder_cls = getattr(module, _QWEN4_ENCODER_CLASS, None)
+    missing = [name for name in _QWEN4_ENCODER_METHODS if not callable(getattr(encoder_cls, name, None))]
+    if encoder_cls is None or missing:
+        raise ValueError(
+            f"Qwen4 MoE assistant masks need {_QWEN4_ENCODER_CLASS}.{' and .'.join(_QWEN4_ENCODER_METHODS)} "
+            f"from the model's tokenizer code ({type(tokenizer).__module__}); this model revision does not "
+            "supply them, so assistant_only_loss is not available")
+    return encoder_cls(tokenizer)
+
+
+# The processor expands each visual placeholder to many tokens that the encoder's labels do not cover.
+def _has_non_text_parts(messages):
+    return any(isinstance(part, dict) and part.get("type") != "text"
+               for message in messages if isinstance(message.get("content"), list)
+               for part in message["content"])
+
+
+# Rendering and token ids stay with the model's own apply_chat_template. This wrapper adds the one
+# thing that method refuses: `assistant_masks`, taken from the trainable flags of the model's
+# encoder (its own SFT mask). The processor rejects any Jinja template, so the trainer capability
+# marker is hidden from it for the duration of the delegated call.
+def _apply_qwen4_moe_template(self, conversation, chat_template=None, **kwargs):
+    if chat_template == _TRAINER_CAPABILITY_TEMPLATE:
+        chat_template = None
+    want_mask = kwargs.pop("return_assistant_tokens_mask", False)
+    if want_mask and not (kwargs.get("tokenize") and kwargs.get("return_dict")):
+        raise ValueError("return_assistant_tokens_mask requires tokenize=True and return_dict=True")
+    batched = (isinstance(conversation, (list, tuple)) and bool(conversation)
+               and isinstance(conversation[0], (list, tuple)))
+    conversations = list(conversation) if batched else [conversation]
+    if want_mask and any(_has_non_text_parts(messages) for messages in conversations):
+        raise ValueError("Qwen4 MoE assistant masks are not available for a conversation with image, video, "
+                         "or audio content")
+    marked = getattr(self, "chat_template", None) == _TRAINER_CAPABILITY_TEMPLATE
+    if marked:
+        self.chat_template = None
+    try:
+        encoded = type(self).apply_chat_template(self, conversation, chat_template=chat_template, **kwargs)
+    finally:
+        if marked:
+            self.chat_template = _TRAINER_CAPABILITY_TEMPLATE
+    if not want_mask:
+        return encoded
+    ids = encoded["input_ids"]
+    rows = ids.tolist() if hasattr(ids, "tolist") else ids
+    # A processor emits a batch dimension even for one conversation; the mask mirrors the ids' shape.
+    nested = bool(rows) and isinstance(rows[0], (list, tuple))
+    rows = list(rows) if nested else [rows]
+    if len(rows) != len(conversations):
+        raise ValueError(f"Qwen4 MoE processor returned {len(rows)} token rows for {len(conversations)} conversations")
+    encoder = _qwen4_encoder(self)
+    # Forward exactly the rendering controls the encoder declares (reasoning effort and the like).
+    accepted = inspect.signature(encoder.encode).parameters
+    options = {key: value for key, value in kwargs.items() if key in accepted and key not in ("messages", "tools")}
+    masks = []
+    for number, (messages, row) in enumerate(zip(conversations, rows, strict=True)):
+        segments = encoder.encode(copy.deepcopy(list(messages)), kwargs.get("tools"), **options)
+        expected, labels = encoder.to_tokens_and_labels(segments)
+        # The mask is valid only for the encoder's own ids; padding, truncation, or a changed
+        # renderer make the two differ, and no alignment is guessed.
+        if list(row) != list(expected):
+            raise ValueError(
+                f"Qwen4 MoE encoder labels do not match the processor's token ids for conversation {number} "
+                f"({len(expected)} encoder tokens, {len(row)} processor tokens); cannot build the assistant mask")
+        masks.append([int(label == token) for token, label in zip(expected, labels, strict=True)])
+    encoded["assistant_masks"] = masks if nested else masks[0]
+    if kwargs.get("return_tensors") is not None:
+        encoded.convert_to_tensors(tensor_type=kwargs["return_tensors"])
+    return encoded
+
+
+# DeepSeek-V4: trlx owns rendering, masks, and the response template.
+def _adapt_deepseek_v4(processor):
     if not isinstance(processor, PreTrainedTokenizerBase):
         raise TypeError("DeepSeek-V4 chat encoding requires a Transformers tokenizer processor")
-    if getattr(processor, _ADAPTER_ATTRIBUTE, None) == "deepseek_v4":
-        return processor
-    setattr(processor, _ADAPTER_ATTRIBUTE, "deepseek_v4")
     setattr(processor, _ORIGINAL_RESPONSE_ATTRIBUTE, getattr(processor, "response_template", None))
     processor.response_template = copy.deepcopy(DEEPSEEK_V4_RESPONSE_TEMPLATE)
     processor.apply_chat_template = types.MethodType(_apply_deepseek_v4_template, processor)
+
+
+# Qwen4 MoE: the model's code owns rendering; the response template stays the operator's (SPEC 2.2).
+def _adapt_qwen4_moe(processor):
+    processor.apply_chat_template = types.MethodType(_apply_qwen4_moe_template, processor)
+
+
+# Architecture name -> (adapter name, installer). The only place model metadata selects an adapter.
+_ADAPTERS = {
+    DEEPSEEK_V4_ARCHITECTURE: ("deepseek_v4", _adapt_deepseek_v4),
+    **{architecture: ("qwen4_moe", _adapt_qwen4_moe) for architecture in QWEN4_MOE_ARCHITECTURES},
+}
+
+
+# The architecture registry is the only place model metadata selects a non-Jinja implementation.
+def adapt_processor(processor, model_config):
+    architectures = getattr(model_config, "architectures", None) or []
+    selected = next((_ADAPTERS[name] for name in architectures if name in _ADAPTERS), None)
+    if selected is None:
+        return processor
+    name, install = selected
+    if getattr(processor, _ADAPTER_ATTRIBUTE, None) == name:
+        return processor
+    install(processor)
+    setattr(processor, _ADAPTER_ATTRIBUTE, name)
     return processor
 
 
-# Explicit Jinja ownership removes the instance method and restores the model's original parser metadata.
+# Explicit Jinja ownership removes the instance method and restores the model's original parser
+# metadata, when the adapter replaced it.
 def remove_adapter(processor):
     if getattr(processor, _ADAPTER_ATTRIBUTE, None) is None:
         return processor
     if "apply_chat_template" in processor.__dict__:
         del processor.__dict__["apply_chat_template"]
-    processor.response_template = getattr(processor, _ORIGINAL_RESPONSE_ATTRIBUTE, None)
+    if hasattr(processor, _ORIGINAL_RESPONSE_ATTRIBUTE):
+        processor.response_template = getattr(processor, _ORIGINAL_RESPONSE_ATTRIBUTE)
+        delattr(processor, _ORIGINAL_RESPONSE_ATTRIBUTE)
     delattr(processor, _ADAPTER_ATTRIBUTE)
-    delattr(processor, _ORIGINAL_RESPONSE_ATTRIBUTE)
     return processor
 
 

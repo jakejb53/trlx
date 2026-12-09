@@ -142,7 +142,9 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
   Registered architecture metadata may also select a bundled Python message encoder when the model has no Jinja
   chat template. The encoder implements the same processor contract for every trainer and shared evaluation path;
   an explicit `chat_template_path` still overrides it. DeepSeek-V4 uses its native encoding automatically, with
-  no reasoning-effort prefix unless explicitly requested. A checkpoint without a sequence-classification class
+  no reasoning-effort prefix unless explicitly requested. For a registered architecture whose model code
+  supplies the encoder, that code renders and tokenizes, and the assistant mask is the encoder's own training
+  labels; labels that do not match the processor's token ids are fatal. A checkpoint without a sequence-classification class
   remains unavailable to `reward` independently of message encoding.
 - `[teacher]`: `distillation` only. Same keys as `[model]`.
 - `[dataset]`:
@@ -271,7 +273,7 @@ measured `eval_loss`, `reward` and `eval_reward` for `grpo` and `rloo`, or `rewa
 `eval_rewards/margins` for `kto` — with `eval_step` identifying the
 evaluation measurement, and `learning_rate`. The pair's evaluation value remains blank until measured
 and is retained across subsequent training rows, resume, and `show`. The learning rate appears on training
-rows only, at six fixed decimals, without a change column; `(w)` leads a rate applied inside the scheduler's
+rows only, at seven fixed decimals, without a change column; `(w)` leads a rate applied inside the scheduler's
 warmup, recorded as `"warmup": true` in `metrics.jsonl`. A scheduler Transformers did not build is reported
 once and its rates are unmarked. `mean_token_accuracy` is labelled `tok_acc`. `kto` line displays also always
 include `entropy` on training rows and `eval_entropy` on evaluation rows, each with its change column, placed

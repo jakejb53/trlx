@@ -95,12 +95,12 @@ def format_change(cell):
     return f"{cell.change:+.3f}"
 
 
-# Learning rates use six fixed decimals so small warmup values stay visible and
+# Learning rates use seven fixed decimals so small warmup values stay visible and
 # every row has the same width. The warmup mark leads, so digits stay aligned.
 def format_rate(cell, warmup):
     if cell.value is None:
         return ""
-    text = f"{cell.value:.6f}" + (OUT_OF_RANGE if cell.out_of_range else "")
+    text = f"{cell.value:.7f}" + (OUT_OF_RANGE if cell.out_of_range else "")
     return WARMUP_MARK + text if warmup else text
 
 

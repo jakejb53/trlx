@@ -715,7 +715,7 @@ prefixes; explicit diagnostics and log lines retain source attribution.
 Line-mode metric tables retain their column headers, use `Change` for differences, and omit repeated legend sentences.
 They show the method's headline pair (`train_loss` and the latest measured `eval_loss`; `reward` and
 `eval_reward` for `grpo` and `rloo`; `rewards/margins` and `eval_rewards/margins` for `kto`), its `eval_step`, and `learning_rate`
-(six decimals, led by `(w)` during warmup) together, including on
+(seven decimals, led by `(w)` during warmup) together, including on
 resume and in `trlx show`. Blank evaluation fields mean no evaluation has been recorded yet.
 
 When ordinary evaluation is enabled, fresh runs measure the starting model at step zero using the

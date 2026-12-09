@@ -49,7 +49,7 @@ it is the recommended tokenizer.
 | Every load of the tokenizer or processor needs the model's code. | `--trust-remote-code` on `trlx sft`. `trlx merge` now accepts `--trust-remote-code` and `--no-trust-remote-code` as well. |
 | The tokenizer needs `tiktoken`. | trlx installs `tiktoken` 0.14.0 as a dependency. |
 | The tokenizer is not a fast tokenizer and returns no offset mappings. Reasoning validation needs them. | trlx derives the offsets from the token ids and fails the row when the ids do not reproduce the rendered conversation. No option is needed. |
-| The processor does not return assistant masks: "return_assistant_tokens_mask is a Jinja-offset feature; use the encoder's render_tokens_and_labels for Qwen4 SFT masks." | None yet. `--assistant-only-loss` is not available. Every token is trained, or use `--reasoning-only-loss`. |
+| The processor does not return assistant masks: "return_assistant_tokens_mask is a Jinja-offset feature; use the encoder's render_tokens_and_labels for Qwen4 SFT masks." | trlx takes the mask from the encoder's own training labels and fails the row when they do not match the processor's token ids. `--assistant-only-loss` works without a further option. |
 
 **Why not the compat tokenizer.** The original model also has a `tokenizer-compat/` directory
 with a conventional tokenizer and a Jinja template. Qwen provides it "for backward
@@ -64,9 +64,12 @@ other token ids than inference uses is not acceptable, so trlx uses the referenc
   `<think></think>` followed by the answer.
 - Message text cannot produce control tokens: a string such as `<think>` in a user message
   stays ordinary text.
-- The encoder has its own training mask, `render_tokens_and_labels`, which excludes the
-  system and user turns, the assistant header, and the opening `<think>`. trlx does not use
-  it and trains every token, including the added system message.
+- The encoder has its own training mask, `render_tokens_and_labels`. `--assistant-only-loss`
+  uses it. In every assistant turn it trains the reasoning text, `</think>`, the answer, tool
+  calls, and `<|im_end|>`. It excludes the system, user, and tool turns, the assistant header,
+  the opening `<think>`, and the newline after `<|im_end|>`. With `reasoning_effort` `off`,
+  the `</think>` of a turn without reasoning is also excluded.
+- Without `--assistant-only-loss`, trlx trains every token, including the added system message.
 
 ## 3. One tensor holds 38.15 GiB
 
@@ -222,7 +225,11 @@ against 63,478,912 with `all-linear`.
   `<think></think>` under "Reasoning effort is set to high." Give each such row a
   `chat_template_kwargs` column with `{"reasoning_effort": "off"}`, which renders
   "Reasoning effort is set to off." This column was not run through a full training.
-- `--assistant-only-loss` is not available (section 2).
+- **`--assistant-only-loss` limits.** It needs `Qwen4ChatEncoder.encode` and
+  `to_tokens_and_labels` from the model's tokenizer code. Rows with image, video, or audio
+  content are rejected. Together with `--reasoning-only-loss` every row is rejected ("loss mask
+  excludes reasoning tokens"): that mode trains the opening `<think>`, which the encoder's
+  mask excludes. The option was not run through a full training.
 - `trlx verify` outside a run directory and `trlx replay-build` cannot allow the model's code.
   Verification after training is not affected.
 - Not tested with this architecture: methods other than `sft`, and `trlx check`.
@@ -240,6 +247,7 @@ against 63,478,912 with `all-linear`.
 | Architecture values | `config.json` and `README.md` of `Qwen/Qwen4-35B-A3B`; the installed model file | 2026-12-08 |
 | The tokenizer statements | `README-tokenizer.md` of the original; the three Python files, identical in the original and the trained checkpoint | 2026-12-08 |
 | `qwen4-response.json` equals Qwen's template and gives the same tokens and labels as the earlier hand-written file | Comparison with the original file; reasoning preparation of 155 rows in both loss modes | 2026-12-08 |
+| The `--assistant-only-loss` mask, its limits, and unchanged saved processor files | The model's processor without model weights: TRL's `_tokenize` and stop-token check, trlx's data scan and reasoning preparation | 2026-12-08 |
 | Packing mixes rows; the model is causal | A tiny model of the same class in 32-bit floats; one pair of rows on the real model | 2026-12-08 |
 | The end-token value changes outputs only with left padding | A tiny model of the same class in 32-bit floats; `_generate_batch` in `trlx/quality.py` | 2026-12-08 |
 | The LoRA pattern selects 604 language modules and no vision module | PEFT on the model's structure | 2026-12-08 |
