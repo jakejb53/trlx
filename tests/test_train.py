@@ -290,7 +290,7 @@ class Supervisor(unittest.TestCase):
     def test_slow_steps_keep_table_and_final_evaluation_visible(self):
         clock = Mock(return_value=0.0)
         view_class = train.feedback.View
-        self._patch("trlx.train.feedback.View", side_effect=lambda emit: view_class(emit, clock=clock))
+        self._patch("trlx.train.feedback.View", side_effect=lambda emit, **options: view_class(emit, clock=clock, **options))
         # A wide terminal keeps every column in one group; wrapped groups repeat their headings per row.
         self._patch("trlx.train.shutil.get_terminal_size", return_value=os.terminal_size((200, 50)))
         collector = train.feedback.Collector(self.log, pathlib.Path("memory-run/log.txt"))

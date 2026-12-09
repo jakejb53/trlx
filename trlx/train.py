@@ -477,7 +477,8 @@ def _run_job(args, cfg, run_dir, physical, strategy, startup, *, assessment_repo
                 else:
                     failure = _supervise_lines(run_dir, ranges.line_table(cfg.method.name, cfg.ranges),
                                                ranges.headline_keys(cfg.method.name),
-                                               log_path, job, on_display_error, printed=retained)
+                                               log_path, job, on_display_error, printed=retained,
+                                               hide_offline_trust_notice=getattr(args, "hide_offline_trust_notice", False))
             if failure is not None:
                 label, code = failure
                 # Final diagnostics are display work too: a broken stream or
@@ -539,7 +540,9 @@ def _report_display_error(error, log_file, log_path):
 # Line mode: render failures disable only this callback. Job.wait and its
 # process polling stay outside the presentation exception boundary. The collector
 # supplies only current output; retained metrics still supply resume change columns.
-def _supervise_lines(run_dir, range_table, headline, log_path, job, on_display_error, printed=0):
+# `hide_offline_trust_notice` is the per-run display choice handed to the View (SPEC 1.2).
+def _supervise_lines(run_dir, range_table, headline, log_path, job, on_display_error, printed=0,
+                     hide_offline_trust_notice=False):
     metrics_path = run_dir / metrics.FILENAME
     active = True
     primed = False
@@ -557,7 +560,7 @@ def _supervise_lines(run_dir, range_table, headline, log_path, job, on_display_e
             raise BrokenPipeError("training stderr is unavailable")
         print(text, file=sys.stderr, flush=True)
 
-    view = feedback.View(message)
+    view = feedback.View(message, hide_offline_trust_notice=hide_offline_trust_notice)
 
     # Once a read or render fails, do not retry it on subsequent job polls.
     def tick():

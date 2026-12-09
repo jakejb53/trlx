@@ -275,6 +275,12 @@ def build_parser(method=None):
                                        "one run only.",
                            epilog=_training_examples(name))
         _run_options(p, training=True)
+        # CLI only: a supervisor display choice with no config key or snapshot entry. Workers
+        # never receive it, because the supervisor alone filters what the terminal shows.
+        p.add_argument("--hide-offline-trust-notice", action="store_true",
+                       help="Keep the kernels library's 'Skipping publisher trust check ... Hugging Face Hub is in "
+                            "offline mode' warning out of the terminal; it stays in the run's log.txt. Line display "
+                            "only. This run only; not saved in the run config. Default: shown.")
         # Internal: set by the supervisor when spawning worker processes (PLAN.md multi-GPU design).
         p.add_argument("--_rank", type=int, help=argparse.SUPPRESS)
         p.add_argument("--_strategy", choices=["single", *STRATEGIES], help=argparse.SUPPRESS)

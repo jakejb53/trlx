@@ -63,9 +63,11 @@ class LogHandler(logging.Handler):
 
 
 # Own console delivery once while retaining file handlers and configured logger levels.
+# A logger absent from this list reaches the supervisor as raw text through the root
+# handler: no logger identity, no consolidation, and no match by View._log_only.
 def configure_logging(events=None):
     logging.captureWarnings(True)
-    for name in ("transformers", "trl", "py.warnings"):
+    for name in ("transformers", "trl", "py.warnings", "kernels"):
         logger = logging.getLogger(name)
         for handler in list(logger.handlers):
             if isinstance(handler, LogHandler) or (isinstance(handler, logging.StreamHandler)
@@ -441,9 +443,11 @@ class Collector:
 
 class View:
     # State is presentation-only: actual training metric records stay in metrics.jsonl.
-    def __init__(self, emit, *, clock=time.monotonic):
+    # `hide_offline_trust_notice` is the per-run --hide-offline-trust-notice choice (SPEC 1.2).
+    def __init__(self, emit, *, clock=time.monotonic, hide_offline_trust_notice=False):
         self.emit = emit
         self.clock = clock
+        self.hide_offline_trust_notice = hide_offline_trust_notice
         self.last_feedback = clock()
         self.last_notice = self.last_feedback
         self.stages = {}
@@ -456,18 +460,24 @@ class View:
         self.emit(text)
         self.last_feedback = self.clock()
 
-    # Only this precisely identified dependency deprecation is diagnostic-only.
-    @staticmethod
-    def _deprecation(event):
-        return (event.get("logger") == "py.warnings"
-                and "FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated." in event["message"])
+    # Only these precisely identified dependency notices are diagnostic-only: they stay in
+    # log.txt, which the collector writes before display. The deprecation is always hidden;
+    # the skipped publisher trust check is security-relevant, so it is hidden only on request.
+    def _log_only(self, event):
+        logger, message = event.get("logger"), event["message"]
+        if logger == "py.warnings":
+            return "FutureWarning: `torch.distributed.all_gather_into_tensor` is deprecated." in message
+        # The repository name between the two parts varies by model, so it is not matched.
+        return (self.hide_offline_trust_notice and logger == "kernels._internals.hf_hub"
+                and message.startswith("Skipping publisher trust check for ")
+                and message.endswith(" because Hugging Face Hub is in offline mode."))
 
     # Record warning repetitions while immediately showing each new message.
     def consume(self, event):
         source, kind, message = event["source"], event["kind"], event["message"]
         now = self.clock()
         if kind == "warning":
-            if self._deprecation(event):
+            if self._log_only(event):
                 return
             key = (event.get("logger"), event.get("level"), message)
             if key not in self.warnings:
