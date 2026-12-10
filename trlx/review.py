@@ -107,6 +107,8 @@ def _selected(cfg):
             selected.add("dataset.include_reasoning")
         if cfg.dataset.reasoning_only_loss:
             selected.add("dataset.reasoning_only_loss")
+        if cfg.dataset.masked_loss_weight is not None:
+            selected.add("dataset.masked_loss_weight")
     for feature, details in _FEATURES.items():
         if getattr(cfg.args, feature, False):
             selected.update(details)

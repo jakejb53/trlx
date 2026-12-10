@@ -132,6 +132,9 @@ class DatasetSpec:
     response_template: str | None = None
     # Remove rows preparation would truncate instead of truncating them (train.py applies it).
     exclude_truncated_rows: bool = False
+    # Loss weight of real tokens a loss mask excludes, strictly between 0 and 1; None
+    # leaves them excluded (weighted_loss.py applies it, sft only).
+    masked_loss_weight: float | None = None
 
     # Synthetic rows are generated after model placement, but evaluation is enabled now.
     @property
@@ -359,6 +362,8 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
         raise TrlxError(f"{path}: include_reasoning requires preparation of raw messages rows. "
                         "Set skip_prepare_dataset = false in dataset_kwargs so trlx can insert reasoning "
                         "and validate its loss mask; supply messages plus a nonempty reasoning string per row.")
+    if dataset.masked_loss_weight is not None:
+        _masked_loss_weight_settings(path, method_name, args, replay, model_parallel)
     if dataset.synthetic_dataset_eval:
         if isinstance(args.max_length, bool) or not isinstance(args.max_length, int) or args.max_length < 1:
             raise TrlxError(f"{path}: --synthetic-dataset-eval requires a positive --max-length. "
@@ -1044,6 +1049,45 @@ def dataset_ref(path, where, value):
     return DatasetRef(source=m.group(1), is_file=False, split=m.group(2))
 
 
+# masked_loss_weight is implemented for the SFT chunked loss on padded batches only
+# (weighted_loss.py). Each refusal names the setting that excludes it; the two settings
+# that force another loss are named before the generic loss_type message.
+def _masked_loss_weight_settings(path, method_name, args, replay, model_parallel):
+    flag = "--masked-loss-weight / [dataset].masked_loss_weight"
+    remove = "Remove masked_loss_weight, or"
+    if method_name != "sft":
+        raise TrlxError(f"{path}: {flag} is supported only for sft. {remove} use trlx sft.")
+    if replay is not None and replay.kl_coef > 0:
+        raise TrlxError(f"{path}: {flag} cannot be combined with [replay].kl_coef > 0, which needs the nll loss. "
+                        f"{remove} set kl_coef = 0 for plain replay mixing.")
+    if model_parallel:
+        raise TrlxError(f"{path}: {flag} cannot be combined with [run].strategy {MODEL_PARALLEL}, which uses "
+                        f"the nll loss. {remove} select another strategy.")
+    # Imported here: the module needs torch and trl, which only a run with this setting pays for.
+    from trlx import weighted_loss
+
+    if args.loss_type != weighted_loss.SUPPORTED_LOSS:
+        raise TrlxError(f"{path}: {flag} requires loss_type = {weighted_loss.SUPPORTED_LOSS!r}, got "
+                        f"{args.loss_type!r}. {remove} remove --loss-type and the 'loss_type' config entry.")
+    for name in ("packing", "eval_packing", "padding_free"):
+        if getattr(args, name):
+            raise TrlxError(f"{path}: {flag} cannot be combined with {name}: packed and padding-free batches "
+                            f"carry no attention mask to separate masked tokens from padding. {remove} "
+                            f"disable {name}.")
+    # Context and sequence parallelism hand the loss pre-shifted labels, which the weighted
+    # loss does not align its weights to. The value is a table from config or a library object.
+    parallelism = getattr(args, "parallelism_config", None)
+    for name in ("cp_size", "sp_size"):
+        size = parallelism.get(name, 1) if isinstance(parallelism, dict) else getattr(parallelism, name, 1)
+        if size and size > 1:
+            raise TrlxError(f"{path}: {flag} cannot be combined with parallelism_config {name} = {size}: "
+                            f"context and sequence parallelism are not supported by the weighted loss. "
+                            f"{remove} remove {name} from parallelism_config.")
+    # Last, so a setting conflict is reported before a library mismatch. This runs during
+    # config validation, in the supervisor, before any model is loaded.
+    weighted_loss.check_hooks()
+
+
 # Validate the split contract without reading data or guessing its size.
 def _dataset(path, table):
     block = "[dataset]"
@@ -1051,7 +1095,8 @@ def _dataset(path, table):
         raise TrlxError(f"{path}: [dataset].train is no longer supported; use eval_fraction (for example 0.1)")
     _check_keys(path, block, table, ("split", "dataset", "eval_fraction", "dataset_train", "dataset_eval",
                                     "synthetic_dataset_eval", "shuffle_eval_data", "include_reasoning",
-                                    "reasoning_only_loss", "response_template", "exclude_truncated_rows"))
+                                    "reasoning_only_loss", "response_template", "exclude_truncated_rows",
+                                    "masked_loss_weight"))
     split = _require(path, block, table, "split", bool)
     reasoning_only_loss = (_require(path, block, table, "reasoning_only_loss", bool)
                            if "reasoning_only_loss" in table else False)
@@ -1077,6 +1122,17 @@ def _dataset(path, table):
     shuffle =_require(path, block, table, "shuffle_eval_data", bool) if "shuffle_eval_data" in table else False
     exclude_truncated = (_require(path, block, table, "exclude_truncated_rows", bool)
                          if "exclude_truncated_rows" in table else False)
+    # "None" is the CLI's reset of a configured value. The open interval excludes the two
+    # values that already have a plain spelling: 0 is the mask itself, 1 is no mask.
+    masked_loss_weight = table.get("masked_loss_weight")
+    if masked_loss_weight == "None":
+        masked_loss_weight = None
+    if masked_loss_weight is not None:
+        masked_loss_weight = float(_require(path, block, table, "masked_loss_weight", (int, float)))
+        if not 0 < masked_loss_weight < 1:
+            raise TrlxError(f"{path}: --masked-loss-weight / [dataset].masked_loss_weight must be between 0 and 1, "
+                            f"exclusive, got {masked_loss_weight}. It is the loss weight of tokens a loss mask "
+                            "excludes. Remove it to keep them excluded, or remove the loss mask to train them fully.")
     if shuffle and not split:
         raise TrlxError(f"{path}: --shuffle-eval-data requires splitting one dataset; it selects which rows "
                         "are held out, rather than shuffling separate training/evaluation files. "
@@ -1109,7 +1165,8 @@ def _dataset(path, table):
         return DatasetSpec(True, dataset_ref(path, "[dataset].dataset", table["dataset"]), float(fraction), None,
                            shuffle_eval_data=shuffle, include_reasoning=include_reasoning,
                            reasoning_only_loss=reasoning_only_loss, response_template=response_template,
-                           exclude_truncated_rows=exclude_truncated)
+                           exclude_truncated_rows=exclude_truncated,
+                           masked_loss_weight=masked_loss_weight)
     for wrong in ("dataset", "eval_fraction"):
         if wrong in table:
             raise TrlxError(f"{path}: [dataset] split = false uses 'dataset_train' and 'dataset_eval'; '{wrong}' is for split = true. "
@@ -1122,7 +1179,8 @@ def _dataset(path, table):
     return DatasetSpec(False, dataset_ref(path, "[dataset].dataset_train", table["dataset_train"]),
                        None, eval_ref, synthetic, include_reasoning=include_reasoning,
                        reasoning_only_loss=reasoning_only_loss, response_template=response_template,
-                       exclude_truncated_rows=exclude_truncated)
+                       exclude_truncated_rows=exclude_truncated,
+                       masked_loss_weight=masked_loss_weight)
 
 
 # PEFT validates field combinations after nullable CLI/config values are decoded.

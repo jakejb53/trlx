@@ -50,6 +50,13 @@ def batch_summary(batch):
             }
         if name.endswith("labels") and value.device.type == "cpu":
             result[name + "_unmasked_positions"] = int((value != -100).sum())
+        # masked_loss_weight batches (weighted_loss.WEIGHT_KEY): their labels are restored at
+        # every real token, so the split between full and reduced weight is only visible here.
+        if name.endswith("loss_weights"):
+            result[name] = tensor_metadata(value)
+            if value.device.type == "cpu":
+                result[name + "_counts"] = {"full_weight_positions": int((value == 1).sum()),
+                                            "reduced_weight_positions": int(((value > 0) & (value < 1)).sum())}
     if "attention_mask_counts" not in result:
         positions = batch.get("position_ids")
         if isinstance(positions, torch.Tensor) and positions.ndim == 2 and positions.device.type == "cpu":

@@ -222,7 +222,7 @@ class JudgeProgressTest(unittest.TestCase):
                 }, prompt_text="score")
                 cfg = types.SimpleNamespace(
                     args=types.SimpleNamespace(eval_strategy="no"), teacher=None, rewards=[entry], replay=None,
-                    dataset=types.SimpleNamespace(synthetic_dataset_eval=False),
+                    dataset=types.SimpleNamespace(synthetic_dataset_eval=False, masked_loss_weight=None),
                     peft=None, method=types.SimpleNamespace(trainer_cls=trainer_cls),
                 )
                 replies = iter((TimeoutError(), "Score: 9", "Score: 3"))

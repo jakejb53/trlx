@@ -6,7 +6,7 @@ Design rule: do what makes sense, not what the HF/ML ecosystem does.
 
 Design rule: general-purpose. No model family, architecture, module name, path, device, or machine fact is assumed in source or tests. Model facts come from explicit inputs or model metadata; `init` obtains environment facts from hardware inspection. Section 5 records one test model, not assumptions the tools rely on.
 
-Project-specific runtime-default exceptions: absent trainer settings use TRL dataclass defaults; `run_name` uses the output directory's name; checkpoints follow evaluation or save only at completion when evaluation is disabled (§2.2). Flat configs without `[run]` retain the original CLI defaults: all visible GPUs, automatic strategy, line display, and verification enabled. A present `[run]` requires all its keys. Further exceptions: default file paths (`run.toml`, §2.1; dataset prompt files, §3), reward entry weight 1.0 (§2.2), KTO class weights derived for generated data (§2.12), and `dataset` endpoint concurrency, timeout, and retries (§3). Other `trlx` operational defaults are written explicitly by `init`.
+Project-specific runtime-default exceptions: absent trainer settings use TRL dataclass defaults; `run_name` uses the output directory's name; checkpoints follow evaluation or save only at completion when evaluation is disabled (§2.2). Flat configs without `[run]` retain the original CLI defaults: all visible GPUs, automatic strategy, line display, and verification enabled. A present `[run]` requires all its keys. Further exceptions: default file paths (`run.toml`, §2.1; dataset prompt files, §3), reward entry weight 1.0 (§2.2), an absent `masked_loss_weight` (§2.2), KTO class weights derived for generated data (§2.12), and `dataset` endpoint concurrency, timeout, and retries (§3). Other `trlx` operational defaults are written explicitly by `init`.
 
 ## 1. Repository
 
@@ -85,7 +85,8 @@ remain visible. Training `log.txt` includes all evidence, exception chains, and 
 standalone/startup failures include their traceback on stderr without the internal evidence tree.
 No separate diagnostic artifact is created. Credential redaction applies to all report fields.
 Reports never collect frame locals or dataset contents. Diagnostic failures are secondary notes.
-Training/evaluation reports capture batch shapes, CPU token/mask counts when available, and failing
+Training/evaluation reports capture batch shapes, CPU token/mask counts when available (with
+`masked_loss_weight`, also the counts of full-weight and reduced-weight positions), and failing
 module input metadata. OOM reports add parameter dtypes and allocator counters labelled by collection
 time; the original allocation error remains authoritative for failure-time figures. Diagnostics do not
 initialize or synchronize CUDA. Dispatched/split batches retain shape evidence but omit unavailable CPU
@@ -179,6 +180,17 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
     empty, or missing boundary metadata and tokens crossing the selected span are errors. The answer
     can be empty when supported by the template. Default disabled; `--no-reasoning-only-loss` disables
     this objective. Explicitly disabling inclusion conflicts. Snapshots preserve the resolved settings.
+  - SFT `--masked-loss-weight X` / `masked_loss_weight = X`, `0 < X < 1`: every real token a loss mask
+    excludes (assistant-only, completion-only, reasoning-only, or supplied labels) is trained at weight X.
+    Other trained tokens keep weight 1; padding stays excluded. Loss, `mean_token_accuracy`, and `entropy`
+    are means under these weights in training and evaluation; the loss divides by the weight sum wherever
+    the unweighted loss divides by its trained-token count. Dataset preparation, truncation, and the
+    assessment are unchanged.
+    Requires `loss_type = "chunked_nll"`; `packing`, `eval_packing`, `padding_free`, `[replay]` with
+    `kl_coef > 0`, `model-parallel`, context or sequence parallelism, and other methods are errors. trlx replaces TRL's chunked
+    cross-entropy and the trainer's item count for such a run; a library where either has another
+    signature than the pinned one is a fatal error during config validation. `"None"` removes a configured weight. Absent: masked tokens
+    stay excluded.
   - CLI `--dataset` selects the primary source in either mode. Explicit `--dataset-train` or `--dataset-eval` implies `--no-split`, overriding the configured split default; explicit `--split` conflicts. `--no-split` removes fractional-split keys and inherited shuffle selection; without a separate or synthetic evaluation source, it also removes the configured evaluation schedule. Contradictory explicit evaluation options are rejected.
   - SFT CPT `text` rows only: `--synthetic-dataset-eval` / `synthetic_dataset_eval = true` replaces configured splitting and evaluation sources, trains on all primary rows, and retains the evaluation schedule. Explicit CLI `--split`, `--eval-fraction`, or `--dataset-eval` conflicts. The resolved snapshot uses `split = false`, `dataset_train`, and `synthetic_dataset_eval`.
     Generate one factual prose summary per primary row from the loaded model after distributed placement, before the step-zero evaluation or optimizer updates; replay rows are excluded. The positive `max_length` is also the generated-token limit. Full prompts must fit the model context; no silent truncation. Model response templates separate reasoning; unparsed tagged responses, empty summaries, and token-limit exhaustion without EOS are fatal.

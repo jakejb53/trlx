@@ -806,6 +806,14 @@ def add_training_options(parser, method_name):
                         "Implies --include-reasoning; conflicts with --no-include-reasoning. "
                         "Requires the same reasoning/messages rows for training, evaluation, and replay. "
                         "Default: disabled."))
+        wrapper.append(("--masked-loss-weight", "dataset.masked_loss_weight", float | None,
+                        "Loss weight, strictly between 0 and 1, of every real token a loss mask excludes "
+                        "(--assistant-only-loss, --completion-only-loss, --reasoning-only-loss, or supplied "
+                        "labels); other trained tokens keep weight 1. Loss, token accuracy, and entropy are "
+                        "weighted in training and evaluation. Requires the chunked_nll loss; not with "
+                        "--packing, --eval-packing, --padding-free, replay kl_coef > 0, or --strategy "
+                        "model-parallel. "
+                        "None removes a configured weight. Default: unset, masked tokens stay excluded."))
         wrapper.append(("--include-reasoning", "dataset.include_reasoning", bool,
                         "Include a nonempty separate reasoning column in raw messages rows with exactly "
                         "one assistant response. Map in memory to the validated template's native field "

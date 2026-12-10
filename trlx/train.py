@@ -958,6 +958,12 @@ def build_trainer(cfg, model, processor, train_set, eval_set, callbacks, *, prog
     if cfg.rewards is not None:
         # An empty_completion entry needs the group-relative rule in the trainer (SPEC 2.8).
         trainer_cls = rewards.with_empty_completion_rule(trainer_cls, cfg.rewards)
+    if cfg.dataset.masked_loss_weight is not None:
+        # Mask-excluded tokens train at a reduced weight (SPEC 2.2). config.py admits the
+        # setting only for sft with the chunked loss, so this never meets the replay subclass.
+        from trlx import weighted_loss
+
+        trainer_cls = weighted_loss.trainer_class(trainer_cls, cfg.dataset.masked_loss_weight)
     trainer_cls = diagnostics.trainer_class(trainer_cls)
     try:
         with stage(progress, "constructing trainer and preparing datasets", visible=True), synthetic_eval.deferred_evaluation(

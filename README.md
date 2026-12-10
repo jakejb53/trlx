@@ -29,13 +29,17 @@ and combines them with the tools needed before, during, and after training:
 | Need | What trlx provides |
 | --- | --- |
 | Choose a training objective | SFT, DPO, KTO, reward modeling, GRPO, RLOO, and distillation, with trainer settings and per-run overrides. |
-| Fine-tune Qwen4 MoE models | SFT for `qwen4_moe` models, including training on reasoning: the model's 38 GiB n-gram table stays in CPU memory, and Qwen's response template is packaged as `qwen4-response.json`. See [QWEN4-MOE.md](QWEN4-MOE.md). |
+| Fine-tune Qwen4 MoE models | SFT for `qwen4_moe` models, including training on reasoning and assistant-only loss: the model's 38 GiB n-gram table stays in CPU memory, and Qwen's response template is packaged as `qwen4-response.json`. See [QWEN4-MOE.md](QWEN4-MOE.md). |
 | Prepare suitable data | Format conversion, text chunking, reusable source-backed generation Contexts, endpoint-generated Q&A and evaluation summaries, preference pairs, filtering, splitting, mixing, sampling, repair, and statistics. |
 | Check a setup before committing to training | Full dataset inspection, a review of effective tuning settings, and preflight checks for model, adapter, dataset, and trainer compatibility. |
 | Use available GPUs | Hardware-aware initialization, automatic data-parallel or sharded launch, CPU placement of parameters that a model declares as not needing a GPU, a model-parallel strategy for models that do not fit when sharded, and explicit device/strategy overrides without a separate launcher configuration. |
 | See what training is doing | Live metric tables or a full-screen TUI, loss charts, measured progress, complete diagnostic logs, and saved metrics that can be viewed later. |
 | Measure results | Step-zero evaluation, held-out or synthetic evaluation data, and optional independent quality benchmarks with per-example evidence. |
 | Train on reasoning or preserve earlier behavior | Native reasoning inclusion, reasoning-only loss, response templates for models that ship none, and SFT replay with optional KL regularization. |
+| Weight prompt and response tokens differently | A loss weight between 0 and 1 for the tokens a loss mask excludes, for example prompts at 0.2 and responses at 1.0. TRL's loss masks are all or nothing. See [SFT reasoning supervision](#sft-reasoning-supervision). |
+| Build preference data from a model's own output | `trlx kto` samples completions for your prompts, labels them with rules and an optional judge, splits them by prompt, derives the class weights, and trains. It also keeps the completion tokens that TRL's tokenization can drop at the prompt boundary. See [generated KTO data](#tutorial-generated-kto-data). |
+| Define rewards without code | Built-in reward functions for GRPO and RLOO as command-line flags: reference match, regex, phrases, JSON validity, length window, an LLM judge, and a fluency gate. See [rewards](#tutorial-rewards). |
+| Adjust a run while it trains | `trlx set` changes the evaluation interval and the learning rate of a running job without a pause. `--discard-grad-norm-above` skips an update whose gradient norm is above a threshold. See [monitoring](#monitoring-cancellation-and-failures). |
 | Continue and export work | Run-owned configuration and prompt snapshots, checkpoint resume, artifact verification, and LoRA merging. |
 | Merge without losing precision | Float32 merged models, so adapters trained in stages stack on exact weights instead of weights rounded at every merge. |
 | Handle failures and replacement safely | Contextual errors, coordinated cancellation and distributed failure cleanup, explicit replacement permission, and staged output publication. |
@@ -553,6 +557,21 @@ inclusion while enabling reasoning-only loss is an error. `--assistant-only-loss
 
 Reasoning inclusion is incompatible with synthetic CPT evaluation and skipped dataset
 preparation. The length limit must fit the native template structure and a reasoning token.
+
+A loss mask is all or nothing by default. `--masked-loss-weight X`, with X strictly between 0 and 1,
+trains every token a mask excludes at weight X and every other trained token at weight 1:
+
+```sh
+trlx sft --model MODEL --dataset DATA --assistant-only-loss --masked-loss-weight 0.2
+```
+
+Here assistant tokens count fully and prompt tokens count one fifth. The weight applies to the tokens
+that `--assistant-only-loss`, `--completion-only-loss`, `--reasoning-only-loss`, or your own `labels`
+exclude; padding stays excluded. Loss, token accuracy, and entropy are weighted the same way in
+training and evaluation, so they are not comparable with a run that uses another weight. The option
+needs the default `chunked_nll` loss and cannot be combined with `--packing`, `--eval-packing`, `--padding-free`, replay
+with `kl_coef > 0`, or `--strategy model-parallel`. It persists as `[dataset].masked_loss_weight`;
+`--masked-loss-weight None` removes a configured weight for one run.
 
 ## Output replacement and staging
 
