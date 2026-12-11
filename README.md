@@ -573,6 +573,11 @@ needs the default `chunked_nll` loss and cannot be combined with `--packing`, `-
 replay with `kl_coef > 0`. It persists as `[dataset].masked_loss_weight`;
 `--masked-loss-weight None` removes a configured weight for one run.
 
+With any weight above 0, every non-assistant token is in the loss. A higher weight makes each of
+those tokens count more. At 1, a non-assistant token counts as much as an assistant token. At 0.2,
+it counts one fifth as much. At 0, which only a decay can reach, the non-assistant tokens are out of
+the loss. That is plain `--assistant-only-loss`.
+
 The weight can decay during a run:
 
 - `--masked-loss-weight-end-value Y`: linearly decay the masked-token weight from `--masked-loss-weight` to Y.
