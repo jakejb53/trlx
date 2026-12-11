@@ -127,18 +127,17 @@ class WeightedFunctionTest(unittest.TestCase):
                                       "padding_free": False, **changes})
 
         check = config._masked_loss_weight_settings
-        check("run.toml", "sft", args(), None, False)
+        check("run.toml", "sft", args(), None)
         for expected, call in (
-            ("only for sft", lambda: check("run.toml", "dpo", args(), None, False)),
-            ("kl_coef", lambda: check("run.toml", "sft", args(loss_type="nll"), SimpleNamespace(kl_coef=0.5), False)),
-            ("model-parallel", lambda: check("run.toml", "sft", args(loss_type="nll"), None, True)),
-            ("chunked_nll", lambda: check("run.toml", "sft", args(loss_type="nll"), None, False)),
-            ("with packing", lambda: check("run.toml", "sft", args(packing=True), None, False)),
-            ("eval_packing", lambda: check("run.toml", "sft", args(eval_packing=True), None, False)),
-            ("padding_free", lambda: check("run.toml", "sft", args(padding_free=True), None, False)),
-            ("cp_size = 2", lambda: check("run.toml", "sft", args(parallelism_config={"cp_size": 2}), None, False)),
+            ("only for sft", lambda: check("run.toml", "dpo", args(), None)),
+            ("kl_coef", lambda: check("run.toml", "sft", args(loss_type="nll"), SimpleNamespace(kl_coef=0.5))),
+            ("chunked_nll", lambda: check("run.toml", "sft", args(loss_type="nll"), None)),
+            ("with packing", lambda: check("run.toml", "sft", args(packing=True), None)),
+            ("eval_packing", lambda: check("run.toml", "sft", args(eval_packing=True), None)),
+            ("padding_free", lambda: check("run.toml", "sft", args(padding_free=True), None)),
+            ("cp_size = 2", lambda: check("run.toml", "sft", args(parallelism_config={"cp_size": 2}), None)),
             ("sp_size = 4", lambda: check("run.toml", "sft",
-                                          args(parallelism_config=SimpleNamespace(cp_size=1, sp_size=4)), None, False)),
+                                          args(parallelism_config=SimpleNamespace(cp_size=1, sp_size=4)), None)),
         ):
             with self.subTest(expected=expected), self.assertRaisesRegex(TrlxError, expected):
                 call()
@@ -237,6 +236,104 @@ class WeightedTrainerTest(unittest.TestCase):
         loss_sum, _, weight_sum = self.reference(batch)
         loss, _, _ = self.trainer.prediction_step(self.trainer.model, batch, prediction_loss_only=True)
         self.assertTrue(torch.allclose(loss, loss_sum / weight_sum, rtol=1e-3))
+
+
+# A random-weight GPT-2 saved to a temporary directory: no download, and a model
+# whose loss type transformers does not recognise as label-shifting, so the stock
+# count would include position 0 of every row.
+class UnrecognisedLossTest(unittest.TestCase):
+    # Builds the model, a character tokenizer, and the weighted trainer on CPU.
+    @classmethod
+    def setUpClass(cls):
+        import string
+
+        from tokenizers import Tokenizer
+        from tokenizers.models import BPE
+        from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
+        from trl import SFTConfig, SFTTrainer
+
+        cls._tmp = tempfile.TemporaryDirectory()
+        vocab = {token: index for index, token in enumerate(dict.fromkeys(["<pad>", "<unk>", "<eos>", *string.printable]))}
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(BPE(vocab, [], unk_token="<unk>")),
+                                            pad_token="<pad>", unk_token="<unk>", eos_token="<eos>")
+        torch.manual_seed(0)
+        # Dropout off: the reference below is a plain forward and must match in any mode.
+        model = GPT2LMHeadModel(GPT2Config(vocab_size=len(vocab), n_positions=128, n_embd=32, n_layer=2, n_head=2,
+                                           bos_token_id=2, eos_token_id=2, pad_token_id=0,
+                                           resid_pdrop=0.0, embd_pdrop=0.0, attn_pdrop=0.0))
+        args = SFTConfig(output_dir=cls._tmp.name, per_device_eval_batch_size=4, max_steps=1, report_to="none",
+                         use_cpu=True, disable_tqdm=True, max_length=64, save_strategy="no", shuffle_dataset=False)
+        # prompt/completion rows: TRL masks the prompt, so position 0 of every row is a masked real token.
+        rows = datasets.Dataset.from_list([{"prompt": f"question {i}: ", "completion": f"answer {i}."} for i in range(4)])
+        cls.trainer = weighted_loss.trainer_class(SFTTrainer, WEIGHT)(
+            model=model, args=args, train_dataset=rows, eval_dataset=rows, processing_class=tokenizer)
+        assert next(cls.trainer.model.parameters()).device.type == "cpu"
+        cls.batch = next(iter(cls.trainer.get_eval_dataloader()))
+
+    # Removes the trainer's output directory.
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    # The divisor is the weight sum of the trained positions, although the parent would count position 0.
+    def test_count_excludes_position_zero(self):
+        self.assertFalse(self.trainer._loss_shifts_labels)
+        weights = self.batch[weighted_loss.WEIGHT_KEY]
+        self.assertTrue((weights[:, 0] == WEIGHT).all())
+        trained = (weights[:, 1:] * (self.batch["labels"][:, 1:] != -100)).sum()
+        count = self.trainer._get_num_items_in_batch([self.batch], self.trainer.args.device)
+        self.assertTrue(torch.allclose(torch.as_tensor(count, dtype=torch.float32), trained, atol=1e-4))
+
+    # With that divisor the evaluation loss is the weighted mean of the per-token loss.
+    def test_evaluation_loss_is_the_weighted_mean(self):
+        batch = dict(self.batch)
+        self.trainer.model.eval()
+        with torch.no_grad():
+            logits = self.trainer.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
+        targets = batch["labels"][:, 1:]
+        weights = batch[weighted_loss.WEIGHT_KEY][:, 1:] * (targets != -100)
+        token_loss = F.cross_entropy(logits[:, :-1].reshape(-1, logits.size(-1)), targets.clamp(min=0).reshape(-1),
+                                     reduction="none").view(targets.shape)
+        loss, _, _ = self.trainer.prediction_step(self.trainer.model, batch, prediction_loss_only=True)
+        self.assertTrue(torch.allclose(loss, (token_loss * weights).sum() / weights.sum(), rtol=1e-4))
+
+
+# A model accelerate placed over devices: its root hook hides the forward TRL
+# patches. One device suffices to show the preparation and the dispatcher.
+class PlacedModelTest(unittest.TestCase):
+    # While the trainer is built the root has its own method for TRL to patch; afterwards the
+    # same root hook is back, because it returns the loss to the device of the inputs.
+    def test_root_hook_is_lifted_only_for_the_patch(self):
+        from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+
+        model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+        hook = AlignDevicesHook(io_same_device=True)
+        add_hook_to_module(model, hook)
+        add_hook_to_module(model[0], AlignDevicesHook(execution_device="cpu"))
+        self.assertFalse(hasattr(model.forward, "__func__"))
+        with weighted_loss.placed_chunked_loss(model, weighted_loss.SUPPORTED_LOSS):
+            self.assertTrue(hasattr(model.forward, "__func__"))
+            self.assertFalse(hasattr(model, "_hf_hook"))
+            self.assertTrue(hasattr(model[0], "_hf_hook"))
+        self.assertIs(model._hf_hook, hook)
+        self.assertFalse(hasattr(model.forward, "__func__"))
+        # Another loss type, or a model without a root hook, is left alone.
+        with weighted_loss.placed_chunked_loss(model, "nll"):
+            self.assertIs(model._hf_hook, hook)
+        plain = torch.nn.Linear(2, 2)
+        with weighted_loss.placed_chunked_loss(plain, weighted_loss.SUPPORTED_LOSS):
+            self.assertFalse(hasattr(plain, "_hf_hook"))
+
+    # Without weights the installed dispatcher returns exactly TRL's own values.
+    def test_dispatcher_without_weights_is_trl(self):
+        weighted_loss._install_dispatcher()
+        torch.manual_seed(0)
+        hidden, head = torch.randn(2, 7, 5), torch.randn(11, 5)
+        labels = torch.randint(0, 11, (2, 7))
+        ours = sft_trainer._chunked_cross_entropy_loss(hidden, head, 4, labels=labels)
+        theirs = trl_chunked_loss(hidden, head, 4, labels=labels)
+        for mine, reference in zip(ours, theirs, strict=True):
+            self.assertTrue(torch.equal(mine, reference))
 
 
 if __name__ == "__main__":

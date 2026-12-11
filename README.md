@@ -569,8 +569,8 @@ Here assistant tokens count fully and prompt tokens count one fifth. The weight 
 that `--assistant-only-loss`, `--completion-only-loss`, `--reasoning-only-loss`, or your own `labels`
 exclude; padding stays excluded. Loss, token accuracy, and entropy are weighted the same way in
 training and evaluation, so they are not comparable with a run that uses another weight. The option
-needs the default `chunked_nll` loss and cannot be combined with `--packing`, `--eval-packing`, `--padding-free`, replay
-with `kl_coef > 0`, or `--strategy model-parallel`. It persists as `[dataset].masked_loss_weight`;
+needs the default `chunked_nll` loss and cannot be combined with `--packing`, `--eval-packing`, `--padding-free`, or
+replay with `kl_coef > 0`. It persists as `[dataset].masked_loss_weight`;
 `--masked-loss-weight None` removes a configured weight for one run.
 
 ## Output replacement and staging
@@ -1080,9 +1080,8 @@ GPU during the forward pass, so a model with one very large layer can exceed a G
 when its shards fit. trlx places whole layers on each GPU up to an even share of the
 weights, puts the remainder on the last GPU, and keeps tied weights on one GPU. The
 `strategy:` startup line shows the weights per GPU, and the run is refused before
-loading when they do not fit. An absent `loss_type` becomes `nll`, stated in the same
-line; `--loss-type chunked_nll` is rejected, because that loss does not support a model
-placed across several GPUs.
+loading when they do not fit. The default `chunked_nll` loss is computed on the GPU that
+holds the output projection.
 
 `check` loads the model on the first selected GPU, so it must fit there. Larger
 sharded or model-parallel runs receive preflight during training. If moving the config to different

@@ -811,8 +811,7 @@ def add_training_options(parser, method_name):
                         "(--assistant-only-loss, --completion-only-loss, --reasoning-only-loss, or supplied "
                         "labels); other trained tokens keep weight 1. Loss, token accuracy, and entropy are "
                         "weighted in training and evaluation. Requires the chunked_nll loss; not with "
-                        "--packing, --eval-packing, --padding-free, replay kl_coef > 0, or --strategy "
-                        "model-parallel. "
+                        "--packing, --eval-packing, --padding-free, or replay kl_coef > 0. "
                         "None removes a configured weight. Default: unset, masked tokens stay excluded."))
         wrapper.append(("--include-reasoning", "dataset.include_reasoning", bool,
                         "Include a nonempty separate reasoning column in raw messages rows with exactly "

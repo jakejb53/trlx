@@ -84,7 +84,7 @@ compute or accelerator memory overhead".
 | --- | --- |
 | `ddp` | 104.24 GiB of weights do not fit one GPU. |
 | `fsdp`, which `auto` selects | Out of memory. Each rank holds 54.00 GiB of shards and must also gather the 39.78 GiB of layer 2 for its forward pass. |
-| `model-parallel` | Works, with 51.05 GiB and 53.19 GiB of weights on the two GPUs, but with one worker, `sft` only, and the `nll` loss in place of the default. |
+| `model-parallel` | Works, with 51.05 GiB and 53.19 GiB of weights on the two GPUs, but with one worker and `sft` only. That result was measured with the `nll` loss, which `model-parallel` used at the time; the default `chunked_nll` loss was not run on this model under `model-parallel`. |
 
 **Solution.** `--cpu-params` keeps the declared table in CPU memory and puts the other
 66.09 GiB of weights on each worker's GPU. `auto` then selects `ddp`. The lookup runs on the

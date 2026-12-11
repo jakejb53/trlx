@@ -73,13 +73,6 @@ RUN_STRATEGIES = ("auto", "ddp", "fsdp", MODEL_PARALLEL)
 # method is refused under model-parallel.
 MODEL_PARALLEL_METHODS = frozenset({"sft"})
 
-# Under model-parallel an absent SFT loss_type becomes "nll". TRL's default
-# "chunked_nll" cannot patch a forward that accelerate's dispatch hook has
-# replaced, and it reads lm_head.weight without aligning devices; the
-# standard loss moves the labels to the device of the logits.
-MODEL_PARALLEL_LOSS = "nll"
-MODEL_PARALLEL_REJECTED_LOSS = "chunked_nll"
-
 MODEL_KEYS = ("path", "dtype", "trust_remote_code", "attn_implementation", "cpu_params")
 
 # cpu_params keeps parameters in CPU memory, so the strategies that place
@@ -355,7 +348,7 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
     reward_entries = _rewards(path, blocks["rewards"]) if "rewards" in blocks else None
     # Only grpo and rloo hand rewards to the trainer; kto's entries are its rule gate.
     objective = reward_entries if method.trains_on_rewards else None
-    args = _build_args(path, method, top, dataset.eval_enabled, fsdp, replay, objective, model_parallel)
+    args = _build_args(path, method, top, dataset.eval_enabled, fsdp, replay, objective)
     if objective:
         _empty_completion_settings(path, method_name, args, objective)
     if dataset.include_reasoning and (args.dataset_kwargs or {}).get("skip_prepare_dataset"):
@@ -363,7 +356,7 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
                         "Set skip_prepare_dataset = false in dataset_kwargs so trlx can insert reasoning "
                         "and validate its loss mask; supply messages plus a nonempty reasoning string per row.")
     if dataset.masked_loss_weight is not None:
-        _masked_loss_weight_settings(path, method_name, args, replay, model_parallel)
+        _masked_loss_weight_settings(path, method_name, args, replay)
     if dataset.synthetic_dataset_eval:
         if isinstance(args.max_length, bool) or not isinstance(args.max_length, int) or args.max_length < 1:
             raise TrlxError(f"{path}: --synthetic-dataset-eval requires a positive --max-length. "
@@ -795,9 +788,7 @@ def admits_none(hint):
 # `replay` is the parsed [replay] block or None; its KL term forces a field.
 # `rewards` is the parsed [rewards].funcs list (methods with a rewards block)
 # or None; its entries' weights become reward_weights.
-# `model_parallel` is true for [run].strategy = model-parallel; it constrains
-# loss_type (MODEL_PARALLEL_LOSS).
-def _build_args(path, method, top, eval_enabled, fsdp, replay, rewards, model_parallel=False):
+def _build_args(path, method, top, eval_enabled, fsdp, replay, rewards):
     cls = method.config_cls
     fields = {f.name: f for f in dataclasses.fields(cls)}
     hints = typing.get_type_hints(cls)
@@ -830,14 +821,6 @@ def _build_args(path, method, top, eval_enabled, fsdp, replay, rewards, model_pa
                 f"logits, so trlx sets {key} = {REPLAY_KL_FORCED[key]!r}. "
                 f"Remove --{key.replace('_', '-')} and the '{key}' config entry to keep replay KL, "
                 "or use --replay-kl-coef 0 for plain replay mixing."
-            )
-        # Only the one incompatible value is refused; other explicit loss types stay the operator's choice.
-        if model_parallel and key == "loss_type" and value == MODEL_PARALLEL_REJECTED_LOSS:
-            raise TrlxError(
-                f"{path}: loss_type = {value!r} cannot be used with [run].strategy {MODEL_PARALLEL}; "
-                "this loss does not support a model placed across several GPUs. "
-                f"Remove --loss-type and the 'loss_type' config entry so trlx sets {MODEL_PARALLEL_LOSS!r}, "
-                f"or use --strategy auto, ddp, or fsdp to keep {value!r}."
             )
         if key not in fields:
             raise TrlxError(f"{path}: unknown key '{key}'; not a setting for {method.name} or a trlx block. "
@@ -884,9 +867,6 @@ def _build_args(path, method, top, eval_enabled, fsdp, replay, rewards, model_pa
         kwargs["reward_weights"] = [entry.weight for entry in rewards]
     if kl_forced:
         kwargs.update(REPLAY_KL_FORCED)
-    if model_parallel:
-        # Absent only: an explicit compatible loss type was accepted above.
-        kwargs.setdefault("loss_type", MODEL_PARALLEL_LOSS)
     # Resolve save defaults before the dataclass validates coupled save/eval settings.
     # Explicit strategies retain their library defaults when evaluation is disabled.
     save_strategy_given = "save_strategy" in kwargs
@@ -1050,9 +1030,9 @@ def dataset_ref(path, where, value):
 
 
 # masked_loss_weight is implemented for the SFT chunked loss on padded batches only
-# (weighted_loss.py). Each refusal names the setting that excludes it; the two settings
-# that force another loss are named before the generic loss_type message.
-def _masked_loss_weight_settings(path, method_name, args, replay, model_parallel):
+# (weighted_loss.py). Each refusal names the setting that excludes it; replay with a KL
+# term forces another loss and is named before the generic loss_type message.
+def _masked_loss_weight_settings(path, method_name, args, replay):
     flag = "--masked-loss-weight / [dataset].masked_loss_weight"
     remove = "Remove masked_loss_weight, or"
     if method_name != "sft":
@@ -1060,9 +1040,6 @@ def _masked_loss_weight_settings(path, method_name, args, replay, model_parallel
     if replay is not None and replay.kl_coef > 0:
         raise TrlxError(f"{path}: {flag} cannot be combined with [replay].kl_coef > 0, which needs the nll loss. "
                         f"{remove} set kl_coef = 0 for plain replay mixing.")
-    if model_parallel:
-        raise TrlxError(f"{path}: {flag} cannot be combined with [run].strategy {MODEL_PARALLEL}, which uses "
-                        f"the nll loss. {remove} select another strategy.")
     # Imported here: the module needs torch and trl, which only a run with this setting pays for.
     from trlx import weighted_loss
 

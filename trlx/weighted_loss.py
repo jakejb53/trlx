@@ -24,8 +24,13 @@ carry them to the loss:
 
 Both library hooks are private. `check_hooks` refuses to build the trainer when
 either has changed shape; a pin bump must re-check them against this module.
+
+The same dispatcher also serves a model-parallel run with the chunked loss,
+weighted or not (SPEC 2.5): it aligns devices for the loss, and
+`placed_chunked_loss` gives TRL the forward it needs to patch.
 """
 
+import contextlib
 import contextvars
 import inspect
 
@@ -150,16 +155,55 @@ def _install_dispatcher():
         return
     original = sft_trainer._chunked_cross_entropy_loss
 
-    # Weights are exposed only inside the weighted trainer's compute_loss; every
-    # other forward in the process (another trainer, a quality check) is TRL's own.
-    def dispatch(*args, **kwargs):
+    # Two duties. Device alignment: with a model placed over several GPUs the
+    # hidden states come from the last block and the output projection may be on
+    # another GPU; TRL's function aligns nothing. The hidden states and labels
+    # move to the projection, never the (much larger) projection to them. On one
+    # device the moves return the same tensors. Weighting: weights are exposed
+    # only inside the weighted trainer's compute_loss; every other forward in
+    # the process (another trainer, a quality check) gets TRL's own function.
+    def dispatch(hidden_states, lm_head_weight, chunk_size, labels=None, shift_labels=None, **kwargs):
+        device = lm_head_weight.device
+        hidden_states = hidden_states.to(device)
+        labels = None if labels is None else labels.to(device)
+        shift_labels = None if shift_labels is None else shift_labels.to(device)
         weights = _ACTIVE_WEIGHTS.get()
         if weights is None:
-            return original(*args, **kwargs)
-        return _weighted_chunked_loss(weights, *args, **kwargs)
+            return original(hidden_states, lm_head_weight, chunk_size, labels=labels,
+                            shift_labels=shift_labels, **kwargs)
+        return _weighted_chunked_loss(weights, hidden_states, lm_head_weight, chunk_size, labels=labels,
+                                      shift_labels=shift_labels, **kwargs)
 
     dispatch._trlx_original = original
     sft_trainer._chunked_cross_entropy_loss = dispatch
+
+
+# Lets TRL patch the forward of a model that accelerate placed over several
+# GPUs (SPEC 2.5). Wrap the construction of the trainer in it. A model without
+# a root hook, or a loss other than the chunked one, passes through unchanged.
+#
+# accelerate's hook on the root module replaces `forward` with a partial, which
+# TRL's forward patch cannot inspect. The hook is lifted only while the trainer
+# is built and the same hook is put back over the patched forward. It must be
+# back for training: it moves the model output, the loss included, to the device
+# of the inputs, and the trainer refuses a step loss on any other device. The
+# output projection of an untied model is on the last GPU, so without the hook
+# the loss stays there.
+@contextlib.contextmanager
+def placed_chunked_loss(model, loss_type):
+    from accelerate.hooks import add_hook_to_module, remove_hook_from_module
+
+    hook = getattr(model, "_hf_hook", None)
+    if hook is None or loss_type != SUPPORTED_LOSS:
+        yield
+        return
+    check_hooks()
+    _install_dispatcher()
+    remove_hook_from_module(model, recurse=False)
+    try:
+        yield
+    finally:
+        add_hook_to_module(model, hook)
 
 
 # Wraps the trainer's collator. A real token (attention 1) whose label is -100
@@ -218,14 +262,25 @@ class _WeightedLoss:
     # (1 - X) * (full-weight tokens), and both terms are plain label counts, so
     # the parent's rule is applied twice and never copied. Serves training
     # (get_batch_samples) and evaluation (prediction_step).
+    #
+    # The parent counts position 0 of a row only when it does not recognise the
+    # model's loss as one that shifts labels. The chunked loss always shifts, so
+    # position 0 is never trained; it is excluded from the copies the parent
+    # counts, which makes the result the exact weight sum under either rule.
     def _get_num_items_in_batch(self, batch_samples, device):
-        total = super()._get_num_items_in_batch(batch_samples, device)
+        if not batch_samples or "labels" not in batch_samples[0]:
+            return super()._get_num_items_in_batch(batch_samples, device)
+        _require_weights(batch_samples)
+        trained, full_weight = [], []
+        for batch in batch_samples:
+            labels = batch["labels"].clone()
+            labels[..., 0] = -100
+            trained.append({"labels": labels})
+            full_weight.append({"labels": torch.where(batch[WEIGHT_KEY].to(labels.device) == 1.0,
+                                                      labels, torch.full_like(labels, -100))})
+        total = super()._get_num_items_in_batch(trained, device)
         if total is None:
             return total
-        _require_weights(batch_samples)
-        full_weight = [{"labels": torch.where(batch[WEIGHT_KEY].to(batch["labels"].device) == 1.0,
-                                              batch["labels"], torch.full_like(batch["labels"], -100))}
-                       for batch in batch_samples]
         full = super()._get_num_items_in_batch(full_weight, device)
         return self.masked_loss_weight * total + (1 - self.masked_loss_weight) * full
 

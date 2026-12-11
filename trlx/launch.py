@@ -121,9 +121,6 @@ def choose_strategy(override, cfg, physical):
                                 f"but it has {capacity / 2**30:.1f} GiB (weights per GPU: {weights_per_gpu}); "
                                 "select more GPUs with --gpus")
         explanation += f"; one worker holds the model across them, weights per GPU: {weights_per_gpu}"
-        # Stated here (SPEC 2.5) when the operator gave no loss_type and config.py resolved it.
-        if "loss_type" not in cfg.document:
-            explanation += f"; loss_type = {cfg.args.loss_type!r} set by trlx"
         return override, f"forced by --strategy; {explanation}"
     explanation = f"{needs}, smallest GPU has {smallest / 2**30:.1f} GiB"
     strategy = override if override is not None else ("ddp" if need < smallest else "fsdp")

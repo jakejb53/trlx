@@ -842,8 +842,8 @@ def _check_placement(model, path):
 # single-GPU worker does, so the checks see what training would see; the
 # Trainer places the model. Not device_map="auto": accelerate's dispatch
 # hooks replace `forward` with a partial, which TRL's SFTTrainer cannot
-# patch for its default loss_type "chunked_nll" (a model-parallel run uses
-# "nll", config.MODEL_PARALLEL_LOSS). A model too large for one GPU is refused with a message; its
+# patch for its default loss_type "chunked_nll" (a model-parallel run lifts
+# the root hook for that patch, weighted_loss.placed_chunked_loss). A model too large for one GPU is refused with a message; its
 # preflight runs inside the training run under the chosen strategy. No
 # strategy is chosen here, so the resume check compares sharding only in a
 # run. Nothing is written; the run directory belongs to a training run.
@@ -955,20 +955,24 @@ def build_trainer(cfg, model, processor, train_set, eval_set, callbacks, *, prog
             extra["reference_model"] = model_mod.load_model(cfg.model, cfg.method.model_kind, progress=progress)
     from peft.utils.error import NoMatchingPeftModuleError
 
+    from trlx import weighted_loss
+
     if cfg.rewards is not None:
         # An empty_completion entry needs the group-relative rule in the trainer (SPEC 2.8).
         trainer_cls = rewards.with_empty_completion_rule(trainer_cls, cfg.rewards)
     if cfg.dataset.masked_loss_weight is not None:
         # Mask-excluded tokens train at a reduced weight (SPEC 2.2). config.py admits the
         # setting only for sft with the chunked loss, so this never meets the replay subclass.
-        from trlx import weighted_loss
-
         trainer_cls = weighted_loss.trainer_class(trainer_cls, cfg.dataset.masked_loss_weight)
     trainer_cls = diagnostics.trainer_class(trainer_cls)
     try:
+        # placed_chunked_loss: a model-parallel model keeps accelerate's root hook except while
+        # TRL patches its forward for the chunked loss (SPEC 2.5); every other model passes through.
         with stage(progress, "constructing trainer and preparing datasets", visible=True), synthetic_eval.deferred_evaluation(
             cfg.args, cfg.dataset.synthetic_dataset_eval and eval_set is None,
-        ), chat_encoding.trainer_capabilities(processor):
+        ), chat_encoding.trainer_capabilities(processor), weighted_loss.placed_chunked_loss(
+            model, getattr(cfg.args, "loss_type", None),
+        ):
             trainer = trainer_cls(
                 model=model,
                 args=cfg.args,
@@ -1106,11 +1110,6 @@ def _write_snapshot(cfg, run_dir, physical, strategy, *, no_staging=False):
     document = copy.deepcopy(cfg.document)
     document["run_name"] = cfg.args.run_name
     document["launch"] = {"method": cfg.method.name, "strategy": strategy, "gpus": list(physical)}
-    # model-parallel resolves an absent loss_type (config.MODEL_PARALLEL_LOSS) and the
-    # snapshot records the resolved value (SPEC 2.5). The replay KL term owns the key
-    # and rejects an explicit one, so there it stays absent and is forced again on load.
-    if strategy == config_mod.MODEL_PARALLEL and not _replay_kl_on(cfg):
-        document["loss_type"] = cfg.args.loss_type
     try:
         # Fresh workers read only run-owned copies of the exact text reviewed by the supervisor.
         # Resume keeps those files in place; edits to the operator's originals have no effect.
