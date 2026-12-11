@@ -446,14 +446,22 @@ def render(cfg, *, width=None):
         source = "TRL packing" if key == "padding_free" else "trlx"
         rows.append(("", f"{key} = {value!r}; set by {source} and cannot be overridden for this run."))
 
-    column = max((len(argument) for argument, _ in rows), default=0) + 3
     terminal_width = width if width is not None else shutil.get_terminal_size().columns
-    # Keep a readable comment column even when a long argument exceeds the terminal.
-    # Values are never shortened: terminal wrapping may occur, but no data is hidden.
+    # The comment column follows the longest argument that still leaves a readable
+    # comment beside it: 40 columns after the 3-column gap and the "# " marker. A
+    # longer argument must not move every comment off the terminal, so it gets its
+    # own line and its comment starts on the next one, in the shared column.
+    # Values are never shortened or split: an argument wider than the terminal is
+    # wrapped by the terminal alone, and no data is hidden.
+    limit = terminal_width - 45
+    column = max((len(argument) for argument, _ in rows if len(argument) <= limit), default=0) + 3
     comment_width = max(40, terminal_width - column - 2)
     lines = ["Training tuning settings:", ""]
     for argument, description in rows:
         pieces = textwrap.wrap(description, width=comment_width, break_long_words=False, break_on_hyphens=False)
+        if len(argument) > limit:
+            lines.append(argument)
+            argument = ""
         for index, piece in enumerate(pieces):
             lines.append(f"{argument if index == 0 else '':<{column}}# {piece}")
     return "\n".join(lines) + "\n"

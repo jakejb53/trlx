@@ -119,7 +119,8 @@ print curated tuning settings and an advisory assessment before weight loading, 
 resume rewind. Metadata/data downloads and library cache writes may precede confirmation.
 Paths, launch/display controls, reporting, checkpoint storage, and routine infrastructure
 settings are omitted even when explicitly configured. Each override
-uses CLI syntax with aligned description/type comments; inactive settings are omitted, automatic
+uses CLI syntax with aligned description/type comments; an override too long for the shared comment
+column is on its own line, above its comment; inactive settings are omitted, automatic
 values are explained, and secrets are redacted. Forced tuning settings appear as explanatory comments.
 Both display modes require Enter to continue or `q` to cancel successfully. Other input repeats the
 prompt; EOF or review I/O failure stops startup with an error. Progress notices pause during review.

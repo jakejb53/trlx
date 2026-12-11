@@ -125,15 +125,22 @@ class Rendering(unittest.TestCase):
         self.assertIn("--gradient-checkpointing", shown)
         self.assertIn("--loss-type chunked_nll", shown)
 
-    # Layout alignment includes long arguments and all wrapped continuation comments.
+    # One comment column serves every row and its wrapped continuations. An argument too
+    # long to leave a readable comment beside it does not set that column: it is whole on
+    # its own line, its comment starts on the next line, and every comment stays inside
+    # the terminal width.
     def test_comment_alignment_and_no_value_truncation(self):
         name = "a deliberately long end token with spaces " * 3
         cfg = configuration(extra={"eos_token": name})
         output = review.render(cfg, width=80)
-        columns = {line.index("#") for line in output.splitlines() if "#" in line}
+        lines = output.splitlines()
+        columns = {line.index("#") for line in lines if "#" in line}
         self.assertEqual(len(columns), 1)
         self.assertIn(shlex.quote(name), output)
-        self.assertGreater(len(output.splitlines()), len(arguments(output)))
+        self.assertGreater(len(lines), len(arguments(output)))
+        long_line = lines.index("--eos-token " + shlex.quote(name))
+        self.assertTrue(lines[long_line + 1].lstrip().startswith("# "))
+        self.assertTrue(all(len(line) <= 80 for line in lines if "#" in line))
 
     # Disabled schedules and features cannot advertise controls that do nothing.
     def test_inactive_settings_are_hidden(self):
