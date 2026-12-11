@@ -6,7 +6,7 @@ Design rule: do what makes sense, not what the HF/ML ecosystem does.
 
 Design rule: general-purpose. No model family, architecture, module name, path, device, or machine fact is assumed in source or tests. Model facts come from explicit inputs or model metadata; `init` obtains environment facts from hardware inspection. Section 5 records one test model, not assumptions the tools rely on.
 
-Project-specific runtime-default exceptions: absent trainer settings use TRL dataclass defaults; `run_name` uses the output directory's name; checkpoints follow evaluation or save only at completion when evaluation is disabled (§2.2). Flat configs without `[run]` retain the original CLI defaults: all visible GPUs, automatic strategy, line display, and verification enabled. A present `[run]` requires all its keys. Further exceptions: default file paths (`run.toml`, §2.1; dataset prompt files, §3), reward entry weight 1.0 (§2.2), an absent `masked_loss_weight` (§2.2), KTO class weights derived for generated data (§2.12), and `dataset` endpoint concurrency, timeout, and retries (§3). Other `trlx` operational defaults are written explicitly by `init`.
+Project-specific runtime-default exceptions: absent trainer settings use TRL dataclass defaults; `run_name` uses the output directory's name; checkpoints follow evaluation or save only at completion when evaluation is disabled (§2.2). Flat configs without `[run]` retain the original CLI defaults: all visible GPUs, automatic strategy, line display, and verification enabled. A present `[run]` requires all its keys. Further exceptions: default file paths (`run.toml`, §2.1; dataset prompt files, §3), reward entry weight 1.0 (§2.2), an absent `masked_loss_weight`, `masked_loss_weight_end_value`, or `masked_loss_weight_end_decay` (§2.2), KTO class weights derived for generated data (§2.12), and `dataset` endpoint concurrency, timeout, and retries (§3). Other `trlx` operational defaults are written explicitly by `init`.
 
 ## 1. Repository
 
@@ -155,8 +155,9 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
   - `kto` leaves out every training and evaluation row whose `label` is null, directly after loading and identically in startup, workers, and `check`. Startup reports the count per split; `assessment.json` records the indices. Any other non-boolean `label`, or a split with no labelled row, is fatal.
   - `split = false`: `dataset_train`, optional `dataset_eval`. Without `dataset_eval` or synthetic evaluation, evaluation is disabled and `eval_*` fields are rejected.
   - Key mismatch with `split` is an error.
-  - SFT `--include-reasoning` / `include_reasoning = true` maps each nonempty separate `reasoning`
-    string into the native reasoning field of its sole, final assistant message. Requires raw text
+  - SFT `--include-reasoning` / `include_reasoning = true` maps each row's separate `reasoning`
+    string into the native reasoning field of its sole, final assistant message. A row without a
+    nonempty `reasoning` string is an error. Requires raw text
     `messages` rows in training, evaluation, and replay. Conflicting native reasoning is rejected.
     `response_template = "FILE"` / `--response-template FILE`, tokenizer response metadata, or TRL's
     recognized-template schema supplies the field, in that order; the effective
@@ -180,7 +181,7 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
     empty, or missing boundary metadata and tokens crossing the selected span are errors. The answer
     can be empty when supported by the template. Default disabled; `--no-reasoning-only-loss` disables
     this objective. Explicitly disabling inclusion conflicts. Snapshots preserve the resolved settings.
-  - SFT `--masked-loss-weight X` / `masked_loss_weight = X`, `0 < X < 1`: every real token a loss mask
+  - SFT `--masked-loss-weight X` / `masked_loss_weight = X`, `0 < X <= 1`: every real token a loss mask
     excludes (assistant-only, completion-only, reasoning-only, or supplied labels) is trained at weight X.
     Other trained tokens keep weight 1; padding stays excluded. Loss, `mean_token_accuracy`, and `entropy`
     are means under these weights in training and evaluation; the loss divides by the weight sum wherever
@@ -191,6 +192,13 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
     cross-entropy and the trainer's item count for such a run; a library where either has another
     signature than the pinned one is a fatal error during config validation. `"None"` removes a configured weight. Absent: masked tokens
     stay excluded.
+  - SFT `--masked-loss-weight-end-value Y` / `masked_loss_weight_end_value = Y`, `0 <= Y < X`: the weight decays
+    linearly from X at step 0 to Y, then stays at Y. `--masked-loss-weight-end-decay F` /
+    `masked_loss_weight_end_decay = F`, `0 < F <= 1`, is the share of the run's optimizer steps
+    the decay takes; absent, the whole run. The weight changes once per optimizer step. Each evaluation
+    uses the weight of the step at which it runs. At weight 0 a step is that of a run without
+    `masked_loss_weight`. The end value requires `masked_loss_weight`; the fraction requires the end
+    value. `"None"` removes a configured value. Absent end value: constant weight.
   - CLI `--dataset` selects the primary source in either mode. Explicit `--dataset-train` or `--dataset-eval` implies `--no-split`, overriding the configured split default; explicit `--split` conflicts. `--no-split` removes fractional-split keys and inherited shuffle selection; without a separate or synthetic evaluation source, it also removes the configured evaluation schedule. Contradictory explicit evaluation options are rejected.
   - SFT CPT `text` rows only: `--synthetic-dataset-eval` / `synthetic_dataset_eval = true` replaces configured splitting and evaluation sources, trains on all primary rows, and retains the evaluation schedule. Explicit CLI `--split`, `--eval-fraction`, or `--dataset-eval` conflicts. The resolved snapshot uses `split = false`, `dataset_train`, and `synthetic_dataset_eval`.
     Generate one factual prose summary per primary row from the loaded model after distributed placement, before the step-zero evaluation or optimizer updates; replay rows are excluded. The positive `max_length` is also the generated-token limit. Full prompts must fit the model context; no silent truncation. Model response templates separate reasoning; unparsed tagged responses, empty summaries, and token-limit exhaustion without EOS are fatal.
@@ -287,7 +295,10 @@ evaluation measurement, and `learning_rate`. The pair's evaluation value remains
 and is retained across subsequent training rows, resume, and `show`. The learning rate appears on training
 rows only, at seven fixed decimals, without a change column; `(w)` leads a rate applied inside the scheduler's
 warmup, recorded as `"warmup": true` in `metrics.jsonl`. A scheduler Transformers did not build is reported
-once and its rates are unmarked. `mean_token_accuracy` is labelled `tok_acc`. `kto` line displays also always
+once and its rates are unmarked. `mean_token_accuracy` is labelled `tok_acc`. In a run with
+`masked_loss_weight_end_value` (§2.2), each `metrics.jsonl` record with `loss` or `eval_loss` carries
+`"masked_loss_weight"`, the weight that loss was computed with, and line displays show it as `mask_weight`
+after the learning rate on training and evaluation rows, without a change column. `kto` line displays also always
 include `entropy` on training rows and `eval_entropy` on evaluation rows, each with its change column, placed
 before the `[ranges]` metrics; without a `[ranges]` entry they have no interval and are never marked.
 Other metrics continue to follow `[ranges]`.

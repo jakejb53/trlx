@@ -125,9 +125,15 @@ class DatasetSpec:
     response_template: str | None = None
     # Remove rows preparation would truncate instead of truncating them (train.py applies it).
     exclude_truncated_rows: bool = False
-    # Loss weight of real tokens a loss mask excludes, strictly between 0 and 1; None
+    # Loss weight of real tokens a loss mask excludes, above 0 and at most 1; None
     # leaves them excluded (weighted_loss.py applies it, sft only).
     masked_loss_weight: float | None = None
+    # Decay of that weight during the run: it falls linearly from masked_loss_weight to
+    # this end value, 0 <= end < weight. None keeps the weight constant.
+    masked_loss_weight_end_value: float | None = None
+    # Share of the run's optimizer steps the decay takes, 0 < fraction <= 1; the weight
+    # then stays at the end value. None with an end value is the whole run.
+    masked_loss_weight_end_decay: float | None = None
 
     # Synthetic rows are generated after model placement, but evaluation is enabled now.
     @property
@@ -1065,6 +1071,42 @@ def _masked_loss_weight_settings(path, method_name, args, replay):
     weighted_loss.check_hooks()
 
 
+# The decay settings of masked_loss_weight (SPEC 2.2): the end value turns the decay on,
+# and the fraction is the share of the run it takes. Each needs the setting it refines,
+# so a key without it is an error and never ignored. "None" is the CLI's reset of a
+# configured value. Returns (end, fraction), each None when absent.
+def _masked_loss_weight_decay(path, block, table, weight):
+    end = table.get("masked_loss_weight_end_value")
+    if end == "None":
+        end = None
+    if end is not None:
+        end = float(_require(path, block, table, "masked_loss_weight_end_value", (int, float)))
+        if weight is None:
+            raise TrlxError(f"{path}: --masked-loss-weight-end-value / [dataset].masked_loss_weight_end_value requires "
+                            "masked_loss_weight: it is the value that weight decays to. Set --masked-loss-weight, "
+                            "or remove --masked-loss-weight-end-value and the 'masked_loss_weight_end_value' config entry.")
+        if not 0 <= end < weight:
+            raise TrlxError(f"{path}: --masked-loss-weight-end-value / [dataset].masked_loss_weight_end_value must be at least 0 "
+                            f"and below masked_loss_weight ({weight}), got {end}. The weight decays from "
+                            "masked_loss_weight to this value; 0 ends the run with masked tokens excluded.")
+    fraction = table.get("masked_loss_weight_end_decay")
+    if fraction == "None":
+        fraction = None
+    if fraction is not None:
+        fraction = float(_require(path, block, table, "masked_loss_weight_end_decay", (int, float)))
+        if end is None:
+            raise TrlxError(f"{path}: --masked-loss-weight-end-decay / "
+                            "[dataset].masked_loss_weight_end_decay requires masked_loss_weight_end_value: it is "
+                            "the share of the run the decay to that value takes. Set --masked-loss-weight-end-value, or "
+                            "remove --masked-loss-weight-end-decay and its config entry.")
+        if not 0 < fraction <= 1:
+            raise TrlxError(f"{path}: --masked-loss-weight-end-decay / "
+                            "[dataset].masked_loss_weight_end_decay must be above 0 and at most 1, got "
+                            f"{fraction}. It is the share of the run's steps over which the weight decays; "
+                            "1 is the whole run.")
+    return end, fraction
+
+
 # Validate the split contract without reading data or guessing its size.
 def _dataset(path, table):
     block = "[dataset]"
@@ -1073,8 +1115,9 @@ def _dataset(path, table):
     _check_keys(path, block, table, ("split", "dataset", "eval_fraction", "dataset_train", "dataset_eval",
                                     "synthetic_dataset_eval", "shuffle_eval_data", "include_reasoning",
                                     "reasoning_only_loss", "response_template", "exclude_truncated_rows",
-                                    "masked_loss_weight"))
-    split = _require(path, block, table, "split", bool)
+                                    "masked_loss_weight", "masked_loss_weight_end_value",
+                                    "masked_loss_weight_end_decay"))
+    split =_require(path, block, table, "split", bool)
     reasoning_only_loss = (_require(path, block, table, "reasoning_only_loss", bool)
                            if "reasoning_only_loss" in table else False)
     include_reasoning = (_require(path, block, table, "include_reasoning", bool)
@@ -1099,17 +1142,18 @@ def _dataset(path, table):
     shuffle =_require(path, block, table, "shuffle_eval_data", bool) if "shuffle_eval_data" in table else False
     exclude_truncated = (_require(path, block, table, "exclude_truncated_rows", bool)
                          if "exclude_truncated_rows" in table else False)
-    # "None" is the CLI's reset of a configured value. The open interval excludes the two
-    # values that already have a plain spelling: 0 is the mask itself, 1 is no mask.
+    # "None" is the CLI's reset of a configured value. 0 is excluded as a constant weight
+    # because it is the mask itself; a decay may end at 0 (_masked_loss_weight_decay).
     masked_loss_weight = table.get("masked_loss_weight")
     if masked_loss_weight == "None":
         masked_loss_weight = None
     if masked_loss_weight is not None:
         masked_loss_weight = float(_require(path, block, table, "masked_loss_weight", (int, float)))
-        if not 0 < masked_loss_weight < 1:
-            raise TrlxError(f"{path}: --masked-loss-weight / [dataset].masked_loss_weight must be between 0 and 1, "
-                            f"exclusive, got {masked_loss_weight}. It is the loss weight of tokens a loss mask "
-                            "excludes. Remove it to keep them excluded, or remove the loss mask to train them fully.")
+        if not 0 < masked_loss_weight <= 1:
+            raise TrlxError(f"{path}: --masked-loss-weight / [dataset].masked_loss_weight must be above 0 and at "
+                            f"most 1, got {masked_loss_weight}. It is the loss weight of tokens a loss mask "
+                            "excludes; 1 trains them as fully as other tokens. Remove it to keep them excluded.")
+    weight_end, weight_decay_fraction = _masked_loss_weight_decay(path, block, table, masked_loss_weight)
     if shuffle and not split:
         raise TrlxError(f"{path}: --shuffle-eval-data requires splitting one dataset; it selects which rows "
                         "are held out, rather than shuffling separate training/evaluation files. "
@@ -1143,7 +1187,8 @@ def _dataset(path, table):
                            shuffle_eval_data=shuffle, include_reasoning=include_reasoning,
                            reasoning_only_loss=reasoning_only_loss, response_template=response_template,
                            exclude_truncated_rows=exclude_truncated,
-                           masked_loss_weight=masked_loss_weight)
+                           masked_loss_weight=masked_loss_weight, masked_loss_weight_end_value=weight_end,
+                           masked_loss_weight_end_decay=weight_decay_fraction)
     for wrong in ("dataset", "eval_fraction"):
         if wrong in table:
             raise TrlxError(f"{path}: [dataset] split = false uses 'dataset_train' and 'dataset_eval'; '{wrong}' is for split = true. "
@@ -1157,7 +1202,8 @@ def _dataset(path, table):
                        None, eval_ref, synthetic, include_reasoning=include_reasoning,
                        reasoning_only_loss=reasoning_only_loss, response_template=response_template,
                        exclude_truncated_rows=exclude_truncated,
-                       masked_loss_weight=masked_loss_weight)
+                       masked_loss_weight=masked_loss_weight, masked_loss_weight_end_value=weight_end,
+                       masked_loss_weight_end_decay=weight_decay_fraction)
 
 
 # PEFT validates field combinations after nullable CLI/config values are decoded.

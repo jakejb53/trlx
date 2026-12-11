@@ -101,6 +101,9 @@ class Row:
     cells: dict
     discarded: bool = False
     warmup: bool = False
+    # The record's masked_loss_weight: the weight its loss was computed with, in a
+    # run whose weight decays. None for every other record.
+    masked_loss_weight: float | None = None
 
 
 # Turns metric records (metrics.read) into Rows. The change column compares
@@ -123,5 +126,5 @@ def evaluate(records, ranges):
             previous[metric] = value
             cells[metric] = Cell(value, change, not low <= value <= high)
         rows.append(Row(rec["step"], rec["max_steps"], rec["epoch"], rec["num_train_epochs"], rec["eval"], cells,
-                        rec.get("discarded", False), rec.get("warmup", False)))
+                        rec.get("discarded", False), rec.get("warmup", False), rec.get("masked_loss_weight")))
     return rows

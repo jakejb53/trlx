@@ -558,7 +558,7 @@ inclusion while enabling reasoning-only loss is an error. `--assistant-only-loss
 Reasoning inclusion is incompatible with synthetic CPT evaluation and skipped dataset
 preparation. The length limit must fit the native template structure and a reasoning token.
 
-A loss mask is all or nothing by default. `--masked-loss-weight X`, with X strictly between 0 and 1,
+A loss mask is all or nothing by default. `--masked-loss-weight X`, with X above 0 and at most 1,
 trains every token a mask excludes at weight X and every other trained token at weight 1:
 
 ```sh
@@ -572,6 +572,22 @@ training and evaluation, so they are not comparable with a run that uses another
 needs the default `chunked_nll` loss and cannot be combined with `--packing`, `--eval-packing`, `--padding-free`, or
 replay with `kl_coef > 0`. It persists as `[dataset].masked_loss_weight`;
 `--masked-loss-weight None` removes a configured weight for one run.
+
+The weight can decay during a run:
+
+- `--masked-loss-weight-end-value Y`: linearly decay the masked-token weight from `--masked-loss-weight` to Y.
+- `--masked-loss-weight-end-decay F`: fraction of the total training steps used for that decay,
+  starting at step 0. The weight is held at Y for the remaining steps. Default: 1.
+
+```sh
+# 1 → 0 linearly over the first 50% of steps, then 0 for the rest.
+trlx sft --model MODEL --dataset DATA --assistant-only-loss \
+  --masked-loss-weight 1 --masked-loss-weight-end-value 0 --masked-loss-weight-end-decay 0.5
+```
+
+Each evaluation uses the weight of its own step. During the decay, `eval_loss` therefore changes with
+the weight as well as with training; evaluations after the decay all use Y and are comparable with
+each other. The line display shows the weight of each row as `mask_weight`.
 
 ## Output replacement and staging
 

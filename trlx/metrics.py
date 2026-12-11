@@ -15,7 +15,9 @@ not call Trainer.log or change its scheduling. `time` correlates with log.txt.
 A training record whose own step's update was discarded by
 --discard-grad-norm-above also carries `"discarded": true`; `log` still holds
 that step's measured grad_norm. A training record whose logged learning_rate
-was applied inside the scheduler's warmup carries `"warmup": true`.
+was applied inside the scheduler's warmup carries `"warmup": true`. In a run whose
+masked_loss_weight decays, a record with `loss` or `eval_loss` carries
+`"masked_loss_weight"`: the weight that record's loss was computed with.
 
 The callback imports transformers lazily so `show` never pays for it.
 """
@@ -91,8 +93,9 @@ def activity_callback_class():
 
 # Builds one record from a Trainer.log call. Separated from the callback so it
 # can be tested with a fabricated state and without transformers. `discarded`
-# and `warmup` appear only when true, so records without them are unchanged.
-def record(state, logs, now, *, discarded=False, warmup=False):
+# and `warmup` appear only when true, and `masked_loss_weight` only when given, so
+# records without them are unchanged.
+def record(state, logs, now, *, discarded=False, warmup=False, masked_loss_weight=None):
     item = {
         "step": state.global_step,
         "max_steps": state.max_steps,
@@ -108,6 +111,8 @@ def record(state, logs, now, *, discarded=False, warmup=False):
         item["discarded"] = True
     if warmup:
         item["warmup"] = True
+    if masked_loss_weight is not None:
+        item["masked_loss_weight"] = masked_loss_weight
     return item
 
 
@@ -190,7 +195,14 @@ def callback_class():
             discarded = (self._trainer is not None and "grad_norm" in logs
                          and getattr(self._trainer, "step_discarded", False))
             warmup = "learning_rate" in logs and self._warmup
-            self._append(record(state, logs, time.time(), discarded=discarded, warmup=warmup))
+            # A decay run's trainer holds the weight it applied last (weighted_loss.py):
+            # the update this training record logs, or the evaluation pass that just
+            # ended. Other trainers have no such attribute and their records no field.
+            weight = None
+            if self._trainer is not None and ("loss" in logs or "eval_loss" in logs):
+                weight = getattr(self._trainer, "applied_masked_loss_weight", None)
+            self._append(record(state, logs, time.time(), discarded=discarded, warmup=warmup,
+                                masked_loss_weight=weight))
 
         # Training registers the quality callback first, so its scheduled evidence
         # is already durable when this evaluation-level report runs.
@@ -310,6 +322,10 @@ def _parse(path, number, line):
     for flag in ("discarded", "warmup"):
         if flag in rec and rec[flag] is not True:
             raise TrlxError(f"{path}: line {number}: '{flag}' must be true when present")
+    # The display formats this value as a number; a bool is an int in Python and is not one here.
+    weight = rec.get("masked_loss_weight")
+    if "masked_loss_weight" in rec and (isinstance(weight, bool) or not isinstance(weight, (int, float))):
+        raise TrlxError(f"{path}: line {number}: 'masked_loss_weight' must be a number when present")
     if "quality" in rec:
         context = rec["quality"]
         if not isinstance(context, dict):

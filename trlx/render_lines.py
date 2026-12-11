@@ -33,9 +33,15 @@ DISCARDED_MARK = "discarded"
 WARMUP_MARK = "(w)"
 # Shown on every streaming row after the losses, without a change column.
 RATE = "learning_rate"
+# The weight a decaying masked_loss_weight had for the row's loss (the record's
+# top-level field, not a logged metric). Shown after the learning rate on training
+# and evaluation rows of such a run; other runs have no such column.
+MASK_WEIGHT = "masked_loss_weight"
+# Columns that show a value alone, without a Change column.
+_VALUE_ONLY = frozenset({RATE, MASK_WEIGHT})
 
 # Display names that shorten or distinguish a metric; other metrics show their key.
-LABELS = {"loss": "train_loss", "mean_token_accuracy": "tok_acc"}
+LABELS = {"loss": "train_loss", "mean_token_accuracy": "tok_acc", MASK_WEIGHT: "mask_weight"}
 
 
 # Headings use display names; stored metric keys never change.
@@ -182,11 +188,16 @@ class Stream:
         bounds = self.ranges.get(RATE)
         rate_cell = blank if rate is None else Cell(
             float(rate), None, bounds is not None and not bounds[0] <= float(rate) <= bounds[1])
-        fixed = {train_key, eval_key, RATE}
+        fixed = {train_key, eval_key, RATE, MASK_WEIGHT}
         cells = {train_key: loss, eval_key: evaluation, RATE: rate_cell,
                  **{name: cell for name, cell in row.cells.items() if name not in fixed}}
+        # The weight belongs to this record's own loss, on training and evaluation
+        # rows alike; it is never carried forward and has no range to mark.
+        weighted = [MASK_WEIGHT] if row.masked_loss_weight is not None else []
+        if weighted:
+            cells[MASK_WEIGHT] = Cell(float(row.masked_loss_weight), None, False)
         row = dataclasses.replace(row, cells=cells)
-        names = [train_key, eval_key, RATE, *[name for name in self.ranges
+        names = [train_key, eval_key, RATE, *weighted, *[name for name in self.ranges
                   if name not in fixed and cells[name].value is not None]]
         progress = [f"{row.step}/{row.max_steps}",
                     f"{row.epoch:.2f}/{row.num_train_epochs:.2f}",
@@ -200,8 +211,8 @@ class Stream:
             cell = row.cells[name]
             self._widths[(name, "value")] = max(
                 self._widths.get((name, "value"), 0), 5, len(_metric_label(name)), len(self._value(name, row)))
-            if name == RATE:
-                continue  # The learning rate has no change column.
+            if name in _VALUE_ONLY:
+                continue  # No change column.
             self._widths[(name, "change")] = max(
                 self._widths.get((name, "change"), 0), 6, len(format_change(cell)))
             if name in self._pair:
@@ -235,8 +246,8 @@ class Stream:
         groups = [[]]
         length = prefix
         for name in names:
-            if name == RATE:
-                size = self._widths[(name, "value")] + 2
+            if name in _VALUE_ONLY:
+                size =self._widths[(name, "value")] + 2
             else:
                 size = self._widths[(name, "value")] + self._widths[(name, "change")] + 4
             if name in self._pair:
@@ -268,9 +279,9 @@ class Stream:
         for name in names:
             value = _metric_label(name) if row is None else self._value(name, row)
             parts.append(value.rjust(self._widths[(name, "value")]))
-            if name == RATE:
+            if name in _VALUE_ONLY:
                 continue
-            change = "Change" if row is None else format_change(row.cells[name])
+            change ="Change" if row is None else format_change(row.cells[name])
             parts.append(change.rjust(self._widths[(name, "change")]))
             if name in self._pair:
                 baseline = BASELINE_LABEL if row is None else self._baseline_change(name, row.cells[name])

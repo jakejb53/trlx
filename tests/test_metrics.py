@@ -133,6 +133,31 @@ class Record(MetricsCase):
         with self.assertRaisesRegex(TrlxError, "line 1: 'discarded' must be true"):
             metrics.read(self.write(json.dumps(r) + "\n"))
 
+    # A decay run's trainer exposes the weight it applied last; loss records carry it,
+    # the summary record and the records of other trainers do not.
+    def test_callback_records_masked_loss_weight(self):
+        cb = metrics.callback_class()(self.dir)
+        trainer = types.SimpleNamespace(applied_masked_loss_weight=0.2)
+        cb.bind(trainer)
+        cb.on_log(None, self.state(step=1), None, logs={"loss": 2.0})
+        trainer.applied_masked_loss_weight = 0.0
+        cb.on_log(None, self.state(step=1), None, logs={"eval_loss": 1.0})
+        cb.on_log(None, self.state(step=1), None, logs={"train_runtime": 3.0})
+        cb.bind(types.SimpleNamespace())
+        cb.on_log(None, self.state(step=2), None, logs={"loss": 1.9})
+        cb.on_train_end(None, self.state(step=2), None)
+        records = metrics.read(self.path)
+        self.assertEqual([r.get("masked_loss_weight") for r in records], [0.2, 0.0, None, None])
+        self.assertNotIn("masked_loss_weight", records[2])
+
+    # The display formats the field as a number; any other value is not the writer's.
+    def test_reader_rejects_non_numeric_masked_loss_weight(self):
+        for value in (True, "0.2", None):
+            r = rec(1, {"loss": 1.0})
+            r["masked_loss_weight"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(TrlxError, "line 1: 'masked_loss_weight' must be"):
+                metrics.read(self.write(json.dumps(r) + "\n"))
+
     # A full disk after opening the log is still an actionable metrics-path error.
     def test_callback_write_failure_names_metrics(self):
         cb = metrics.callback_class()(self.dir)
@@ -313,6 +338,25 @@ class StreamingLines(unittest.TestCase):
         self.assertRegex(output[3], r"^\s*2/100\s+0\.04/2\.00\s+2%\s+2\s")
         self.assertIn("3.000!", output[3])
         self.assertNotIn("grad_norm", "\n".join(output))
+
+    # A decaying masked_loss_weight is a column of its own on the training and evaluation
+    # rows that carry it, at three decimals and without a Change column; a zero is shown.
+    def test_masked_loss_weight_column(self):
+        table = {"loss": (0, 2), "eval_loss": (0, 2)}
+        records = [rec(1, {"loss": 1.0, "learning_rate": 1e-4}), rec(2, {"eval_loss": 1.5}, eval=True)]
+        # Wide enough for one column group, so the column's place in the row is visible.
+        _, plain = self.display(records, table, width=200)
+        self.assertNotIn("mask_weight", "\n".join(plain))
+        records[0]["masked_loss_weight"] = 0.15
+        records[1]["masked_loss_weight"] = 0.0
+        _, output = self.display(records, table, width=200)
+        heading = output[0].split()
+        self.assertEqual(heading[heading.index("learning_rate") + 1], "mask_weight")
+        self.assertEqual(output[1].split()[-1], "0.150")
+        self.assertEqual(output[2], output[0])
+        self.assertEqual(output[3].split()[-1], "0.000")
+        # One value column: the row has exactly one more field than the same row without it.
+        self.assertEqual(len(output[1].split()), len(plain[1].split()) + 1)
 
     # Headings return after unrelated feedback and after twenty uninterrupted rows.
     def test_repeats_headings_after_twenty_rows_and_interrupt(self):

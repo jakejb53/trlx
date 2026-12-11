@@ -22,6 +22,12 @@ carry them to the loss:
   divided by the weight sum of the whole accumulation window across ranks, as
   the unweighted loss is divided by its token count.
 
+With [dataset].masked_loss_weight_end_value the weight decays during the run (`weight_at`).
+The collator runs ahead of the optimizer step and cannot know it, so it only marks
+a mask-excluded token (MASKED); the trainer replaces that mark with the weight of the
+current step (`_WeightedLoss._step_weights`) for the loss and uses the same weight
+for the item count. Evaluation uses the weight of the step at which it runs.
+
 Both library hooks are private. `check_hooks` refuses to build the trainer when
 either has changed shape; a pin bump must re-check them against this module.
 
@@ -44,6 +50,11 @@ from trlx import TrlxError
 
 # Batch key of the per-token weight tensor, same shape as `labels`.
 WEIGHT_KEY = "masked_loss_weights"
+# In that tensor as the collator writes it, the place of a mask-excluded token: not
+# a weight, and no weight can equal it. The trainer puts the step's weight there
+# (`_WeightedLoss._step_weights`), so every weight in (0, 1] is usable and the
+# collator needs none. diagnostics.batch_summary counts these positions.
+MASKED = -1.0
 # The only SFT loss this module weights; config.py rejects the setting with any other.
 SUPPORTED_LOSS = "chunked_nll"
 
@@ -54,6 +65,24 @@ _ACTIVE_WEIGHTS = contextvars.ContextVar("trlx_masked_loss_weights", default=Non
 _CHUNKED_PARAMETERS = ("hidden_states", "lm_head_weight", "chunk_size", "labels", "shift_labels",
                        "num_items_in_batch", "logit_scale", "final_logit_softcapping", "lm_head_bias")
 _COUNT_PARAMETERS = ("self", "batch_samples", "device")
+
+
+# The weight of mask-excluded tokens for the update or evaluation that follows
+# `step` completed optimizer steps (SPEC 2.2). Without `end` the weight is the
+# constant `start`. With it, the weight falls linearly from `start` at step 0 to
+# `end` at `fraction` of `max_steps` and stays there; an absent fraction is the
+# whole run. `end` is returned itself once reached, never a rounded sum, so an end
+# of 0 is exactly 0. A pure function of the step: resume needs no saved state.
+def weight_at(start, end, fraction, step, max_steps):
+    if end is None:
+        return start
+    if not max_steps or max_steps <= 0:
+        raise ValueError("masked_loss_weight_end_value needs the total step count of the run, and the trainer state "
+                         "has none; the weight decays only inside training")
+    progress = step / ((1.0 if fraction is None else fraction) * max_steps)
+    if progress >= 1:
+        return end
+    return start + (end - start) * progress
 
 
 # Refuse a library whose private hooks have another signature than the one this
@@ -207,13 +236,13 @@ def placed_chunked_loss(model, loss_type):
 
 
 # Wraps the trainer's collator. A real token (attention 1) whose label is -100
-# was excluded by a loss mask: it gets `weight` and its label back. Tokens the
-# masks kept get weight 1. Padding keeps label -100 and gets weight 0.
+# was excluded by a loss mask: it gets the MASKED mark and its label back. Tokens
+# the masks kept get weight 1. Padding keeps label -100 and gets weight 0. The
+# collator runs ahead of the optimizer step, so it holds no weight of its own.
 class WeightedCollator:
-    # `base` is the trainer's own collator; `weight` is masked_loss_weight.
-    def __init__(self, base, weight):
+    # `base` is the trainer's own collator.
+    def __init__(self, base):
         self.base = base
-        self.weight = weight
 
     # Collates with the base, then derives the weights. A batch without an
     # attention mask cannot separate masked tokens from padding and is refused.
@@ -227,7 +256,7 @@ class WeightedCollator:
         masked = (labels == -100) & real
         weights = torch.zeros(labels.shape, dtype=torch.float32)
         weights[labels != -100] = 1.0
-        weights[masked] = self.weight
+        weights[masked] = MASKED
         batch["labels"] = torch.where(masked, batch["input_ids"], labels)
         batch[WEIGHT_KEY] = weights
         return batch
@@ -244,7 +273,26 @@ def _require_weights(batches):
 
 # Methods added to the SFT trainer class by `trainer_class`.
 class _WeightedLoss:
+    # The weight of mask-excluded tokens, or its start value when it decays.
     masked_loss_weight = None
+    # Decay settings (`weight_at`); None keeps the weight constant.
+    masked_loss_weight_end_value = None
+    masked_loss_weight_end_decay = None
+    # The weight most recently applied, for the metric record of that step
+    # (metrics.py). Set only in a decay run; None means the weight is constant.
+    applied_masked_loss_weight = None
+
+    # The weight for the current trainer step. One gradient-accumulation window
+    # and one evaluation pass each run at a single global_step, so the item count
+    # and every forward of that window or pass get the same weight. Every rank
+    # derives it from its own trainer state, which holds the same step.
+    def _current_weight(self):
+        if self.masked_loss_weight_end_value is None:
+            return self.masked_loss_weight
+        weight = weight_at(self.masked_loss_weight, self.masked_loss_weight_end_value,
+                           self.masked_loss_weight_end_decay, self.state.global_step, self.state.max_steps)
+        self.applied_masked_loss_weight = weight
+        return weight
 
     # config.py refuses unsupported settings and checks the hooks at startup; both
     # checks here guard direct construction. The collator is wrapped after the
@@ -255,7 +303,7 @@ class _WeightedLoss:
         if self.args.loss_type != SUPPORTED_LOSS:
             raise TrlxError(f"masked_loss_weight requires loss_type = {SUPPORTED_LOSS!r}, got {self.args.loss_type!r}")
         _install_dispatcher()
-        self.data_collator = WeightedCollator(self.data_collator, self.masked_loss_weight)
+        self.data_collator = WeightedCollator(self.data_collator)
 
     # The weight sum of the batches, through the parent's own counting, gather,
     # and parallelism division. With weight X: sum = X * (all trained tokens) +
@@ -282,13 +330,29 @@ class _WeightedLoss:
         if total is None:
             return total
         full = super()._get_num_items_in_batch(full_weight, device)
-        return self.masked_loss_weight * total + (1 - self.masked_loss_weight) * full
+        # The step's weight: at a decayed weight of 0 this is the count of full-weight
+        # tokens, the divisor of the unweighted masked loss.
+        weight = self._current_weight()
+        return weight * total + (1 - weight) * full
+
+    # Replaces the collator's MASKED mark with the weight of the current step. At
+    # weight 0 those tokens also get label -100 back: the loss then skips them as
+    # TRL's own loss does, and the step is the same computation as a run without
+    # the setting. Returns the weights and labels to use; the batch tensors are
+    # not modified.
+    def _step_weights(self, weights, labels):
+        weight = self._current_weight()
+        marked = weights == MASKED
+        weights = weights.masked_fill(marked, weight)
+        if weight == 0:
+            labels = labels.masked_fill(marked.to(labels.device), -100)
+        return weights, labels
 
     # The weights never reach the model forward; they are exposed only while the
     # parent's forward runs, so any other forward in the process stays unweighted.
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         _require_weights([inputs])
-        weights = inputs.pop(WEIGHT_KEY)
+        weights, inputs["labels"] = self._step_weights(inputs.pop(WEIGHT_KEY), inputs["labels"])
         token = _ACTIVE_WEIGHTS.set(weights)
         try:
             return super().compute_loss(model, inputs, return_outputs=return_outputs,
@@ -298,6 +362,9 @@ class _WeightedLoss:
 
 
 # The weighted trainer class over `base` (TRL's SFTTrainer or a subclass of it).
-def trainer_class(base, weight):
+# `end_value` and `end_decay` are the decay settings of `weight_at` (its `end` and
+# `fraction`); None is no decay.
+def trainer_class(base, weight, end_value=None, end_decay=None):
     return type(f"Weighted{base.__name__}", (_WeightedLoss, base),
-                {"__module__": __name__, "masked_loss_weight": weight})
+                {"__module__": __name__, "masked_loss_weight": weight, "masked_loss_weight_end_value": end_value,
+                 "masked_loss_weight_end_decay": end_decay})

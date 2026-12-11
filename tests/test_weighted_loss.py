@@ -8,6 +8,9 @@ WeightedTrainerTest builds trlx's trainer class on Qwen/Qwen3-0.6B on CPU, so it
 never competes with a training run for a GPU, and drives the trainer's own
 dataloader, counting method, loss, and evaluation step. The silent failure this
 guards is a loss divided by a count that does not match its weights.
+
+DecayTest drives a weight that decays during the run (masked_loss_weight_end_value) on a
+random GPT-2: the loss and its divisor at steps before, inside, and after the decay.
 """
 
 import tempfile
@@ -32,6 +35,13 @@ ROWS = [{"messages": [{"role": "user", "content": f"What follows {i} in counting
 def trl_chunked_loss(*args, **kwargs):
     current = sft_trainer._chunked_cross_entropy_loss
     return getattr(current, "_trlx_original", current)(*args, **kwargs)
+
+
+# A collated batch's per-token weights with the collator's mark replaced by `weight`,
+# as the trainer resolves them for a step at that weight.
+def resolved(batch, weight=WEIGHT):
+    marks = batch[weighted_loss.WEIGHT_KEY]
+    return torch.where(marks == weighted_loss.MASKED, torch.tensor(weight), marks)
 
 
 class WeightedFunctionTest(unittest.TestCase):
@@ -84,20 +94,21 @@ class WeightedFunctionTest(unittest.TestCase):
         counted, _, _, _ = self.weighted(weights, num_items_in_batch=torch.tensor(50.0))
         self.assertTrue(torch.allclose(counted * 50.0, local * weight_sum, atol=1e-5))
 
-    # Masked real tokens get the weight and their label back; kept tokens 1; padding stays excluded.
+    # Masked real tokens get the mark and their label back; kept tokens 1; padding stays excluded.
     def test_collator_weights(self):
         base = lambda examples: {"input_ids": torch.tensor([[5, 6, 7, 8], [9, 3, 0, 0]]),
                                  "labels": torch.tensor([[-100, -100, 7, 8], [-100, 3, -100, -100]]),
                                  "attention_mask": torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0]])}
-        batch = weighted_loss.WeightedCollator(base, WEIGHT)([])
+        batch = weighted_loss.WeightedCollator(base)([])
         self.assertEqual(batch["labels"].tolist(), [[5, 6, 7, 8], [9, 3, -100, -100]])
-        expected = torch.tensor([[WEIGHT, WEIGHT, 1, 1], [WEIGHT, 1, 0, 0]])
-        self.assertTrue(torch.allclose(batch[weighted_loss.WEIGHT_KEY], expected))
+        mark = weighted_loss.MASKED
+        expected = torch.tensor([[mark, mark, 1, 1], [mark, 1, 0, 0]])
+        self.assertTrue(torch.equal(batch[weighted_loss.WEIGHT_KEY], expected))
         # Failure evidence shows the split the restored labels no longer show.
         counts = diagnostics.batch_summary(batch)[weighted_loss.WEIGHT_KEY + "_counts"]
         self.assertEqual(counts, {"full_weight_positions": 3, "reduced_weight_positions": 3})
         with self.assertRaisesRegex(ValueError, "attention mask"):
-            weighted_loss.WeightedCollator(lambda examples: {"input_ids": 0, "labels": 0}, WEIGHT)([])
+            weighted_loss.WeightedCollator(lambda examples: {"input_ids": 0, "labels": 0})([])
 
     # A non-finite hidden state at an excluded position must not reach the loss, as with TRL's ignore_index.
     def test_excluded_position_cannot_poison_the_loss(self):
@@ -119,7 +130,7 @@ class WeightedFunctionTest(unittest.TestCase):
             with self.assertRaisesRegex(TrlxError, "_get_num_items_in_batch"):
                 weighted_loss.check_hooks()
 
-    # The setting is refused wherever the weighted loss cannot run, and outside (0, 1).
+    # The setting is refused wherever the weighted loss cannot run, and outside (0, 1].
     def test_config_refusals(self):
         # The trainer settings the check reads, in their accepted state unless changed.
         def args(**changes):
@@ -144,9 +155,54 @@ class WeightedFunctionTest(unittest.TestCase):
         table = {"split": False, "dataset_train": "rows.jsonl"}
         self.assertEqual(config._dataset("run.toml", {**table, "masked_loss_weight": WEIGHT}).masked_loss_weight, WEIGHT)
         self.assertIsNone(config._dataset("run.toml", {**table, "masked_loss_weight": "None"}).masked_loss_weight)
-        for value in (0, 1, 1.5, -0.1):
-            with self.subTest(value=value), self.assertRaisesRegex(TrlxError, "between 0 and 1"):
+        # 1 trains masked tokens fully and is valid; 0 is the mask itself.
+        self.assertEqual(config._dataset("run.toml", {**table, "masked_loss_weight": 1}).masked_loss_weight, 1.0)
+        for value in (0, 1.5, -0.1):
+            with self.subTest(value=value), self.assertRaisesRegex(TrlxError, "above 0 and at most 1"):
                 config._dataset("run.toml", {**table, "masked_loss_weight": value})
+
+    # Linear from the start weight at step 0 to the end value at the fraction of the run, then held.
+    def test_schedule(self):
+        at = weighted_loss.weight_at
+        self.assertEqual(at(WEIGHT, None, None, 7, 0), WEIGHT)  # No end value: constant, no step count needed.
+        self.assertEqual(at(WEIGHT, 0.0, 0.5, 0, 100), WEIGHT)
+        self.assertAlmostEqual(at(WEIGHT, 0.0, 0.5, 25, 100), WEIGHT / 2)
+        self.assertAlmostEqual(at(0.8, 0.2, 0.5, 25, 100), 0.5)
+        # The end value itself from the end of the decay on, not a rounded sum.
+        for step in (50, 51, 100):
+            self.assertEqual(at(WEIGHT, 0.0, 0.5, step, 100), 0.0)
+            self.assertEqual(at(0.3, 0.1, 0.5, step, 100), 0.1)
+        # An absent fraction is the whole run: the end value is reached at the final step.
+        self.assertAlmostEqual(at(WEIGHT, 0.0, None, 50, 100), WEIGHT / 2)
+        self.assertEqual(at(WEIGHT, 0.0, None, 100, 100), 0.0)
+        with self.assertRaisesRegex(ValueError, "total step count"):
+            at(WEIGHT, 0.0, None, 0, 0)
+
+    # Each decay setting needs the setting it refines and has its own interval.
+    def test_decay_config(self):
+        table = {"split": False, "dataset_train": "rows.jsonl", "masked_loss_weight": WEIGHT}
+        spec = config._dataset("run.toml", {**table, "masked_loss_weight_end_value": 0,
+                                            "masked_loss_weight_end_decay": 0.5})
+        self.assertEqual((spec.masked_loss_weight_end_value, spec.masked_loss_weight_end_decay), (0.0, 0.5))
+        spec = config._dataset("run.toml", {**table, "masked_loss_weight_end_value": "None",
+                                            "masked_loss_weight_end_decay": "None"})
+        self.assertEqual((spec.masked_loss_weight_end_value, spec.masked_loss_weight_end_decay), (None, None))
+        self.assertEqual(config._dataset("run.toml", {**table, "masked_loss_weight_end_value": 0.1,
+                                                      "masked_loss_weight_end_decay": 1}
+                                         ).masked_loss_weight_end_decay, 1.0)
+        # A decay may start at full weight.
+        self.assertEqual(config._dataset("run.toml", {**table, "masked_loss_weight": 1,
+                                                      "masked_loss_weight_end_value": 0}).masked_loss_weight, 1.0)
+        for expected, changes in (
+            ("requires masked_loss_weight:", {"masked_loss_weight": "None", "masked_loss_weight_end_value": 0}),
+            ("below masked_loss_weight", {"masked_loss_weight_end_value": WEIGHT}),
+            ("below masked_loss_weight", {"masked_loss_weight_end_value": -0.1}),
+            ("requires masked_loss_weight_end_value", {"masked_loss_weight_end_decay": 0.5}),
+            ("at most 1", {"masked_loss_weight_end_value": 0, "masked_loss_weight_end_decay": 0}),
+            ("at most 1", {"masked_loss_weight_end_value": 0, "masked_loss_weight_end_decay": 1.5}),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(TrlxError, expected):
+                config._dataset("run.toml", {**table, **changes})
 
 
 class WeightedTrainerTest(unittest.TestCase):
@@ -185,17 +241,17 @@ class WeightedTrainerTest(unittest.TestCase):
         with torch.no_grad():
             logits = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits[:, :-1].float()
         targets = batch["labels"][:, 1:]
-        weights = batch[weighted_loss.WEIGHT_KEY][:, 1:] * (targets != -100)
+        weights = resolved(batch)[:, 1:] * (targets != -100)
         token_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.clamp(min=0).reshape(-1),
                                      reduction="none").view(targets.shape)
         correct = ((logits.argmax(-1) == targets) * weights).sum()
         return (token_loss * weights).sum(), correct, weights.sum()
 
-    # The collated batch carries both weights: the mask is assistant-only, so prompts are reduced.
+    # The collated batch carries both groups: the mask is assistant-only, so prompts hold the mark.
     def test_batch_has_both_weights(self):
         weights = self.batches[0][weighted_loss.WEIGHT_KEY]
         real = self.batches[0]["attention_mask"].bool()
-        self.assertEqual(sorted(set(weights[real].tolist())), sorted({torch.tensor(WEIGHT).item(), 1.0}))
+        self.assertEqual(sorted(set(weights[real].tolist())), sorted({weighted_loss.MASKED, 1.0}))
         self.assertTrue((self.batches[0]["labels"][real] != -100).all())
 
     # The count the trainer divides by is the weight sum, for one batch and for an accumulation window.
@@ -238,36 +294,43 @@ class WeightedTrainerTest(unittest.TestCase):
         self.assertTrue(torch.allclose(loss, loss_sum / weight_sum, rtol=1e-3))
 
 
-# A random-weight GPT-2 saved to a temporary directory: no download, and a model
-# whose loss type transformers does not recognise as label-shifting, so the stock
-# count would include position 0 of every row.
+# The weighted trainer on a random-weight GPT-2 with a character tokenizer, on CPU:
+# no download. `decay` holds the decay settings of weighted_loss.trainer_class. The
+# model is seeded, so every trainer built here has the same weights.
+def gpt2_trainer(output_dir, weight=WEIGHT, **decay):
+    import string
+
+    from tokenizers import Tokenizer
+    from tokenizers.models import BPE
+    from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
+    from trl import SFTConfig, SFTTrainer
+
+    vocab = {token: index for index, token in enumerate(dict.fromkeys(["<pad>", "<unk>", "<eos>", *string.printable]))}
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(BPE(vocab, [], unk_token="<unk>")),
+                                        pad_token="<pad>", unk_token="<unk>", eos_token="<eos>")
+    torch.manual_seed(0)
+    # Dropout off: the tests' references are plain forwards and must match in any mode.
+    model = GPT2LMHeadModel(GPT2Config(vocab_size=len(vocab), n_positions=128, n_embd=32, n_layer=2, n_head=2,
+                                       bos_token_id=2, eos_token_id=2, pad_token_id=0,
+                                       resid_pdrop=0.0, embd_pdrop=0.0, attn_pdrop=0.0))
+    args = SFTConfig(output_dir=output_dir, per_device_eval_batch_size=4, max_steps=1, report_to="none",
+                     use_cpu=True, disable_tqdm=True, max_length=64, save_strategy="no", shuffle_dataset=False)
+    # prompt/completion rows: TRL masks the prompt, so position 0 of every row is a masked real token.
+    rows = datasets.Dataset.from_list([{"prompt": f"question {i}: ", "completion": f"answer {i}."} for i in range(4)])
+    trainer = weighted_loss.trainer_class(SFTTrainer, weight, **decay)(
+        model=model, args=args, train_dataset=rows, eval_dataset=rows, processing_class=tokenizer)
+    assert next(trainer.model.parameters()).device.type == "cpu"
+    return trainer
+
+
+# A model whose loss type transformers does not recognise as label-shifting, so the
+# stock count would include position 0 of every row.
 class UnrecognisedLossTest(unittest.TestCase):
-    # Builds the model, a character tokenizer, and the weighted trainer on CPU.
+    # Builds the weighted trainer and one evaluation batch.
     @classmethod
     def setUpClass(cls):
-        import string
-
-        from tokenizers import Tokenizer
-        from tokenizers.models import BPE
-        from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
-        from trl import SFTConfig, SFTTrainer
-
         cls._tmp = tempfile.TemporaryDirectory()
-        vocab = {token: index for index, token in enumerate(dict.fromkeys(["<pad>", "<unk>", "<eos>", *string.printable]))}
-        tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(BPE(vocab, [], unk_token="<unk>")),
-                                            pad_token="<pad>", unk_token="<unk>", eos_token="<eos>")
-        torch.manual_seed(0)
-        # Dropout off: the reference below is a plain forward and must match in any mode.
-        model = GPT2LMHeadModel(GPT2Config(vocab_size=len(vocab), n_positions=128, n_embd=32, n_layer=2, n_head=2,
-                                           bos_token_id=2, eos_token_id=2, pad_token_id=0,
-                                           resid_pdrop=0.0, embd_pdrop=0.0, attn_pdrop=0.0))
-        args = SFTConfig(output_dir=cls._tmp.name, per_device_eval_batch_size=4, max_steps=1, report_to="none",
-                         use_cpu=True, disable_tqdm=True, max_length=64, save_strategy="no", shuffle_dataset=False)
-        # prompt/completion rows: TRL masks the prompt, so position 0 of every row is a masked real token.
-        rows = datasets.Dataset.from_list([{"prompt": f"question {i}: ", "completion": f"answer {i}."} for i in range(4)])
-        cls.trainer = weighted_loss.trainer_class(SFTTrainer, WEIGHT)(
-            model=model, args=args, train_dataset=rows, eval_dataset=rows, processing_class=tokenizer)
-        assert next(cls.trainer.model.parameters()).device.type == "cpu"
+        cls.trainer = gpt2_trainer(cls._tmp.name)
         cls.batch = next(iter(cls.trainer.get_eval_dataloader()))
 
     # Removes the trainer's output directory.
@@ -278,8 +341,8 @@ class UnrecognisedLossTest(unittest.TestCase):
     # The divisor is the weight sum of the trained positions, although the parent would count position 0.
     def test_count_excludes_position_zero(self):
         self.assertFalse(self.trainer._loss_shifts_labels)
-        weights = self.batch[weighted_loss.WEIGHT_KEY]
-        self.assertTrue((weights[:, 0] == WEIGHT).all())
+        self.assertTrue((self.batch[weighted_loss.WEIGHT_KEY][:, 0] == weighted_loss.MASKED).all())
+        weights = resolved(self.batch)
         trained = (weights[:, 1:] * (self.batch["labels"][:, 1:] != -100)).sum()
         count = self.trainer._get_num_items_in_batch([self.batch], self.trainer.args.device)
         self.assertTrue(torch.allclose(torch.as_tensor(count, dtype=torch.float32), trained, atol=1e-4))
@@ -291,11 +354,93 @@ class UnrecognisedLossTest(unittest.TestCase):
         with torch.no_grad():
             logits = self.trainer.model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
         targets = batch["labels"][:, 1:]
-        weights = batch[weighted_loss.WEIGHT_KEY][:, 1:] * (targets != -100)
+        weights = resolved(batch)[:, 1:] * (targets != -100)
         token_loss = F.cross_entropy(logits[:, :-1].reshape(-1, logits.size(-1)), targets.clamp(min=0).reshape(-1),
                                      reduction="none").view(targets.shape)
         loss, _, _ = self.trainer.prediction_step(self.trainer.model, batch, prediction_loss_only=True)
         self.assertTrue(torch.allclose(loss, (token_loss * weights).sum() / weights.sum(), rtol=1e-4))
+
+
+# A weight that decays from WEIGHT to 0 over the first half of a 10-step run. The
+# tests set the trainer state's step, as training does, and never train. The silent
+# failure this guards is a loss and a divisor that use different weights.
+class DecayTest(unittest.TestCase):
+    # Builds the decay trainer and one evaluation batch.
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.trainer = gpt2_trainer(cls._tmp.name, end_value=0.0, end_decay=0.5)
+        cls.trainer.state.max_steps = 10
+        cls.batch = next(iter(cls.trainer.get_eval_dataloader()))
+        cls.trainer.model.eval()
+        with torch.no_grad():
+            logits = cls.trainer.model(input_ids=cls.batch["input_ids"],
+                                       attention_mask=cls.batch["attention_mask"]).logits[:, :-1]
+        # The collated labels are restored at every real token; the mark separates the two groups.
+        targets = cls.batch["labels"][:, 1:]
+        mark = cls.batch[weighted_loss.WEIGHT_KEY][:, 1:]
+        cls.token_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.clamp(min=0).reshape(-1),
+                                         reduction="none").view(targets.shape)
+        cls.kept = (mark == 1.0).float()
+        cls.masked = (mark == weighted_loss.MASKED).float()
+
+    # Removes the trainer's output directory.
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    # Evaluation loss and divisor of the batch at `step`, from the trainer's own methods.
+    def measured(self, step):
+        self.trainer.state.global_step = step
+        count = self.trainer._get_num_items_in_batch([self.batch], self.trainer.args.device)
+        loss, _, _ = self.trainer.prediction_step(self.trainer.model, dict(self.batch), prediction_loss_only=True)
+        return loss, torch.as_tensor(count, dtype=torch.float32)
+
+    # At each step the loss is the weighted mean under that step's weight, the divisor is
+    # that weight sum, and the trainer exposes the weight for the metric record.
+    def test_loss_follows_the_schedule(self):
+        for step, weight in ((0, WEIGHT), (2, WEIGHT * 0.6), (4, WEIGHT * 0.2)):
+            with self.subTest(step=step):
+                weights = self.kept + weight * self.masked
+                loss, count = self.measured(step)
+                self.assertTrue(torch.allclose(count, weights.sum(), atol=1e-4))
+                self.assertTrue(torch.allclose(loss, (self.token_loss * weights).sum() / weights.sum(), rtol=1e-4))
+                self.assertAlmostEqual(self.trainer.applied_masked_loss_weight, weight)
+
+    # From the end of the decay the step is a plain masked step: the mean over the kept
+    # tokens alone, with their count as the divisor. The batch itself keeps its labels.
+    def test_zero_weight_is_the_masked_loss(self):
+        for step in (5, 10):
+            with self.subTest(step=step):
+                loss, count = self.measured(step)
+                self.assertEqual(self.trainer.applied_masked_loss_weight, 0.0)
+                self.assertTrue(torch.allclose(count, self.kept.sum()))
+                self.assertTrue(torch.allclose(loss, (self.token_loss * self.kept).sum() / self.kept.sum(), rtol=1e-4))
+        self.assertTrue((self.batch["labels"][self.batch["attention_mask"].bool()] != -100).all())
+
+    # A start weight of 1 gives masked tokens the weight of kept tokens; only the collator's
+    # mark tells them apart. Step 0 counts every real token fully, and the end of the decay
+    # counts the kept tokens alone.
+    def test_start_weight_of_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trainer = gpt2_trainer(tmp, weight=1.0, end_value=0.0, end_decay=0.5)
+            trainer.state.max_steps = 10
+            for step, weights in ((0, self.kept + self.masked), (5, self.kept)):
+                with self.subTest(step=step):
+                    trainer.state.global_step = step
+                    count = trainer._get_num_items_in_batch([self.batch], trainer.args.device)
+                    loss, _, _ = trainer.prediction_step(trainer.model, dict(self.batch), prediction_loss_only=True)
+                    self.assertTrue(torch.allclose(torch.as_tensor(count, dtype=torch.float32), weights.sum()))
+                    self.assertTrue(torch.allclose(loss, (self.token_loss * weights).sum() / weights.sum(), rtol=1e-4))
+
+    # A trainer state without a total step count cannot place the step in the run.
+    def test_missing_total_is_an_error(self):
+        self.trainer.state.max_steps = 0
+        try:
+            with self.assertRaisesRegex(ValueError, "total step count"):
+                self.trainer._get_num_items_in_batch([self.batch], self.trainer.args.device)
+        finally:
+            self.trainer.state.max_steps = 10
 
 
 # A model accelerate placed over devices: its root hook hides the forward TRL

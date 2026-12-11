@@ -963,7 +963,10 @@ def build_trainer(cfg, model, processor, train_set, eval_set, callbacks, *, prog
     if cfg.dataset.masked_loss_weight is not None:
         # Mask-excluded tokens train at a reduced weight (SPEC 2.2). config.py admits the
         # setting only for sft with the chunked loss, so this never meets the replay subclass.
-        trainer_cls = weighted_loss.trainer_class(trainer_cls, cfg.dataset.masked_loss_weight)
+        # The end value and fraction make the weight decay during the run; None keeps it constant.
+        trainer_cls = weighted_loss.trainer_class(
+            trainer_cls, cfg.dataset.masked_loss_weight, end_value=cfg.dataset.masked_loss_weight_end_value,
+            end_decay=cfg.dataset.masked_loss_weight_end_decay)
     trainer_cls = diagnostics.trainer_class(trainer_cls)
     try:
         # placed_chunked_loss: a model-parallel model keeps accelerate's root hook except while

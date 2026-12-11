@@ -109,6 +109,11 @@ def _selected(cfg):
             selected.add("dataset.reasoning_only_loss")
         if cfg.dataset.masked_loss_weight is not None:
             selected.add("dataset.masked_loss_weight")
+        # The decay settings exist only beside the weight (config.py).
+        if cfg.dataset.masked_loss_weight_end_value is not None:
+            selected.add("dataset.masked_loss_weight_end_value")
+        if cfg.dataset.masked_loss_weight_end_decay is not None:
+            selected.add("dataset.masked_loss_weight_end_decay")
     for feature, details in _FEATURES.items():
         if getattr(cfg.args, feature, False):
             selected.update(details)

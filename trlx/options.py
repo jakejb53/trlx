@@ -807,12 +807,23 @@ def add_training_options(parser, method_name):
                         "Requires the same reasoning/messages rows for training, evaluation, and replay. "
                         "Default: disabled."))
         wrapper.append(("--masked-loss-weight", "dataset.masked_loss_weight", float | None,
-                        "Loss weight, strictly between 0 and 1, of every real token a loss mask excludes "
+                        "Loss weight, above 0 and at most 1, of every real token a loss mask excludes "
                         "(--assistant-only-loss, --completion-only-loss, --reasoning-only-loss, or supplied "
                         "labels); other trained tokens keep weight 1. Loss, token accuracy, and entropy are "
                         "weighted in training and evaluation. Requires the chunked_nll loss; not with "
                         "--packing, --eval-packing, --padding-free, or replay kl_coef > 0. "
                         "None removes a configured weight. Default: unset, masked tokens stay excluded."))
+        wrapper.append(("--masked-loss-weight-end-value", "dataset.masked_loss_weight_end_value", float | None,
+                        "Decay --masked-loss-weight linearly during the run to this value, at least 0 and below "
+                        "that weight; 0 ends the run with masked tokens excluded. The weight changes once per "
+                        "optimizer step, and each evaluation uses the weight of its step. Requires "
+                        "--masked-loss-weight. None removes a configured value. Default: unset, constant weight."))
+        wrapper.append(("--masked-loss-weight-end-decay", "dataset.masked_loss_weight_end_decay",
+                        float | None,
+                        "Fraction of the total training steps used for the decay to "
+                        "--masked-loss-weight-end-value, starting at step 0; the weight is held at that value "
+                        "for the remaining steps. Above 0, at most 1. Requires --masked-loss-weight-end-value. "
+                        "None removes a configured value. Default: unset, the whole run."))
         wrapper.append(("--include-reasoning", "dataset.include_reasoning", bool,
                         "Include a nonempty separate reasoning column in raw messages rows with exactly "
                         "one assistant response. Map in memory to the validated template's native field "
