@@ -22,7 +22,8 @@ carry them to the loss:
   divided by the weight sum of the whole accumulation window across ranks, as
   the unweighted loss is divided by its token count.
 
-With [dataset].masked_loss_weight_end_value the weight decays during the run (`weight_at`).
+With [dataset].masked_loss_weight_end_value the weight moves during the run, down or up
+(`weight_at`).
 The collator runs ahead of the optimizer step and cannot know it, so it only marks
 a mask-excluded token (MASKED); the trainer replaces that mark with the weight of the
 current step (`_WeightedLoss._step_weights`) for the loss and uses the same weight
@@ -69,8 +70,8 @@ _COUNT_PARAMETERS = ("self", "batch_samples", "device")
 
 # The weight of mask-excluded tokens for the update or evaluation that follows
 # `step` completed optimizer steps (SPEC 2.2). Without `end` the weight is the
-# constant `start`. With it, the weight falls linearly from `start` at step 0 to
-# `end` at `fraction` of `max_steps` and stays there; an absent fraction is the
+# constant `start`. With it, the weight moves linearly, down or up, from `start` at
+# step 0 to `end` at `fraction` of `max_steps` and stays there; an absent fraction is the
 # whole run. `end` is returned itself once reached, never a rounded sum, so an end
 # of 0 is exactly 0. A pure function of the step: resume needs no saved state.
 def weight_at(start, end, fraction, step, max_steps):

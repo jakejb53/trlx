@@ -664,18 +664,21 @@ def _add_generation_options(parser):
         "with --judge, the judge, splits them by prompt, then shows the review. Requires --eval-fraction and "
         "every --sample option except --sample-model, --sample-temperature, and --sample-top-p. --judge requires "
         "every --judge option except --judge-model. --samples-file in place of --prompt-file labels saved "
-        "completions without sampling; it requires --sample-min-tokens and takes no other sampling option.")
+        "completions without sampling; it requires --sample-min-tokens, or --sample-chat for saved chat replies, "
+        "and takes no other sampling option.")
     for flag, key, hint, description in (
         ("--prompt-file", "sampling.prompts", str,
-         "Dataset with a string prompt column; each prompt is sent raw, without a chat template. "
-         "Conflicts with every dataset source option."),
+         "Dataset with a string prompt column; each prompt is sent raw, without a chat template, or with "
+         "--sample-chat as the only user message. Conflicts with every dataset source option."),
         ("--samples-file", "sampling.samples", str,
          "Dataset of saved completions with the columns of kto-samples.jsonl (prompt, completion, finish_reason), "
          "for example that file or its partial file from an earlier run. They are cut, labelled, and split as "
          "sampled completions are, and no sampling request is sent. Requires --sample-min-tokens; conflicts with "
-         "--prompt-file and every other --sample option."),
+         "--prompt-file and every other --sample option. With --sample-chat the rows are saved chat replies with "
+         "a reasoning column too, such as the output of dataset responses, and --sample-min-tokens is not used."),
         ("--sample-endpoint", "sampling.endpoint", str,
-         "OpenAI-compatible API base serving the model being trained, e.g. http://host:8000/v1; /completions is appended."),
+         "OpenAI-compatible API base serving the model being trained, e.g. http://host:8000/v1; /completions is appended, "
+         "or /chat/completions with --sample-chat."),
         ("--sample-model", "sampling.model", str,
          "Served model name; sent only when set, otherwise the endpoint answers with the model it serves."),
         ("--n-samples-per-prompt", "sampling.n", int, "Completions requested per prompt; positive."),
@@ -683,7 +686,18 @@ def _add_generation_options(parser):
          "Token limit of each sampled completion; positive and above --sample-min-tokens, for example twice it."),
         ("--sample-min-tokens", "sampling.min_tokens", int,
          "Minimum length of each sampled completion, in estimated tokens (characters / 3.5); positive. "
-         "A completion that stops before it is retried; one that reaches it is cut back to it at a sentence end."),
+         "A completion that stops before it is retried; one that reaches it is cut back to it at a sentence end. "
+         "Not used with --sample-chat."),
+        ("--sample-chat", "sampling.chat", bool,
+         "Sample through /chat/completions: each prompt is the only user message, and a reply is kept "
+         "as received with its reasoning and finish reason, without a minimum length or a cut. A reply with a "
+         "blank answer is retried and then dropped. The gates read the answer only. Rows train as "
+         "conversations; a reply the token limit stopped trains without the tokens that end the assistant turn. Add "
+         "--include-reasoning to train the reasoning. Conflicts with --sample-min-tokens. Off unless given."),
+        ("--context-file", "sampling.context", str,
+         "UTF-8 JSON array of message objects, sent unchanged before the prompt in every chat sampling request, "
+         "relative to the config directory; build one with dataset context. Judge requests, training rows, and "
+         "the data files are without it. Requires --sample-chat; conflicts with --samples-file."),
         ("--sample-concurrency", "sampling.concurrency", int,
          "Sampling requests in flight at once, one completion per request; positive."),
         ("--sample-timeout", "sampling.timeout", float, "Seconds allowed per sampling request; positive."),
@@ -807,15 +821,17 @@ def add_training_options(parser, method_name):
                         "Requires the same reasoning/messages rows for training, evaluation, and replay. "
                         "Default: disabled."))
         wrapper.append(("--masked-loss-weight", "dataset.masked_loss_weight", float | None,
-                        "Loss weight, above 0 and at most 1, of every real token a loss mask excludes "
+                        "Loss weight, above 0 and at most 1 (0 is valid with --masked-loss-weight-end-value), "
+                        "of every real token a loss mask excludes "
                         "(--assistant-only-loss, --completion-only-loss, --reasoning-only-loss, or supplied "
                         "labels); other trained tokens keep weight 1. Loss, token accuracy, and entropy are "
                         "weighted in training and evaluation. Requires the chunked_nll loss; not with "
                         "--packing, --eval-packing, --padding-free, or replay kl_coef > 0. "
                         "None removes a configured weight. Default: unset, masked tokens stay excluded."))
         wrapper.append(("--masked-loss-weight-end-value", "dataset.masked_loss_weight_end_value", float | None,
-                        "Decay --masked-loss-weight linearly during the run to this value, at least 0 and below "
-                        "that weight; 0 ends the run with masked tokens excluded. The weight changes once per "
+                        "Decay --masked-loss-weight linearly during the run to this value; a value above that "
+                        "weight is a reverse decay. At least 0, at most 1, and not that weight itself. 0 ends "
+                        "the run with masked tokens excluded. The weight changes once per "
                         "optimizer step, and each evaluation uses the weight of its step. Requires "
                         "--masked-loss-weight. None removes a configured value. Default: unset, constant weight."))
         wrapper.append(("--masked-loss-weight-end-decay", "dataset.masked_loss_weight_end_decay",
@@ -843,6 +859,18 @@ def add_training_options(parser, method_name):
                         "or --dataset-eval. Default: disabled. check validates without generating. "
                         "Requires [prompts].synthetic_eval_summary relative to the config directory; "
                         "init writes prompts/synthetic-eval-summary.prompt with required {text}. No fallback."))
+    if method_name == "kto":
+        # The same [dataset] keys as sft; kto maps the reasoning and applies no loss mask or fitting (SPEC 2.2).
+        wrapper.append(("--include-reasoning", "dataset.include_reasoning", bool,
+                        "Train the separate reasoning column of conversational rows: map it in memory into the "
+                        "reasoning field of the one assistant message of each completion. A row with empty "
+                        "reasoning is unchanged. Plain-text rows and reasoning the rendered conversation does "
+                        "not hold exactly once are errors. Default: disabled."))
+        wrapper.append(("--response-template", "dataset.response_template", str,
+                        "JSON file with a Transformers response template that identifies the reasoning field "
+                        "for --include-reasoning. Use it for a model whose tokenizer has no response template "
+                        "and whose chat template TRL does not recognize. Not written to checkpoints. "
+                        "Requires --include-reasoning."))
     if "teacher" in method.blocks:
         wrapper += [
             ("--teacher", "teacher.path", str, "Teacher model directory or ID; required for distillation."),

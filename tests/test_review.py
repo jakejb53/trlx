@@ -142,6 +142,21 @@ class Rendering(unittest.TestCase):
         self.assertTrue(lines[long_line + 1].lstrip().startswith("# "))
         self.assertTrue(all(len(line) <= 80 for line in lines if "#" in line))
 
+    # A wide terminal has room for a long argument beside its comment, but the argument
+    # would push every other comment away from its own argument. The comment column stays
+    # within the fixed limit at any width.
+    def test_long_argument_never_widens_the_comment_gap(self):
+        pattern = r".*\.language_model\..*(proj(_[abz]|_qkv)?|weight(_up|_down)?|shared_expert_gate)"
+        cfg = configuration(extra={"peft": {"r": 16, "lora_alpha": 16, "target_modules": pattern}})
+        for width in (80, 120, 166, 300):
+            with self.subTest(width=width):
+                lines = review.render(cfg, width=width).splitlines()
+                columns = {line.index("#") for line in lines if "#" in line}
+                self.assertEqual(len(columns), 1)
+                self.assertLessEqual(columns.pop(), 43)
+                long_line = lines.index("--lora-target-modules " + shlex.quote(pattern))
+                self.assertTrue(lines[long_line + 1].lstrip().startswith("# "))
+
     # Disabled schedules and features cannot advertise controls that do nothing.
     def test_inactive_settings_are_hidden(self):
         cfg = configuration(extra={"max_steps": 12, "save_strategy": "epoch", "save_steps": 8,

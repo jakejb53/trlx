@@ -256,6 +256,8 @@ class DatasetOutputs(unittest.TestCase):
         summary_prompt.write_text("Summarize accurately.", encoding="utf-8")
         judge_prompt = self.root / "judge.prompt"
         judge_prompt.write_text("Prose? {text}", encoding="utf-8")
+        prompts = self.root / "prompts.jsonl"
+        prompts.write_text('{"prompt": "First?"}\n{"prompt": "Second?"}\n', encoding="utf-8")
         cases = {
             "convert": ([messages, "--to", "prompt-completion"], "converting messages"),
             "shuffle": ([self.source, "--seed", "3"], "shuffling rows"),
@@ -282,6 +284,9 @@ class DatasetOutputs(unittest.TestCase):
                        "--endpoint", "https://example.invalid/v1", "--model", "model", "--n", "1",
                        "--max-tokens", "32", "--concurrency", "1", "--timeout", "1", "--retries", "0"],
                       "judging rows from model"),
+            "responses": ([prompts, "--endpoint", "https://example.invalid/v1", "--n", "1",
+                           "--max-tokens", "32", "--concurrency", "1", "--timeout", "1", "--retries", "0"],
+                          "sampling responses from https://example.invalid/v1/chat/completions"),
             "stats": ([self.source], "counting tokens in text"),
         }
         # UI progress is per request; stdin authoring progress is covered in test_authoring_cli.
@@ -318,7 +323,7 @@ class DatasetOutputs(unittest.TestCase):
                 self.assertIn(processing, stderr.getvalue())
                 self.assertIn(f"dataset {name}: completed; elapsed", stderr.getvalue())
                 self.assertNotIn(f"dataset {name}:", stdout.getvalue())
-                self.assertEqual(request.call_count, 2 if name in {"chat", "eval-build", "judge"} else 0)
+                self.assertEqual(request.call_count, 2 if name in {"chat", "eval-build", "judge", "responses"} else 0)
                 if name != "stats":
                     self.assertTrue(output.is_file())
                     self.assertIn(f"published {output}", stderr.getvalue())
@@ -391,6 +396,77 @@ class StatsFailures(unittest.TestCase):
                 patch.object(stats, "_logprob", side_effect=RuntimeError("model bug")):
             with self.assertRaisesRegex(RuntimeError, "model bug"):
                 stats.logprobs([{"prompt": "p", "completion": "c"}], Mock(), Mock(), "cuda")
+
+
+# `dataset responses` (SPEC 3): rules that fail silently when wrong. A blank answer
+# kept as a row, or an unreachable endpoint that ends as a completed run with an
+# empty output, would both look like success.
+class Responses(unittest.TestCase):
+    def setUp(self):
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT)))
+        self.prompts = self.root / "prompts.jsonl"
+        self.prompts.write_text('{"prompt": "First?"}\n', encoding="utf-8")
+        self.out = self.root / "out.jsonl"
+
+    # Runs the command with the given endpoint replies (message content, finish reason), in order.
+    def run_command(self, replies, *extra):
+        bodies = [io.BytesIO(json.dumps({"choices": [{"message": {"content": content, "reasoning_content": "why"},
+                                                      "finish_reason": reason}]}).encode())
+                  for content, reason in replies]
+        stderr = io.StringIO()
+        with patch("dataset.cli.env.load"), patch("dataset.endpoint.time.sleep"), \
+                patch("dataset.endpoint.urllib.request.urlopen", side_effect=bodies) as request, \
+                contextlib.redirect_stderr(stderr):
+            status = cli.main(["responses", str(self.prompts), "--out", str(self.out), "--endpoint",
+                               "https://example.invalid/v1", "--n", "1", "--max-tokens", "8", *extra])
+        return status, stderr.getvalue(), request
+
+    # A blank answer is sent again; the row comes from the reply that holds an answer.
+    def test_blank_answer_is_retried(self):
+        status, stderr, request = self.run_command([("", "length"), ("An answer.", "stop")], "--retries", "1")
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual([json.loads(line) for line in self.out.read_text().splitlines()],
+                         [{"prompt": "First?", "completion": "An answer.", "reasoning": "why", "finish_reason": "stop"}])
+        self.assertFalse(pathlib.Path(f"{self.out}.partial.jsonl").exists())
+
+    # With every request dropped there is no result: an error, no output, and no partial file left.
+    def test_run_without_a_result_is_an_error(self):
+        status, stderr, _ = self.run_command([(" ", "length")], "--retries", "0")
+        self.assertEqual(status, 1)
+        self.assertIn("no output: all 1 requests were dropped", stderr)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(pathlib.Path(f"{self.out}.partial.jsonl").exists())
+
+    # --api-key names the variable; its value travels as the bearer token and is not printed.
+    def test_api_key_is_read_from_the_named_variable(self):
+        with patch.dict(os.environ, {"TRLX_TEST_RESPONSES_KEY": "secret-value"}):
+            status, stderr, request = self.run_command([("An answer.", "stop")], "--api-key", "TRLX_TEST_RESPONSES_KEY")
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(request.call_args.args[0].get_header("Authorization"), "Bearer secret-value")
+        self.assertNotIn("secret-value", stderr)
+        status, stderr, _ = self.run_command([], "--api-key", "TRLX_TEST_UNSET_KEY", "--force")
+        self.assertEqual(status, 1)
+        self.assertIn("names an environment variable", stderr)
+
+    # `dataset judge` has the same rule: when no row gets its verdicts, nothing is published.
+    def test_judge_without_a_result_is_an_error(self):
+        rows = self.root / "rows.jsonl"
+        rows.write_text('{"completion": "Some prose."}\n', encoding="utf-8")
+        prompt = self.root / "judge.prompt"
+        prompt.write_text("Prose? {text}", encoding="utf-8")
+        # A reply with no verdict is rejected; with no retries the only row is dropped.
+        body = io.BytesIO(json.dumps({"choices": [{"message": {"content": "Maybe."}, "finish_reason": "stop"}]}).encode())
+        stderr = io.StringIO()
+        with patch("dataset.cli.env.load"), patch("dataset.endpoint.urllib.request.urlopen", side_effect=[body]), \
+                contextlib.redirect_stderr(stderr):
+            status = cli.main(["judge", str(rows), "--out", str(self.out), "--name", "strict", "--prompt", str(prompt),
+                               "--endpoint", "https://example.invalid/v1", "--n", "1", "--max-tokens", "8",
+                               "--retries", "0"])
+        self.assertEqual(status, 1)
+        self.assertIn("no output: all 1 rows were left out", stderr.getvalue())
+        self.assertFalse(self.out.exists())
+        self.assertFalse(pathlib.Path(f"{self.out}.partial.jsonl").exists())
 
 
 # Allow direct execution as well as unittest discovery.

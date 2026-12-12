@@ -21,6 +21,12 @@ then cut back to it, so the gates and the trainer see rows of about equal
 length and the label cannot follow length. A completion the endpoint client
 dropped after its retries is absent from every file.
 
+With [sampling].chat the samples come from /chat/completions instead: each
+prompt is one user message, and a row also holds the reply's reasoning. Such a
+reply is kept as received, with no minimum and no cut, and the training and
+evaluation files hold conversational rows, which the trainer tokenizes through
+the chat template. Both gates still read the answer text alone.
+
 train.py owns the ordering around this (validation before, review after); the
 functions here read no run config and never start training.
 """
@@ -35,6 +41,8 @@ import random
 from fractions import Fraction
 
 from dataset import prompts as prompt_files
+# Chat sampling and its row form are defined once, with `dataset responses`.
+from dataset import responses
 from dataset.cpt import estimate_tokens
 # The cut is defined once, with `dataset continuations` (dataset/cut.py), so sampled
 # and human completions end by the same rule.
@@ -87,6 +95,8 @@ class Summary:
     eval: dict
     judge_votes: int = 1  # judge requests per completion ([judge].n)
     judge_split: int = 0  # completions whose verdicts differed; they have no label and are in neither split
+    chat: bool = False    # [sampling].chat: chat replies, never cut; cut_sentence and cut_word are 0
+    unfinished: int = 0   # chat replies stopped inside their answer; trained without the end of the turn
 
     # The file a later run names with --dataset-train.
     @property
@@ -186,16 +196,22 @@ def load_prompts(ref, progress):
 # Sampling accepts a non-blank completion only when it reaches `min_tokens`, so
 # that every row is cut to one length window. A shorter one here would differ
 # from the other rows in length, and is an error and never skipped.
-def load_samples(ref, min_tokens, progress):
+# With `chat` the rows are saved chat replies (the output of `dataset responses`):
+# each also needs a string `reasoning`, `min_tokens` is None, and no length is checked.
+def load_samples(ref, min_tokens, progress, chat=False):
     dataset = data_load.load_ref(ref, progress=progress)
-    missing = [name for name in ("prompt", "completion", "finish_reason") if name not in dataset.column_names]
+    needed = ("prompt", "completion", "reasoning", "finish_reason") if chat else ("prompt", "completion",
+                                                                                 "finish_reason")
+    missing = [name for name in needed if name not in dataset.column_names]
     if missing:
-        raise TrlxError(f"{ref.source}: --samples-file needs the columns of kto-samples.jsonl; missing: "
+        raise TrlxError(f"{ref.source}: --samples-file needs the columns of kto-samples.jsonl"
+                        f"{' for chat replies (' + ', '.join(needed) + ')' if chat else ''}; missing: "
                         f"{', '.join(missing)}; columns: {', '.join(dataset.column_names)}")
+    reasonings = dataset["reasoning"] if chat else [None] * dataset.num_rows
     rows, short = [], []
     with stage(progress, f"checking samples from {ref.source}", total=dataset.num_rows, unit="rows") as activity:
-        for number, (prompt, completion, finish_reason) in enumerate(
-                zip(dataset["prompt"], dataset["completion"], dataset["finish_reason"]), 1):
+        for number, (prompt, completion, finish_reason, reasoning) in enumerate(
+                zip(dataset["prompt"], dataset["completion"], dataset["finish_reason"], reasonings), 1):
             if not isinstance(prompt, str) or not prompt:
                 raise TrlxError(f"{ref.source}: row {number}: 'prompt' must be a nonempty string")
             if not isinstance(completion, str):
@@ -204,6 +220,18 @@ def load_samples(ref, min_tokens, progress):
             if finish_reason is not None and not isinstance(finish_reason, str):
                 raise TrlxError(f"{ref.source}: row {number}: 'finish_reason' must be a string or null, got "
                                 f"{type(finish_reason).__name__}")
+            if chat:
+                if not isinstance(reasoning, str):
+                    raise TrlxError(f"{ref.source}: row {number}: 'reasoning' must be a string, got "
+                                    f"{type(reasoning).__name__}; a reply without reasoning has the empty string")
+                # Sampling rejects a reply with a blank answer, so a saved one is refused too (SPEC 2.12).
+                if not completion.strip():
+                    raise TrlxError(f"{ref.source}: row {number}: 'completion' is blank; a chat reply without an "
+                                    "answer is not a sample. Remove such rows, for example with dataset filter")
+                rows.append({"prompt": prompt, "completion": completion, "reasoning": reasoning,
+                             "finish_reason": finish_reason})
+                activity.advance()
+                continue
             if completion.strip() and estimate_tokens(completion) < min_tokens:
                 short.append((number, estimate_tokens(completion)))
             rows.append({"prompt": prompt, "completion": completion, "finish_reason": finish_reason})
@@ -226,7 +254,7 @@ def load_samples(ref, min_tokens, progress):
 def load_source(spec, progress):
     if spec.samples is None:
         return load_prompts(spec.prompts, progress), None
-    samples = load_samples(spec.samples, spec.min_tokens, progress)
+    samples = load_samples(spec.samples, spec.min_tokens, progress, spec.chat)
     return list(dict.fromkeys(row["prompt"] for row in samples)), samples
 
 
@@ -249,12 +277,29 @@ def _places(samples):
 # example. Returns (rows, places, dropped): `places` holds each row's
 # (prompt number, sample number) for display, `dropped` counts lost requests.
 # `partial`, when given, receives each row as its completion arrives.
+# With spec.chat each request is one chat completion with the prompt as its only
+# user message. A reply with a blank answer is rejected and retried like a failed
+# request (responses.sample); every other reply is accepted, and a row also holds
+# the reply's reasoning (the row form of `dataset responses`).
 def _sample(spec, prompts, progress, partial=None):
+    requests = [(number, sample, prompt) for number, prompt in enumerate(prompts, 1)
+                for sample in range(1, spec.n + 1)]
+    if spec.chat:
+        # kto-samples.jsonl is the record of every reply, so the client keeps no per-response files.
+        endpoint = Endpoint(spec.sampler.url, spec.sampler.model, None, spec.sampler.timeout, spec.sampler.retries,
+                            save_responses=False)
+        received = responses.sample([prompt for _, _, prompt in requests], endpoint,
+                                    max_tokens=spec.sampler.max_tokens, concurrency=spec.sampler.concurrency,
+                                    # The Context goes before the prompt in each request and into no row or file.
+                                    context=spec.context or (), sampling=spec.sampling or None, progress=progress,
+                                    on_row=None if partial is None else partial.append,
+                                    label="sampling chat replies")
+        kept = [(number, sample, row) for (number, sample, _), row in zip(requests, received) if row is not None]
+        return ([row for _, _, row in kept], [(number, sample) for number, sample, _ in kept],
+                len(requests) - len(kept))
     # kto-samples.jsonl is the record of every reply, so the client keeps no per-response files.
     endpoint = Endpoint(spec.sampler.url, spec.sampler.model, None, spec.sampler.timeout, spec.sampler.retries,
                         route="completions", save_responses=False)
-    requests = [(number, sample, prompt) for number, prompt in enumerate(prompts, 1)
-                for sample in range(1, spec.n + 1)]
 
     # Reply check for the shared client; `samples` is the one-element reply.
     def accept(samples):
@@ -463,6 +508,8 @@ def held_out(count, eval_fraction):
 # under `shuffle`. Rows are shuffled afterwards because KTO pairs each row with
 # its neighbour in file order for the KL term, and siblings of one prompt would
 # otherwise be each other's "mismatched" pair. Returns (train, eval) rows.
+# A chat row keeps its `reasoning`; prompt and completion stay strings here, and
+# build turns them into message lists when it writes the files.
 def split_by_prompt(rows, eval_fraction, shuffle, seed):
     order = list(dict.fromkeys(row["prompt"] for row in rows))
     held = held_out(len(order), eval_fraction)
@@ -475,10 +522,19 @@ def split_by_prompt(rows, eval_fraction, shuffle, seed):
     for row in rows:
         sides[row["prompt"] in eval_prompts].append(
             {"prompt": row["prompt"], "completion": row["completion"], "label": row["label"],
-             "ended": row["ended"]})
+             "ended": row["ended"], **({"reasoning": row["reasoning"]} if "reasoning" in row else {})})
     for side in sides:
         random.Random(seed).shuffle(side)
     return sides
+
+
+# One split row of chat-sampled data in the form the trainer reads as a
+# conversation: the prompt as one user message and the answer as one assistant
+# message. `reasoning` stays a separate column; --include-reasoning maps it into
+# the assistant message at data preparation, for the model in use (SPEC 2.2).
+def _conversational(row):
+    return {**row, "prompt": [{"role": "user", "content": row["prompt"]}],
+            "completion": [{"role": "assistant", "content": row["completion"]}]}
 
 
 # Prompt and label counts of one side.
@@ -572,7 +628,8 @@ def build(spec, plan, directory, seed, functions, prompts, *, samples=None, no_s
         raise TrlxError(f"sampling produced no completions: all {sample_dropped} requests to "
                         f"{spec.sampler.url} were dropped after {spec.sampler.retries + 1} attempts each; the "
                         "notices above give each request's last error. Check the endpoint, or raise "
-                        "--sample-retries, or lower --sample-min-tokens if completions stop before it.")
+                        "--sample-retries" + ("." if spec.chat else
+                                              ", or lower --sample-min-tokens if completions stop before it."))
     # The samples file keeps the text as received; every later file holds the cut text.
     _write(directory / SAMPLES, samples, no_staging, progress)
     if sampled is not None:
@@ -581,6 +638,11 @@ def build(spec, plan, directory, seed, functions, prompts, *, samples=None, no_s
     # the same text, and a defect in the discarded excess cannot decide a label.
     rows, cuts = [], {"whole": 0, "sentence": 0, "word": 0}
     for sample in samples:
+        if spec.chat:
+            # A chat reply is never cut, so it ended exactly when the endpoint reported a
+            # stop. No chat row has a blank answer: sampling rejects one and load_samples refuses it.
+            rows.append({**sample, "ended": sample["finish_reason"] == "stop"})
+            continue
         text, kind = sample["completion"], "whole"
         if text.strip():
             text, kind = cut_completion(text, spec.min_tokens)
@@ -661,7 +723,9 @@ def build(spec, plan, directory, seed, functions, prompts, *, samples=None, no_s
         train=_counts(train),
         eval=_counts(evaluation),
         judge_votes=spec.judge_n,
-        judge_split=len(labelled) - len(decided),
+        judge_split=sum(row["judge"] == "Split" for row in labelled),
+        chat=spec.chat,
+        unfinished=sum(not row["ended"] for row in rows) if spec.chat else 0,
     )
     # KTO cannot train on one class, and no weight can balance an empty one.
     for label in ("desirable", "undesirable"):
@@ -669,6 +733,9 @@ def build(spec, plan, directory, seed, functions, prompts, *, samples=None, no_s
             raise TrlxError(f"generated data has no {label} training completions "
                             f"({summary.train['desirable']} desirable, {summary.train['undesirable']} undesirable); "
                             f"inspect {directory / LABELLED} for the rules and verdicts that decided each label")
+    # The counts above use the string rows; chat rows become conversations only in the files.
+    if spec.chat:
+        train, evaluation = [list(map(_conversational, side)) for side in (train, evaluation)]
     _write(directory / TRAIN, train, no_staging, progress)
     _write(directory / EVAL, evaluation, no_staging, progress)
     return summary
@@ -685,8 +752,10 @@ def render_summary(summary, weights, retained=None):
         f"  {summary.completions:,} completions for {summary.prompts:,} prompts; {summary.blank:,} blank; "
         f"{summary.sample_dropped:,} dropped after sampling retries; "
         f"{summary.unsampled:,} prompts without a completion",
-        f"  cut to the minimum length: {summary.cut_sentence:,} at a sentence end, "
-        f"{summary.cut_word:,} at a word boundary",
+        (f"  chat replies, not cut: {summary.unfinished:,} stopped inside the answer and trained without the end "
+         "of the turn" if summary.chat else
+         f"  cut to the minimum length: {summary.cut_sentence:,} at a sentence end, "
+         f"{summary.cut_word:,} at a word boundary"),
         f"  rule gate: {summary.rule_flagged:,} flagged",
     ]
     lines.extend(f"    {count:,}  {spec}" for spec, count in summary.rule_counts.items())

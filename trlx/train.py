@@ -1128,6 +1128,12 @@ def _write_snapshot(cfg, run_dir, physical, strategy, *, no_staging=False):
                     document["dataset"]["response_template"] = relative
                     outputs.append((run_dir / relative, text))
                     continue
+                if key == "sampling_context":
+                    # The generated-data Context belongs to [sampling] (SPEC 2.12) and is JSON, as above.
+                    relative = "prompts/context.json"
+                    document["sampling"]["context"] = relative
+                    outputs.append((run_dir / relative, text))
+                    continue
                 outputs.append((run_dir / relative, text))
                 if key.startswith("reward_"):
                     index = int(key.removeprefix("reward_"))

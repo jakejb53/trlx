@@ -182,6 +182,14 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
     empty, or missing boundary metadata and tokens crossing the selected span are errors. The answer
     can be empty when supported by the template. Default disabled; `--no-reasoning-only-loss` disables
     this objective. Explicitly disabling inclusion conflicts. Snapshots preserve the resolved settings.
+  - KTO `--include-reasoning` / `include_reasoning = true` maps each conversational row's separate
+    `reasoning` string into the reasoning field of the sole assistant message of its `completion`.
+    `response_template`, tokenizer response metadata, or TRL's recognized-template schema supplies
+    the field, in that order. The rendered conversation must hold the reasoning exactly once;
+    otherwise the row is an error. A row with an empty or null `reasoning` is unchanged.
+    Plain-text rows are an error. Rows are not fitted to `max_length`. Transformation is in memory
+    and shared by startup, workers, and `check`. A dataset without a `reasoning` column is an
+    error. `reasoning_only_loss` remains SFT only.
   - SFT `--masked-loss-weight X` / `masked_loss_weight = X`, `0 < X <= 1`: every real token a loss mask
     excludes (assistant-only, completion-only, reasoning-only, or supplied labels) is trained at weight X.
     Other trained tokens keep weight 1; padding stays excluded. Loss, `mean_token_accuracy`, and `entropy`
@@ -193,8 +201,9 @@ TOML. One file holds persistent defaults for all methods. Precedence is explicit
     cross-entropy and the trainer's item count for such a run; a library where either has another
     signature than the pinned one is a fatal error during config validation. `"None"` removes a configured weight. Absent: masked tokens
     stay excluded.
-  - SFT `--masked-loss-weight-end-value Y` / `masked_loss_weight_end_value = Y`, `0 <= Y < X`: the weight decays
-    linearly from X at step 0 to Y, then stays at Y. `--masked-loss-weight-end-decay F` /
+  - SFT `--masked-loss-weight-end-value Y` / `masked_loss_weight_end_value = Y`, `0 <= Y <= 1`, `Y != X`: the weight decays
+    linearly from X at step 0 to Y, then stays at Y; `Y > X` is a reverse decay. With Y set, `X = 0` is valid.
+    `--masked-loss-weight-end-decay F` /
     `masked_loss_weight_end_decay = F`, `0 < F <= 1`, is the share of the run's optimizer steps
     the decay takes; absent, the whole run. The weight changes once per optimizer step. Each evaluation
     uses the weight of the step at which it runs. At weight 0 a step is that of a run without
@@ -510,6 +519,8 @@ the snapshot.
 | `[sampling] n` | `--n-samples-per-prompt` |
 | `[sampling] max_tokens`, `concurrency`, `timeout`, `retries` | `--sample-max-tokens`, `--sample-concurrency`, `--sample-timeout`, `--sample-retries` |
 | `[sampling] min_tokens` | `--sample-min-tokens` |
+| `[sampling] chat` (optional, default false) | `--sample-chat`, `--no-sample-chat` |
+| `[sampling] context` (optional) | `--context-file` |
 | `[sampling] judge` (optional, default false) | `--judge`, `--no-judge` |
 | `[sampling] temperature`, `top_p` (optional) | `--sample-temperature`, `--sample-top-p` |
 | `[judge] endpoint`, `prompt` | `--judge-endpoint`, `--judge-prompt` |
@@ -525,27 +536,42 @@ then assessment and review (§2.1), then training. `check` validates without gen
   requests of one completion each (§2.10). A completion is accepted when it is blank or its
   estimated token count (§3 `cpt`) reaches `min_tokens`; any other is a rejected reply.
   `max_tokens` must exceed `min_tokens`. Optional settings are sent only when set.
+- Chat sampling: with `[sampling] chat = true`, each string `prompt` row is the only user message
+  of `n` requests to the endpoint's `/chat/completions`, one reply each (§2.10). A reply with a
+  blank answer is a rejected reply; every other reply is accepted. `min_tokens` is an error, and
+  the cut is not applied. A row holds the answer as
+  `completion`, the endpoint's reasoning field as `reasoning` (`""` when it returns none), and
+  `finish_reason`. Both gates read `completion` only.
+- Context: with `chat`, `[sampling] context` names a UTF-8 JSON array of message objects, sent
+  unchanged before the user message of every sampling request. The file follows `rubric_file`'s
+  path and snapshot rules and is read before any request; an unreadable file or another shape is
+  an error. Judge requests and every data file are without it. Without `chat` the key is an error.
 - Saved samples: with `[sampling] samples`, no sampling request is sent. The named dataset
   supplies the rows: string `prompt` and `completion`, and `finish_reason` (string or null);
   other columns are not read. `kto-samples.jsonl` and its partial file have this form. The rows
   become the run's `kto-samples.jsonl`, and every later stage is unchanged. `min_tokens` is
   required and `judge` applies; `prompts`, `endpoint`, `model`, `n`, `max_tokens`, `concurrency`,
-  `timeout`, `retries`, `temperature`, and `top_p` are not used: a configured value is omitted
+  `timeout`, `retries`, `temperature`, `top_p`, and `context` are not used: a configured value is omitted
   from the snapshot when `--samples-file` is given, an explicit CLI option for one is a conflict
   error, and one beside a configured `samples` key is an error. A non-blank completion below
   `min_tokens`, or a file without rows, is fatal. Prompts are numbered by first occurrence.
+  With `chat`, the dataset also supplies a string `reasoning`, no length check applies, and a
+  blank completion is fatal.
 - Cut: each accepted non-blank completion is cut before the rule gate to at most
   `min_tokens`. The cut is the last sentence end within the final 20% that is outside a
   double quotation closing later in its paragraph, else the last sentence end within the
   final 20%, else the last word boundary. Later files hold the cut text.
 - End of text: every row carries a boolean `ended`: true for a blank completion and for an
-  uncut completion the endpoint reported as stopped, false otherwise. `trlx kto` trains a row
-  with `ended` false without the EOS token TRL appends to its completion (§5). A row with
-  `ended` true, a null value, or a dataset without the column keeps the token.
+  uncut completion the endpoint reported as stopped, false otherwise. With `chat`, `ended` is
+  true when `finish_reason` is `stop`. `trlx kto` trains a plain-text row with `ended` false
+  without the EOS token TRL appends to its completion (§5), and a conversational row with
+  `ended` false up to the last token of its answer, without the tokens that end the assistant
+  turn. A processor that cannot render an unfinished turn is a fatal error. A row with
+  `ended` true, a null value, or a dataset without the column keeps the tokens.
 - Completion tokens: `trlx kto` trains every plain-text row, of generated data or of a named
   dataset, on the tokens of the prompt alone followed by the tokens of the completion text
   alone, without special tokens. A token never spans the boundary, so no part of the
-  completion is lost (§5). Conversational rows keep TRL's tokens.
+  completion is lost (§5). Conversational rows keep TRL's tokens, except under End of text.
 - Rule gate: `[rewards].funcs` entries (§2.2), optional. A completion any entry scores below
   zero is undesirable and is not judged. `weight`, `empty_completion`, `fluency`, and
   reward-model paths are rejected.
@@ -574,7 +600,9 @@ then assessment and review (§2.1), then training. `check` validates without gen
 The run directory keeps `kto-samples.jsonl` (`prompt`, `completion` as received, `finish_reason`),
 `kto-labelled.jsonl` (adds `ended`, `label`, `rules`, `judge`, `judge_reply`, `judge_reasoning`),
 `kto-train.jsonl`, and `kto-eval.jsonl` (`prompt`, `completion`, `label`, `ended`), each written
-when its stage completes. With `[judge] n` above 1, `kto-labelled.jsonl` also has `judge_votes`
+when its stage completes. With `chat`, the samples and labelled files also have `reasoning`, and
+the training and evaluation files hold `prompt` as a one-message user list, `completion` as a
+one-message assistant list, and `reasoning`. With `[judge] n` above 1, `kto-labelled.jsonl` also has `judge_votes`
 (the verdicts in request order) and `judge_yes` (the share of Yes verdicts, 0 to 1), and
 `judge_reply` and `judge_reasoning` are lists in the same order. These files are
 the only record of endpoint replies; no per-response files are written.
@@ -661,6 +689,7 @@ Authoring saves append unique examples with mandatory staging, without requiring
 | `stats` | Token length distribution per column. With `--model`, per-token log-prob of response columns. |
 | `eval-build` | One factual prose summary per input `text` row via an OpenAI-compatible endpoint; writes ordered `text` rows for ordinary CPT evaluation. |
 | `judge` | A Yes/No verdict on a text column of every row, requested N times per row via an OpenAI-compatible endpoint; writes the input rows with verdict columns added. |
+| `responses` | Prompts dataset to `prompt`/`completion`/`reasoning`/`finish_reason` rows via endpoint: N chat completions per prompt. |
 | `context` | Create and atomically edit the exact JSON messages array consumed by `generate --context-file`, including fabricated function-tool exchanges from inline, file, or stdin content. |
 | `generate` | Stateless stdin JSON request to one endpoint; returns answer/reasoning JSON. Optional `--context-file PATH` loads a UTF-8 JSON messages array. |
 | `save` | Stateless stdin JSON containing `path` and selected `examples`; appends unique authoring rows to JSONL and returns added/duplicate counts. |
@@ -721,10 +750,31 @@ input column and add `NAME` (the agreed verdict, or "Split"), `NAME_yes` (the sh
 verdicts, 0 to 1), and `NAME_votes`, `NAME_reply`, `NAME_reasoning` (lists in request order).
 No existing column changes. Every row is validated before requests: a blank or non-string
 text, or an existing `NAME` column, is an error. A row with a dropped request (§2.10) is
-omitted and counted. Publication follows §1.1. While requests run, stderr reports a tally of
+omitted and counted. A run in which every request is dropped is an error and publishes nothing.
+Publication follows §1.1. While requests run, stderr reports a tally of
 completed rows by verdict, and each completed row is appended, unstaged and as JSONL, to
 `OUTPUT.partial.jsonl`. That file remains after a stopped or failed run and is removed after
 publication; an existing one requires `--force`.
+
+`dataset responses INPUT --out OUTPUT --endpoint URL --n N --max-tokens N` sends each row's
+string `prompt` as the user message to the endpoint's `/chat/completions`, in N requests
+of one reply each (§2.10). `--max-tokens` is the token limit of a request; the server counts
+reasoning and answer against it. Output rows hold `prompt`, `completion` (the answer as
+received), `reasoning` (the endpoint's reasoning field, `""` when it returns none), and
+`finish_reason` (as the endpoint reports it, or null), in
+prompt order with the replies of a prompt adjacent. Other input columns are not read. Every
+row is validated before requests: a missing, empty, or non-string `prompt` is an error naming
+the row. A dropped request (§2.10) gives no row and is counted. A reply with a blank answer is
+a rejected reply. A run in which every request is dropped is an error and publishes nothing.
+No model name is sent.
+Publication follows §1.1. While requests run, each reply is appended, unstaged and as JSONL,
+to `OUTPUT.partial.jsonl`, in completion order. That file remains after a stopped or failed
+run and is removed after publication; an existing one requires `--force`.
+
+`responses --context-file PATH` reads a UTF-8 JSON array of message objects and sends it
+unchanged before the user message of every request. The file is read before any request; an
+unreadable file or another shape is an error. Output rows do not contain it. Omission means
+no Context.
 
 `dataset continuations INPUT --out OUTPUT --prompt-tokens N --completion-tokens N` normalises
 the text as `cpt` does (paragraphs stripped, joined by a blank line) and cuts it into consecutive
@@ -743,7 +793,7 @@ included, is unchanged. Row count, row order, and every other column are kept. A
 the column, or with a value that is not a string, is an error naming the row. stderr reports
 the rows unchanged, cut at a sentence end, and cut at a word boundary.
 
-`chat`, `eval-build`, and `judge` share explicit runtime-default exceptions: concurrency 4,
+`chat`, `eval-build`, `judge`, and `responses` share explicit runtime-default exceptions: concurrency 4,
 timeout 120 seconds, retries 2. Optional CLI overrides require positive integer concurrency,
 finite positive timeout, and nonnegative integer retries. `--api-key` names an environment
 variable; none of these commands needs `run.toml`.
@@ -828,7 +878,7 @@ to −1 (three or more hits) and reports its ranges for the display (§2.4).
 
 ## 4. Tests
 
-`unittest`, standard library. Targeted at components that fail silently: config loader `None` and type rules, `heal`, `pairs`, metric reader, `lora_B` check, built-in rewards, replay trainer loss on a tiny model, discarded updates leaving weights and optimizer state unchanged on a tiny model, generated KTO labels, by-prompt split, and derived weights. `tests/test_authoring.py` covers the authoring scripts' silent-failure points: structural extraction, edit application, span location, hash-verified reuse, prompt and field reading, the review packet, verified saving, waste-label validation (including the answer-only beyond-prompt category) and removal edits, and single-row replacement and deletion.
+`unittest`, standard library. Targeted at components that fail silently: config loader `None` and type rules, `heal`, `pairs`, metric reader, `lora_B` check, built-in rewards, replay trainer loss on a tiny model, discarded updates leaving weights and optimizer state unchanged on a tiny model, generated KTO labels, by-prompt split, derived weights, chat-sampled KTO rows, and unfinished conversational KTO turns. `tests/test_authoring.py` covers the authoring scripts' silent-failure points: structural extraction, edit application, span location, hash-verified reuse, prompt and field reading, the review packet, verified saving, waste-label validation (including the answer-only beyond-prompt category) and removal edits, and single-row replacement and deletion.
 
 ## 5. Verified facts
 
@@ -847,3 +897,5 @@ to −1 (three or more hits) and reports its ranges for the display (§2.4).
 - DPOConfig 1.13 accepts `loss_type` as a list with `loss_weights`. No custom code needed.
 - GRPOTrainer and RLOOTrainer accept `reward_funcs` as callables, model paths, or loaded models, weighted by `reward_weights`.
 - Missing `causal_conv1d` and `flash-linear-attention` fall back to slow reference kernels for this model.
+- KTOTrainer 1.13 passes a row's `chat_template_kwargs` to the tokenization of the prompt alone and of prompt plus completion, so a row cannot itself request an unfinished final turn. Read in the source, 2026-12-11.
+- Transformers 5.27 `continue_final_message` renders a Jinja conversation up to the end of the final message's content, also when that message holds a reasoning field. `Qwen4VLProcessor` refuses the option; the last two segments its encoder emits for an assistant turn are `<|im_end|>` and a newline, and the ids without them are a prefix of the processor's ids. Tested 2026-12-11.

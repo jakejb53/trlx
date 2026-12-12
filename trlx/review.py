@@ -447,14 +447,16 @@ def render(cfg, *, width=None):
         rows.append(("", f"{key} = {value!r}; set by {source} and cannot be overridden for this run."))
 
     terminal_width = width if width is not None else shutil.get_terminal_size().columns
-    # The comment column follows the longest argument that still leaves a readable
-    # comment beside it: 40 columns after the 3-column gap and the "# " marker. A
-    # longer argument must not move every comment off the terminal, so it gets its
-    # own line and its comment starts on the next one, in the shared column.
-    # Values are never shortened or split: an argument wider than the terminal is
-    # wrapped by the terminal alone, and no data is hidden.
-    limit = terminal_width - 45
-    column = max((len(argument) for argument, _ in rows if len(argument) <= limit), default=0) + 3
+    # The comment column follows the longest argument within a fixed limit, which
+    # covers every option with a short value. A longer argument (a path, a model
+    # name, a pattern) must not push the comments of all other rows away from their
+    # arguments, so it gets its own line and its comment starts on the next one, in
+    # the shared column. The limit does not depend on the terminal width: the gap is
+    # the defect, and a wide terminal does not remove it. Values are never shortened
+    # or split: an argument wider than the terminal is wrapped by the terminal alone,
+    # and no data is hidden.
+    limit = 40
+    column =max((len(argument) for argument, _ in rows if len(argument) <= limit), default=0) + 3
     comment_width = max(40, terminal_width - column - 2)
     lines = ["Training tuning settings:", ""]
     for argument, description in rows:

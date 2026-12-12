@@ -33,8 +33,9 @@ from dataset import failures
 # A reply's two parts. `reasoning` is the endpoint's own reasoning field and is
 # "" when the endpoint returns none: either the model is not a reasoning model,
 # or the server was started without a reasoning parser and left the reasoning
-# inline in `content` (dataset chat rejects that case).
-Reply = collections.namedtuple("Reply", "content reasoning")
+# inline in `content` (dataset chat rejects that case). `finish_reason` is the
+# server's own ("length" marks a reply cut by max_tokens), None when it sends none.
+Reply = collections.namedtuple("Reply", "content reasoning finish_reason", defaults=(None,))
 
 # One sampled continuation from the /completions route, with the server's own
 # finish_reason ("length" marks a continuation cut by max_tokens).
@@ -385,7 +386,15 @@ class Endpoint:
                     "check the endpoint response format"
                 )
         reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
-        return Reply(content, reasoning)
+        # Callers that train on a reply need to know whether it ended by itself; a
+        # value of another type would be read as "did not stop", so it is malformed.
+        finish_reason = reply["choices"][0].get("finish_reason")
+        if finish_reason is not None and not isinstance(finish_reason, str):
+            raise DatasetError(
+                f"{self.display_url}: choices[0].finish_reason must be a string or null; "
+                "check the endpoint response format"
+            )
+        return Reply(content, reasoning, finish_reason)
 
     # Splits a /completions reply into its `n` samples, in the server's choice order.
     # A short or malformed choice list would silently change the samples per prompt,
@@ -456,15 +465,17 @@ class Endpoint:
     # on_complete(index, reply) runs serially in the collecting thread, once per
     # successful request; callback failures use the same batch cancellation path.
     # A request that exhausts its retries is dropped: its position holds None.
+    # `sampling` is complete_full's: explicit overrides sent with every request.
     def complete_many_full(self, message_lists, concurrency, max_tokens=None, *, progress=None,
-                           label="requests", require_stop=False, on_complete=None, accept=None):
+                           label="requests", require_stop=False, on_complete=None, accept=None, sampling=None):
         self._check_concurrency(concurrency)
         # Optional arguments are passed only when set, so subclasses and mocks with the
         # original complete_full signature keep working.
         def one(messages, activity, request, status):
             return self.complete_full(messages, max_tokens, progress=activity, request=request, _status=status,
                                       **({"require_stop": True} if require_stop else {}),
-                                      **({"accept": accept} if accept is not None else {}))
+                                      **({"accept": accept} if accept is not None else {}),
+                                      **({"sampling": sampling} if sampling is not None else {}))
 
         return self._many(list(message_lists), concurrency, one, progress=progress, label=label,
                           on_complete=on_complete)

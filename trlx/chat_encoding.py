@@ -19,6 +19,8 @@ QWEN4_MOE_ARCHITECTURES = ("Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGenerat
 # The encoder class the Qwen4 tokenizer module exposes, and the two methods the mask needs.
 _QWEN4_ENCODER_CLASS = "Qwen4ChatEncoder"
 _QWEN4_ENCODER_METHODS = ("encode", "to_tokens_and_labels")
+# The tag the encoder gives the segments that open and close an assistant turn.
+_QWEN4_TURN_END_TAG = "asst/role"
 _ADAPTER_ATTRIBUTE = "_trlx_chat_encoding"
 _ORIGINAL_RESPONSE_ATTRIBUTE = "_trlx_original_response_template"
 # TRL inspects this string during SFT construction even though rendering is owned by Python.
@@ -291,13 +293,59 @@ def _has_non_text_parts(messages):
                for part in message["content"])
 
 
-# Rendering and token ids stay with the model's own apply_chat_template. This wrapper adds the one
-# thing that method refuses: `assistant_masks`, taken from the trainable flags of the model's
-# encoder (its own SFT mask). The processor rejects any Jinja template, so the trainer capability
+# The token ids of one conversation whose final assistant turn is unfinished: the model's own
+# ids without the segments that end that turn. The model's processor refuses
+# continue_final_message, so the end is found in its encoder's segments: the trailing run tagged
+# as the assistant role, which must start with the tokenizer's EOS text. Every step is checked
+# against the processor's ids, so a changed model revision fails here and never yields ids that
+# were not verified.
+def _qwen4_unfinished_ids(self, messages, row, kwargs):
+    if not messages or messages[-1].get("role") != "assistant":
+        raise ValueError("continue_final_message requires a final assistant message")
+    if _has_non_text_parts(messages):
+        raise ValueError("Qwen4 MoE cannot continue a final message with image, video, or audio content")
+    encoder = _qwen4_encoder(self)
+    accepted = inspect.signature(encoder.encode).parameters
+    options = {key: value for key, value in kwargs.items() if key in accepted and key not in ("messages", "tools")}
+    segments = list(encoder.encode(copy.deepcopy(list(messages)), kwargs.get("tools"), **options))
+    expected, _ = encoder.to_tokens_and_labels(segments)
+    if list(row) != list(expected):
+        raise ValueError(f"Qwen4 MoE encoder ids do not match the processor's token ids ({len(expected)} encoder "
+                         f"tokens, {len(row)} processor tokens); cannot remove the end of the final turn")
+    ending = []
+    while segments and getattr(segments[-1], "tag", None) == _QWEN4_TURN_END_TAG:
+        ending.insert(0, segments.pop())
+    eos = getattr(getattr(self, "tokenizer", self), "eos_token", None)
+    if not ending or not eos or not "".join(segment.text for segment in ending).startswith(eos) or not segments:
+        raise ValueError("Qwen4 MoE encoder did not end the final assistant turn with its end-of-turn segments; "
+                         "this model revision is not supported for an unfinished final turn")
+    kept, _ = encoder.to_tokens_and_labels(segments)
+    if list(kept) != list(expected[:len(kept)]) or len(kept) >= len(expected):
+        raise ValueError("Qwen4 MoE token ids without the end of the final turn are not a prefix of the complete "
+                         "ids; cannot remove the end of the final turn")
+    return list(kept)
+
+
+# Rendering and token ids stay with the model's own apply_chat_template. This wrapper adds the two
+# things that method refuses: `assistant_masks`, taken from the trainable flags of the model's
+# encoder (its own SFT mask), and `continue_final_message` for the final assistant content
+# (_qwen4_unfinished_ids). The processor rejects any Jinja template, so the trainer capability
 # marker is hidden from it for the duration of the delegated call.
 def _apply_qwen4_moe_template(self, conversation, chat_template=None, **kwargs):
     if chat_template == _TRAINER_CAPABILITY_TEMPLATE:
         chat_template = None
+    unfinished = kwargs.pop("continue_final_message", False)
+    if unfinished:
+        if unfinished not in (True, "content"):
+            raise ValueError("Qwen4 MoE can continue only the final assistant content field")
+        if kwargs.get("add_generation_prompt"):
+            raise ValueError("continue_final_message and add_generation_prompt are incompatible")
+        if kwargs.get("return_assistant_tokens_mask") or not (kwargs.get("tokenize") and kwargs.get("return_dict")):
+            raise ValueError("Qwen4 MoE continue_final_message requires tokenize=True and return_dict=True, "
+                             "without an assistant mask")
+        if (isinstance(conversation, (list, tuple)) and conversation
+                and isinstance(conversation[0], (list, tuple))):
+            raise ValueError("Qwen4 MoE continue_final_message takes one conversation, not a batch")
     want_mask = kwargs.pop("return_assistant_tokens_mask", False)
     if want_mask and not (kwargs.get("tokenize") and kwargs.get("return_dict")):
         raise ValueError("return_assistant_tokens_mask requires tokenize=True and return_dict=True")
@@ -315,6 +363,22 @@ def _apply_qwen4_moe_template(self, conversation, chat_template=None, **kwargs):
     finally:
         if marked:
             self.chat_template = _TRAINER_CAPABILITY_TEMPLATE
+    if unfinished:
+        ids = encoded["input_ids"]
+        row = ids.tolist() if hasattr(ids, "tolist") else ids
+        # A processor emits a batch dimension even for one conversation; the result keeps the shape.
+        nested = bool(row) and isinstance(row[0], (list, tuple))
+        kept = _qwen4_unfinished_ids(self, list(conversation), row[0] if nested else row, kwargs)
+        # Text-only input: every per-token entry has the length of the ids and is cut with them.
+        for key in list(encoded.keys()):
+            value = encoded[key]
+            value = value.tolist() if hasattr(value, "tolist") else value
+            inner = value[0] if nested and value and isinstance(value[0], (list, tuple)) else value
+            if isinstance(inner, (list, tuple)) and len(inner) == len(row[0] if nested else row):
+                encoded[key] = [list(inner[:len(kept)])] if nested else list(inner[:len(kept)])
+        if kwargs.get("return_tensors") is not None:
+            encoded.convert_to_tensors(tensor_type=kwargs["return_tensors"])
+        return encoded
     if not want_mask:
         return encoded
     ids = encoded["input_ids"]

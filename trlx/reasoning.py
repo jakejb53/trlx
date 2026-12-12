@@ -26,7 +26,8 @@ def _resolve(cfg, processor, progress):
         view = copy.deepcopy(processor)
     tokenizer = getattr(view, "tokenizer", view)
     # Template cloning owns EOS after the configured EOS override, just as in SFTTrainer.
-    if not getattr(cfg.args, "chat_template_path", None) and cfg.args.eos_token is not None:
+    # eos_token and assistant_only_loss are sft settings; kto has neither and no loss mask.
+    if not getattr(cfg.args, "chat_template_path", None) and getattr(cfg.args, "eos_token", None) is not None:
         tokenizer.eos_token = cfg.args.eos_token
     # Sources in order (SPEC 2.2): the operator's file, the tokenizer's own metadata, TRL's
     # lookup. The file is set on this private view only, so it never reaches a checkpoint.
@@ -43,7 +44,7 @@ def _resolve(cfg, processor, progress):
     if len(candidates) != 1:
         raise ValueError("response_template must identify exactly one non-content text field for reasoning")
     template = None
-    if (cfg.args.assistant_only_loss and not chat_encoding.is_non_jinja(view) and
+    if (getattr(cfg.args, "assistant_only_loss", False) and not chat_encoding.is_non_jinja(view) and
             not has_generation_markers(view.chat_template)):
         template = get_training_chat_template(view)
     return view, template, candidates[0]
@@ -275,6 +276,74 @@ def _validate_retention(records, args, split):
                              f"({actual[number]}/{count} supervised); adjust max_length or packing")
 
 
+# kto (SPEC 2.2): the row's separate reasoning goes into the one assistant message of
+# its conversational `completion`. Returns that message list, or None when the row
+# has no reasoning to map (empty or null), which is valid for sampled replies.
+def _map_kto_row(row, field):
+    prompt, completion = row.get("prompt"), row.get("completion")
+    if not isinstance(prompt, list) or not isinstance(completion, list):
+        raise ValueError("requires conversational rows: prompt and completion as message lists")
+    if len(completion) != 1 or not isinstance(completion[0], dict) or completion[0].get("role") != "assistant":
+        raise ValueError("a separate reasoning column requires a completion of exactly one assistant message")
+    if not all(isinstance(m, dict) and isinstance(m.get("content"), str) for m in [*prompt, *completion]):
+        raise ValueError("include-reasoning requires text message contents")
+    reasoning = row.get("reasoning")
+    if reasoning is not None and not isinstance(reasoning, str):
+        raise ValueError(f"reasoning must be a string or null, got {type(reasoning).__name__}")
+    assistant = dict(completion[0])
+    if not reasoning or not reasoning.strip():
+        if assistant.get(field) not in (None, ""):
+            return None
+        # Every row needs the same message keys and value types for the in-memory table, so
+        # a row without reasoning carries the field as the empty string: a null would fix the
+        # column's type as null and a later row's text could not be stored. _prepare_kto
+        # verifies that the empty field renders as the row did before.
+        assistant[field] = ""
+        return [assistant]
+    if assistant.get(field) not in (None, "", reasoning):
+        raise ValueError(f"reasoning conflicts with assistant.{field}")
+    assistant[field] = reasoning
+    return [assistant]
+
+
+# kto has no loss mask and no fitting: map each row, then prove on the rendered
+# conversation that the reasoning is present exactly once (or, for a row without
+# reasoning, that the empty field changes nothing). TRL tokenizes the mapped rows itself.
+def _prepare_kto(cfg, view, field, train_set, eval_set, progress):
+    results = []
+    for split, dataset in (("train", train_set), ("eval", eval_set)):
+        if dataset is None:
+            results.append(None)
+            continue
+        # Without the column no row could be mapped, and the option would do nothing without a word.
+        if "reasoning" not in dataset.column_names:
+            raise TrlxError(f"--include-reasoning: the {split} dataset has no 'reasoning' column; columns: "
+                            f"{', '.join(dataset.column_names)}. Supply the reasoning of each row in that "
+                            "column, or remove --include-reasoning")
+        with stage(progress, f"including {split} reasoning", total=len(dataset), unit="rows") as activity:
+            # One row: its completion with the reasoning mapped and verified, or unchanged.
+            def convert(row, index):
+                try:
+                    completion = _map_kto_row(row, field)
+                    if completion is not None:
+                        kwargs = data_profile._template_kwargs(row)
+                        rendered = _render(view, row["prompt"] + completion, kwargs)
+                        if not completion[0][field]:
+                            if rendered != _render(view, row["prompt"] + row["completion"], kwargs):
+                                raise ValueError(f"chat template renders an empty assistant.{field} differently "
+                                                 "from a missing one; a row without reasoning cannot be kept as it is")
+                        else:
+                            _field_span(row["prompt"] + completion, field, rendered, view, kwargs)
+                except (ValueError, TypeError, KeyError, AttributeError, NotImplementedError) as error:
+                    raise TrlxError(f"--include-reasoning: {split} row {index + 1}: {error}") from error
+                activity.advance()
+                return {"completion": row["completion"] if completion is None else completion}
+
+            # Dataset.map keeps output in memory; source files and existing dataset caches remain untouched.
+            results.append(dataset.map(convert, with_indices=True, keep_in_memory=True, load_from_cache_file=False))
+    return tuple(results)
+
+
 # The same in-memory transformation owns primary, replay, and evaluation rows in every process.
 def prepare(cfg, processor, train_set, eval_set, *, progress=None):
     if not getattr(cfg.dataset, "include_reasoning", False):
@@ -284,6 +353,8 @@ def prepare(cfg, processor, train_set, eval_set, *, progress=None):
         view, template, field = _resolve(cfg, processor, progress)
     except (ValueError, TypeError, KeyError, AttributeError, OSError) as error:
         raise TrlxError(f"--include-reasoning: cannot resolve reasoning format: {error}") from error
+    if getattr(getattr(cfg, "method", None), "name", None) == "kto":
+        return _prepare_kto(cfg, view, field, train_set, eval_set, progress)
     results = []
     for split, dataset in (("train", train_set), ("eval", eval_set)):
         if dataset is None:

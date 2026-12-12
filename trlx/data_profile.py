@@ -72,12 +72,16 @@ def _eos(text, tokenizer):
 
 # The tokenizer's raw prefix can change at a text boundary. TRL still slices by
 # its length; report that mismatch instead of silently repairing trainer inputs.
-def _prompt_completion(processor, row, key, *, template=None, assistant=False):
+# `unfinished` is a conversational kto row with `ended` false: the trainer leaves out the
+# tokens that end its assistant turn (kto_trainer), so the same tokenization is used here.
+def _prompt_completion(processor, row, key, *, template=None, assistant=False, unfinished=False):
     conversational = is_conversational(row)
     kwargs = {"chat_template": template, **_template_kwargs(row)} if conversational else {}
     prompt = _tokenize(processor, row["prompt"],
                        **({"add_generation_prompt": True, **kwargs} if conversational else {}))["input_ids"]
     target = row[key] if conversational else _eos(row[key], getattr(processor, "tokenizer", processor))
+    if conversational and unfinished:
+        kwargs = {**kwargs, "continue_final_message": True}
     complete = _tokenize(processor, row["prompt"] + target,
                          **({"return_assistant_tokens_mask": assistant, **kwargs} if conversational else {}))
     return prompt, complete, complete["input_ids"][:len(prompt)] != prompt
@@ -155,7 +159,8 @@ def _preference_row(row, processor, method):
         row = {**row, **extract_prompt(row)}
     branches, mismatch, prompt_length = [], False, None
     for key in (("chosen", "rejected") if method == "dpo" else ("completion",)):
-        prompt, encoded, changed = _prompt_completion(processor, row, key)
+        prompt, encoded, changed = _prompt_completion(
+            processor, row, key, unfinished=method == "kto" and row.get("ended") is False)
         response = encoded["input_ids"][len(prompt):]
         branches.append((prompt + response, [0] * len(prompt) + [1] * len(response)))
         mismatch |= changed

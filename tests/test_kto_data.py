@@ -286,5 +286,160 @@ class Completions(unittest.TestCase):
         self.assertFalse((root / "responses").exists())
 
 
+# Chat sampling (SPEC 2.12). A wrong row here still trains: an end of turn taught after a
+# reply the limit stopped, or a reply without an answer kept as a row.
+class Chat(unittest.TestCase):
+    def setUp(self):
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent)))
+        (self.root / "judge.prompt").write_text("Prose? {text}")
+        (self.root / "prompts.jsonl").write_text("".join(json.dumps({"prompt": f"p{index}"}) + "\n" for index in range(4)))
+        self.doc = document(self.root)
+        self.doc["sampling"]["prompts"] = str(self.root / "prompts.jsonl")
+        del self.doc["sampling"]["min_tokens"]
+        self.doc["sampling"]["chat"] = True
+        self.spec = config.from_document(self.doc, "kto", path=self.root / "run.toml").generation
+        self.run = self.root / "run"
+        self.run.mkdir()
+
+    # Reads a published stage file back as rows.
+    def rows(self, name):
+        return [json.loads(line) for line in (self.run / name).read_text().splitlines()]
+
+    # A minimum length has no meaning for a reply kept as received.
+    def test_min_tokens_is_rejected(self):
+        self.assertTrue(self.spec.chat)
+        self.assertIsNone(self.spec.min_tokens)
+        self.doc["sampling"]["min_tokens"] = 4
+        with self.assertRaisesRegex(TrlxError, "not used with"):
+            config.from_document(self.doc, "kto", path=self.root / "run.toml")
+
+    # The endpoint's finish reason reaches the Reply; a value of another type is malformed.
+    def test_reply_keeps_finish_reason(self):
+        endpoint = Endpoint("http://host/v1", None, None, 5, 0)
+        message = {"content": "a", "reasoning_content": "r"}
+        self.assertEqual(endpoint._extract({"choices": [{"message": message, "finish_reason": "length"}]}),
+                         Reply("a", "r", "length"))
+        self.assertIsNone(endpoint._extract({"choices": [{"message": message}]}).finish_reason)
+        with self.assertRaisesRegex(DatasetError, "finish_reason"):
+            endpoint._extract({"choices": [{"message": message, "finish_reason": 3}]})
+
+    # The Context reaches every sampling request and nothing else: not the judge, not a data
+    # file. The run keeps its own copy, so a later edit of the operator's file changes nothing.
+    def test_context_goes_to_sampling_requests_only(self):
+        context = [{"role": "system", "content": "S"}, {"role": "user", "content": "source document"}]
+        (self.root / "context.json").write_text(json.dumps(context))
+        self.doc["sampling"]["context"] = "context.json"
+        cfg = config.from_document(self.doc, "kto", path=self.root / "run.toml")
+        self.assertEqual(cfg.generation.context, context)
+        sent, judged = [], []
+
+        def complete(messages, concurrency, max_tokens, *, on_complete=None, label, **kwargs):
+            sampling = label == "sampling chat replies"
+            (sent if sampling else judged).extend(messages)
+            replies = [Reply((" clean", " refused")[position % 2], "", "stop") if sampling else
+                       Reply("No" if "refused" in message[-1]["content"] else "Yes", "")
+                       for position, message in enumerate(messages)]
+            for position, reply in enumerate(replies):
+                if on_complete is not None:
+                    on_complete(position, reply)
+            return replies
+
+        with patch.object(Endpoint, "complete_many_full", side_effect=complete):
+            kto_data.build(cfg.generation, kto_data.Plan(0.25, False), self.run, 7, [],
+                           kto_data.load_prompts(cfg.generation.prompts, None))
+        self.assertEqual(sent[0], context + [{"role": "user", "content": "p0"}])
+        self.assertEqual(len(sent), 8)
+        self.assertTrue(all(len(messages) == 1 for messages in judged))
+        for name in (kto_data.SAMPLES, kto_data.LABELLED, kto_data.TRAIN, kto_data.EVAL):
+            self.assertNotIn("source document", (self.run / name).read_text())
+        directory = self.root / "snapshot"
+        directory.mkdir()
+        snapshot = train._write_snapshot(cfg, directory, [0], "single")
+        (self.root / "context.json").write_text("[]")
+        worker = config.load(snapshot, "kto", resolved=True)
+        self.assertEqual(worker.document["sampling"]["context"], "prompts/context.json")
+        self.assertEqual(worker.generation.context, context)
+
+    # A Context has no meaning without chat messages, and a file of another shape is refused before any request.
+    def test_context_rules(self):
+        (self.root / "context.json").write_text(json.dumps({"role": "user", "content": "not a list"}))
+        self.doc["sampling"]["context"] = "context.json"
+        with self.assertRaisesRegex(TrlxError, "Context must be a JSON array"):
+            config.from_document(self.doc, "kto", path=self.root / "run.toml")
+        plain = document(self.root)
+        plain["sampling"]["context"] = "context.json"
+        with self.assertRaisesRegex(TrlxError, "requires .*--sample-chat"):
+            config.from_document(plain, "kto", path=self.root / "run.toml")
+        saved = dict(self.doc, sampling={"samples": "samples.jsonl", "chat": True, "judge": True,
+                                         "context": "context.json"})
+        with self.assertRaisesRegex(TrlxError, "sends no sampling request; remove .*context"):
+            config.from_document(saved, "kto", path=self.root / "run.toml")
+
+    # Replies are kept as received; the files are conversational; a reply stopped inside its
+    # answer is marked as not ended, and a reply with a blank answer is rejected and has no row.
+    def test_chat_rows(self):
+        # Two replies for each of the four prompts, in request order: (answer, reasoning, finish reason).
+        received = [(" clean", "think a", "stop"), (" refused", "", "stop"),
+                    (" unfinished", "think b", "length"), ("", "think c", "length"),
+                    ("", "", "stop"), (" clean", "think d", "stop"),
+                    (" refused", "think e", "stop"), (" clean", "think f", "stop")]
+        sent, judged = [], []
+
+        # Stands in for the client on both routes of use: sampling first, then judging.
+        def complete(messages, concurrency, max_tokens, *, on_complete=None, label, **kwargs):
+            if label == "sampling chat replies":
+                sent.extend(messages)
+                self.assertIsNone(kwargs["sampling"])
+                # As the client does with no retries left: a rejected reply is a dropped request.
+                replies = [None if kwargs["accept"](Reply(*reply)) else Reply(*reply) for reply in received]
+            else:
+                judged.extend(message[0]["content"] for message in messages)
+                replies = [Reply("No" if "refused" in message[0]["content"] else "Yes", "") for message in messages]
+            for position, reply in enumerate(replies):
+                if on_complete is not None and reply is not None:
+                    on_complete(position, reply)
+            return replies
+
+        with patch.object(Endpoint, "sample_many") as sample_many, \
+                patch.object(Endpoint, "complete_many_full", side_effect=complete):
+            summary = kto_data.build(self.spec, kto_data.Plan(0.25, False), self.run, 7, [],
+                                     kto_data.load_prompts(self.spec.prompts, None))
+        sample_many.assert_not_called()
+        self.assertEqual(sent[:3], [[{"role": "user", "content": "p0"}]] * 2 + [[{"role": "user", "content": "p1"}]])
+        # Blank answers never reach the judge, and the gate reads the answer without its reasoning.
+        self.assertEqual(sorted(judged), sorted(f"Prose? {answer}" for answer, _, _ in received if answer))
+        samples = self.rows(kto_data.SAMPLES)
+        self.assertEqual(samples[2], {"prompt": "p1", "completion": " unfinished", "reasoning": "think b",
+                                      "finish_reason": "length"})
+        labelled = self.rows(kto_data.LABELLED)
+        self.assertEqual(len(samples), 6)
+        self.assertTrue(all(row["completion"].strip() for row in labelled))
+        self.assertEqual([row["label"] for row in labelled], [True, False, True, True, False, True])
+        self.assertEqual([row["ended"] for row in labelled], [True, True, False, True, True, True])
+        self.assertEqual((summary.chat, summary.sample_dropped, summary.unfinished, summary.judge_split, summary.blank),
+                         (True, 2, 1, 0, 0))
+        self.assertIn("1 stopped inside the answer", kto_data.render_summary(summary, None))
+        train = self.rows(kto_data.TRAIN)
+        self.assertEqual(len(train), 4)
+        self.assertEqual({row["prompt"][0]["content"] for row in self.rows(kto_data.EVAL)}, {"p3"})
+        unfinished = next(row for row in train if not row["ended"])
+        self.assertEqual(unfinished, {"prompt": [{"role": "user", "content": "p1"}],
+                                      "completion": [{"role": "assistant", "content": " unfinished"}],
+                                      "label": True, "ended": False, "reasoning": "think b"})
+        # The samples file is valid input for --samples-file with chat, and only with its reasoning.
+        ref = config.dataset_ref(self.root / "run.toml", "[sampling].samples", str(self.run / kto_data.SAMPLES))
+        self.assertEqual(kto_data.load_samples(ref, None, None, chat=True), samples)
+        (self.root / "old.jsonl").write_text(json.dumps({"prompt": "p", "completion": "c", "finish_reason": "stop"}) + "\n")
+        old = config.dataset_ref(self.root / "run.toml", "[sampling].samples", str(self.root / "old.jsonl"))
+        with self.assertRaisesRegex(TrlxError, "missing: reasoning"):
+            kto_data.load_samples(old, None, None, chat=True)
+        # A saved reply without an answer is refused, as sampling would have rejected it.
+        (self.root / "blank.jsonl").write_text(json.dumps({"prompt": "p", "completion": " ", "reasoning": "r",
+                                                           "finish_reason": "length"}) + "\n")
+        blank = config.dataset_ref(self.root / "run.toml", "[sampling].samples", str(self.root / "blank.jsonl"))
+        with self.assertRaisesRegex(TrlxError, "row 1: 'completion' is blank"):
+            kto_data.load_samples(blank, None, None, chat=True)
+
+
 if __name__ == "__main__":
     unittest.main()

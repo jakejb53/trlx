@@ -558,8 +558,8 @@ inclusion while enabling reasoning-only loss is an error. `--assistant-only-loss
 Reasoning inclusion is incompatible with synthetic CPT evaluation and skipped dataset
 preparation. The length limit must fit the native template structure and a reasoning token.
 
-A loss mask is all or nothing by default. `--masked-loss-weight X`, with X above 0 and at most 1,
-trains every token a mask excludes at weight X and every other trained token at weight 1:
+A loss mask is all or nothing by default. `--masked-loss-weight X`, with X above 0 and at most 1
+(0 is valid with an end value, below), trains every token a mask excludes at weight X and every other trained token at weight 1:
 
 ```sh
 trlx sft --model MODEL --dataset DATA --assistant-only-loss --masked-loss-weight 0.2
@@ -575,12 +575,13 @@ replay with `kl_coef > 0`. It persists as `[dataset].masked_loss_weight`;
 
 With any weight above 0, every non-assistant token is in the loss. A higher weight makes each of
 those tokens count more. At 1, a non-assistant token counts as much as an assistant token. At 0.2,
-it counts one fifth as much. At 0, which only a decay can reach, the non-assistant tokens are out of
-the loss. That is plain `--assistant-only-loss`.
+it counts one fifth as much. At 0, which is valid only with `--masked-loss-weight-end-value`, the non-assistant
+tokens are out of the loss. That is plain `--assistant-only-loss`.
 
 The weight can decay during a run:
 
-- `--masked-loss-weight-end-value Y`: linearly decay the masked-token weight from `--masked-loss-weight` to Y.
+- `--masked-loss-weight-end-value Y`: linearly decay the masked-token weight from `--masked-loss-weight`
+  to Y. A Y above the start weight is a reverse decay.
 - `--masked-loss-weight-end-decay F`: fraction of the total training steps used for that decay,
   starting at step 0. The weight is held at Y for the remaining steps. Default: 1.
 
@@ -588,6 +589,10 @@ The weight can decay during a run:
 # 1 → 0 linearly over the first 50% of steps, then 0 for the rest.
 trlx sft --model MODEL --dataset DATA --assistant-only-loss \
   --masked-loss-weight 1 --masked-loss-weight-end-value 0 --masked-loss-weight-end-decay 0.5
+
+# Reverse decay: 0 → 0.2 linearly over the first 50% of steps, then 0.2 for the rest.
+trlx sft --model MODEL --dataset DATA --assistant-only-loss \
+  --masked-loss-weight 0 --masked-loss-weight-end-value 0.2 --masked-loss-weight-end-decay 0.5
 ```
 
 Each evaluation uses the weight of its own step. During the decay, `eval_loss` therefore changes with

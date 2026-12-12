@@ -18,21 +18,56 @@ The dataset states the fact per row in the boolean `ended` column
 (kto_data.build writes it). A row with `ended` false loses the trailing EOS id
 after TRL's preparation. A row with `ended` true keeps it, and so does every
 row of a dataset without the column, or with a null value, which is TRL's
-stock behaviour.
+stock behaviour. A conversational row with `ended` false is tokenized again
+without the tokens that end its assistant turn (_unfinished_completion_ids).
 
 Depends on TRL internals pinned by pyproject.toml: `_prepare_dataset`, its
-`completion_ids` and `KL_completion_ids` columns, the rotation that derives
-the second from the first, and the `completion` text column it leaves in the
-prepared dataset with the EOS token appended.
+`prompt_ids`, `completion_ids`, and `KL_completion_ids` columns, the rotation
+that derives the third from the second, the `prompt` and `completion` columns it
+leaves in the prepared dataset (text with the EOS token appended, or message
+lists), and `trl.data_utils._tokenize`.
 """
+
+import json
 
 from datasets import Dataset
 from trl import KTOTrainer
+from trl.data_utils import _tokenize
 
 from trlx import TrlxError
 
 # Dataset column: False when the completion was cut and did not end by itself.
 ENDED_COLUMN = "ended"
+
+
+# The completion ids of a conversational row whose assistant turn did not end: the
+# conversation is tokenized again with continue_final_message, which stops after the
+# answer and leaves out the tokens that end the turn. A chat template can end a turn
+# with any number of tokens, so removing one EOS id, as for plain text, is not valid here.
+# TRL passes a row's chat_template_kwargs to the prompt tokenization too, so the row
+# cannot request this itself. The tools and template options are TRL's own for the row.
+# A processor that cannot render an unfinished turn is a fatal error (SPEC 2.12).
+def _unfinished_completion_ids(example, processing_class, dataset_name, index):
+    where = f"{dataset_name} dataset row {index + 1}: {ENDED_COLUMN} is false"
+    tools = example.get("tools")
+    tools = json.loads(tools) if isinstance(tools, str) else tools
+    kwargs = {"tools": tools, **(example.get("chat_template_kwargs") or {})}
+    try:
+        ids = list(_tokenize(processing_class, example["prompt"] + example["completion"],
+                             continue_final_message=True, **kwargs)["input_ids"])
+    except (ValueError, TypeError, KeyError, NotImplementedError) as error:
+        raise TrlxError(f"{where}, but the processor cannot render an assistant turn without its end: "
+                        f"{error}") from error
+    prompt_ids = list(example["prompt_ids"])
+    if ids[:len(prompt_ids)] != prompt_ids:
+        raise TrlxError(f"{where}, but the conversation without the end of its turn does not start with the "
+                        "prompt's own tokens; cannot separate the completion")
+    if len(ids) >= len(prompt_ids) + len(example["completion_ids"]):
+        raise TrlxError(f"{where}, but the processor removed no token for the end of the turn")
+    if len(ids) == len(prompt_ids):
+        raise TrlxError(f"{where} but the completion is empty, so no token would be left to train on; "
+                        "leave such a row out of the dataset")
+    return ids[len(prompt_ids):]
 
 
 class EndedKTOTrainer(KTOTrainer):
@@ -62,6 +97,9 @@ class EndedKTOTrainer(KTOTrainer):
                                                             add_special_tokens=False)["input_ids"]
             # Only an explicit False removes the token; null means the row does not say.
             if not has_ended or example[ENDED_COLUMN] is not False:
+                return example
+            if not plain:
+                example["completion_ids"] = _unfinished_completion_ids(example, processing_class, dataset_name, index)
                 return example
             ids = example["completion_ids"]
             if not ids or ids[-1] != eos:

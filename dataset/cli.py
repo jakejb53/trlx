@@ -12,7 +12,7 @@ import json
 import os
 import sys
 
-from dataset import chat, clean, context_builder, continuations, convert, cpt, cut, env, eval_build, fields, heal, judge, pairs, rows, stats
+from dataset import chat, clean, context_builder, continuations, convert, cpt, cut, env, eval_build, fields, heal, judge, pairs, responses, rows, stats
 from dataset.cli_parser import ArgumentParser
 from dataset.endpoint import Endpoint
 from dataset.failures import capture, render
@@ -286,6 +286,18 @@ def _cmd_eval_build(args):
     return 0
 
 
+# A batch in which every request was dropped has no result (SPEC 3): the run is an
+# error and publishes nothing, so an unreachable endpoint cannot end as a completed
+# run with an empty output. The partial file holds no row in that state and is removed.
+def _require_result(data, partial, cause, endpoint):
+    if data:
+        return
+    os.remove(partial)
+    raise DatasetError(f"no output: {cause}, after {endpoint.retries + 1} attempts each at {endpoint.display_url}; "
+                       "the notices above give each request's last error. Check the endpoint, the token limit, "
+                       "and the --timeout and --retries settings")
+
+
 # Every row is judged before publication, even with --no-staging. The output path
 # is checked first, so a refused replacement costs no endpoint requests.
 def _cmd_judge(args):
@@ -330,6 +342,7 @@ def _cmd_judge(args):
             source, endpoint, prompt, column=args.column, name=args.name, votes=args.n,
             max_tokens=args.max_tokens, concurrency=args.concurrency, progress=args.progress, on_row=keep,
         )
+    _require_result(data, partial, f"all {dropped} rows were left out after dropped requests", endpoint)
     write_rows(args.out, data, [args.input], force=args.force,
                no_staging=args.no_staging, progress=args.progress)
     os.remove(partial)
@@ -337,6 +350,65 @@ def _cmd_judge(args):
     print(f"{len(data)} rows judged {args.n} times each and written to {args.out}: {counts['Yes']} all Yes, "
           f"{counts['No']} all No, {counts['Split']} split; {dropped} left out after dropped requests",
           file=sys.stderr)
+    return 0
+
+
+# Every reply is collected before publication, even with --no-staging. The output
+# path, the endpoint settings, and every prompt are checked before the partial
+# file is created, so a refused run leaves no file and costs no request.
+def _cmd_responses(args):
+    validate_rows_outputs([args.out], args.force)
+    api_key = None
+    if args.api_key:
+        api_key = os.environ.get(args.api_key)
+        if not api_key:
+            raise DatasetError("--api-key names an environment variable, not the key itself; "
+                               "the selected variable is unset or empty. Export the key in that variable "
+                               "and pass its name, or omit --api-key if authentication is not required")
+    # No model name is sent: the endpoint answers with the model it serves.
+    # The partial file keeps every reply, so the client keeps no per-response files.
+    endpoint = Endpoint(args.endpoint, None, api_key, args.timeout, args.retries, save_responses=False)
+    # The batch checks this itself, but only after the partial file exists.
+    endpoint._check_concurrency(args.concurrency)
+    # A bad Context must fail here, before the partial file exists and before any request.
+    context = []
+    if args.context_file is not None:
+        from dataset import authoring
+
+        context = authoring.read_context_file(args.context_file)
+    prompts = responses.requests(read_rows(args.input, progress=args.progress), args.n, args.max_tokens,
+                                 progress=args.progress)
+    # Replies go to this file at once, unstaged and always JSONL, in completion order,
+    # so they survive a run that is stopped or fails. It is removed only after the
+    # complete output is published.
+    partial = f"{args.out}.partial.jsonl"
+    if os.path.lexists(partial) and not args.force:
+        raise DatasetError(f"{partial}: exists, from a responses run that did not finish; it holds that run's "
+                           "replies. Remove or rename it, or pass --force to replace it")
+    try:
+        rows_file = open(partial, "w", encoding="utf-8")
+    except OSError as error:
+        raise DatasetError(f"{partial}: cannot create the file for received replies: {error.strerror or error}") from error
+    with rows_file:
+        print(f"received replies are appended to {partial}", file=sys.stderr)
+
+        # Appends one received reply to the partial file at once; the client calls it serially.
+        def keep(row):
+            try:
+                rows_file.write(json.dumps(row, ensure_ascii=False) + "\n")
+                rows_file.flush()
+            except OSError as error:
+                raise DatasetError(f"{partial}: cannot write a received reply: {error.strerror or error}") from error
+
+        data, dropped = responses.collect(prompts, endpoint, max_tokens=args.max_tokens,
+                                          concurrency=args.concurrency, context=context,
+                                          progress=args.progress, on_row=keep)
+    _require_result(data, partial, f"all {dropped} requests were dropped", endpoint)
+    write_rows(args.out, data, [args.input], force=args.force,
+               no_staging=args.no_staging, progress=args.progress)
+    os.remove(partial)
+    print(f"{len(data)} responses to {len(prompts) // args.n} prompts written to {args.out}; "
+          f"{dropped} requests left out after their retries", file=sys.stderr)
     return 0
 
 
@@ -963,6 +1035,52 @@ def build_parser():
     p.add_argument("--retries", type=int, default=ENDPOINT_RETRIES, metavar="COUNT",
                    help=f"integer retries after initial request, >= 0; transient failures and replies with no "
                         f"verdict; default: {ENDPOINT_RETRIES}")
+    p.add_argument("--api-key", metavar="ENVVAR",
+                   help="environment variable holding the API key; read from the environment or .env in the "
+                        "working directory, an exported value takes precedence; default: no Authorization header")
+
+    p = add("responses", "collect several chat completions for every prompt, with reasoning", _cmd_responses,
+            "Send the prompts of a saved dataset to a chat endpoint and keep every reply.\n\n"
+            "Each row's prompt column is sent --n times as the user message, one reply per\n"
+            "request. --context-file sends a JSON messages array before that message in every\n"
+            "request, as dataset chat does; build one with dataset context.\n\n"
+            "Output rows hold prompt, completion (the answer as received), reasoning (the\n"
+            "endpoint's reasoning field, empty when it returns none), and finish_reason (length\n"
+            "marks a reply that the token limit stopped), in prompt order with the\n"
+            "replies of one prompt together. Other input columns are not read. Nothing is cut\n"
+            "or checked for length: --max-tokens is the only limit, and the server counts the\n"
+            "reasoning and the answer against it. No model name is sent; the endpoint answers\n"
+            "with the model it serves. A reply with a blank answer is sent again, so no row has\n"
+            "one; raise --max-tokens when the limit falls inside the reasoning. A request that\n"
+            "is dropped after its retries gives no row and is counted, and a run in which every\n"
+            "request is dropped is an error.\n\n"
+            "While it runs, each reply is appended at once to OUT.partial.jsonl, in the order\n"
+            "the replies arrive. That file stays when the run is stopped or fails, and is\n"
+            "removed after the complete output is published. A partial file left by an earlier\n"
+            "run is an error unless --force is given.",
+            "  dataset responses prompts.jsonl --out responses.jsonl \\\n"
+            "    --endpoint http://localhost:8000/v1 --n 1 --max-tokens 4096\n"
+            "  dataset responses prompts.jsonl --out responses.jsonl \\\n"
+            "    --endpoint http://localhost:8000/v1 --n 4 --max-tokens 8192 \\\n"
+            "    --concurrency 64 --timeout 240 --retries 2",
+            input_help="dataset file with a prompt column: .jsonl, .json, .csv, or .parquet")
+    p.add_argument("--endpoint", required=True, metavar="URL",
+                   help="API base URL, including /v1 when required; /chat/completions is appended")
+    p.add_argument("--n", type=int, required=True, metavar="COUNT",
+                   help="positive integer number of requests per prompt")
+    p.add_argument("--max-tokens", type=int, required=True, metavar="TOKENS",
+                   help="positive integer token limit per reply, reasoning included")
+    p.add_argument("--context-file", metavar="PATH",
+                   help="UTF-8 JSON array of message objects, sent unchanged before the user message of every "
+                        "request; not written to output rows; relative to the working directory; "
+                        "default: no Context")
+    p.add_argument("--concurrency", type=int, default=ENDPOINT_CONCURRENCY, metavar="REQUESTS",
+                   help=f"maximum simultaneous requests; integer >= 1; default: {ENDPOINT_CONCURRENCY}")
+    p.add_argument("--timeout", type=float, default=ENDPOINT_TIMEOUT, metavar="SECONDS",
+                   help=f"finite positive timeout per request, in seconds; default: {ENDPOINT_TIMEOUT}")
+    p.add_argument("--retries", type=int, default=ENDPOINT_RETRIES, metavar="COUNT",
+                   help=f"integer retries after initial request, >= 0; transient failures, malformed "
+                        f"responses, and replies with a blank answer; default: {ENDPOINT_RETRIES}")
     p.add_argument("--api-key", metavar="ENVVAR",
                    help="environment variable holding the API key; read from the environment or .env in the "
                         "working directory, an exported value takes precedence; default: no Authorization header")

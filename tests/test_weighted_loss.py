@@ -155,10 +155,13 @@ class WeightedFunctionTest(unittest.TestCase):
         table = {"split": False, "dataset_train": "rows.jsonl"}
         self.assertEqual(config._dataset("run.toml", {**table, "masked_loss_weight": WEIGHT}).masked_loss_weight, WEIGHT)
         self.assertIsNone(config._dataset("run.toml", {**table, "masked_loss_weight": "None"}).masked_loss_weight)
-        # 1 trains masked tokens fully and is valid; 0 is the mask itself.
+        # 1 trains masked tokens fully and is valid. A constant 0 is the mask itself; 0 is
+        # valid only as the start of a transition (test_decay_config).
         self.assertEqual(config._dataset("run.toml", {**table, "masked_loss_weight": 1}).masked_loss_weight, 1.0)
-        for value in (0, 1.5, -0.1):
-            with self.subTest(value=value), self.assertRaisesRegex(TrlxError, "above 0 and at most 1"):
+        with self.assertRaisesRegex(TrlxError, "requires masked_loss_weight_end_value"):
+            config._dataset("run.toml", {**table, "masked_loss_weight": 0})
+        for value in (1.5, -0.1):
+            with self.subTest(value=value), self.assertRaisesRegex(TrlxError, "at least 0 and at most 1"):
                 config._dataset("run.toml", {**table, "masked_loss_weight": value})
 
     # Linear from the start weight at step 0 to the end value at the fraction of the run, then held.
@@ -175,6 +178,11 @@ class WeightedFunctionTest(unittest.TestCase):
         # An absent fraction is the whole run: the end value is reached at the final step.
         self.assertAlmostEqual(at(WEIGHT, 0.0, None, 50, 100), WEIGHT / 2)
         self.assertEqual(at(WEIGHT, 0.0, None, 100, 100), 0.0)
+        # A higher end value: the same line upwards, from a start that may be 0.
+        self.assertEqual(at(0.0, WEIGHT, 0.5, 0, 100), 0.0)
+        self.assertAlmostEqual(at(0.0, WEIGHT, 0.5, 25, 100), WEIGHT / 2)
+        self.assertEqual(at(0.0, WEIGHT, 0.5, 50, 100), WEIGHT)
+        self.assertEqual(at(0.0, WEIGHT, 0.5, 100, 100), WEIGHT)
         with self.assertRaisesRegex(ValueError, "total step count"):
             at(WEIGHT, 0.0, None, 0, 0)
 
@@ -193,10 +201,14 @@ class WeightedFunctionTest(unittest.TestCase):
         # A decay may start at full weight.
         self.assertEqual(config._dataset("run.toml", {**table, "masked_loss_weight": 1,
                                                       "masked_loss_weight_end_value": 0}).masked_loss_weight, 1.0)
+        # The end value may be above the start, and such a run may start at 0.
+        spec = config._dataset("run.toml", {**table, "masked_loss_weight": 0, "masked_loss_weight_end_value": 1})
+        self.assertEqual((spec.masked_loss_weight, spec.masked_loss_weight_end_value), (0.0, 1.0))
         for expected, changes in (
             ("requires masked_loss_weight:", {"masked_loss_weight": "None", "masked_loss_weight_end_value": 0}),
-            ("below masked_loss_weight", {"masked_loss_weight_end_value": WEIGHT}),
-            ("below masked_loss_weight", {"masked_loss_weight_end_value": -0.1}),
+            ("must differ from masked_loss_weight", {"masked_loss_weight_end_value": WEIGHT}),
+            ("at least 0 and at most 1", {"masked_loss_weight_end_value": -0.1}),
+            ("at least 0 and at most 1", {"masked_loss_weight_end_value": 1.5}),
             ("requires masked_loss_weight_end_value", {"masked_loss_weight_end_decay": 0.5}),
             ("at most 1", {"masked_loss_weight_end_value": 0, "masked_loss_weight_end_decay": 0}),
             ("at most 1", {"masked_loss_weight_end_value": 0, "masked_loss_weight_end_decay": 1.5}),
@@ -431,6 +443,21 @@ class DecayTest(unittest.TestCase):
                     count = trainer._get_num_items_in_batch([self.batch], trainer.args.device)
                     loss, _, _ = trainer.prediction_step(trainer.model, dict(self.batch), prediction_loss_only=True)
                     self.assertTrue(torch.allclose(torch.as_tensor(count, dtype=torch.float32), weights.sum()))
+                    self.assertTrue(torch.allclose(loss, (self.token_loss * weights).sum() / weights.sum(), rtol=1e-4))
+
+    # The reverse order: a run that starts as a plain masked run and adds the masked tokens.
+    # Step 0 counts the kept tokens alone, and the end of the transition counts the masked
+    # ones at the end value.
+    def test_rising_weight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trainer = gpt2_trainer(tmp, weight=0.0, end_value=WEIGHT, end_decay=0.5)
+            trainer.state.max_steps = 10
+            for step, weights in ((0, self.kept), (5, self.kept + WEIGHT * self.masked)):
+                with self.subTest(step=step):
+                    trainer.state.global_step = step
+                    count = trainer._get_num_items_in_batch([self.batch], trainer.args.device)
+                    loss, _, _ = trainer.prediction_step(trainer.model, dict(self.batch), prediction_loss_only=True)
+                    self.assertTrue(torch.allclose(torch.as_tensor(count, dtype=torch.float32), weights.sum(), atol=1e-4))
                     self.assertTrue(torch.allclose(loss, (self.token_loss * weights).sum() / weights.sum(), rtol=1e-4))
 
     # A trainer state without a total step count cannot place the step in the run.

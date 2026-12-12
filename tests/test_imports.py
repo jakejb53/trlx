@@ -14,7 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Modules trlx/ is permitted to import from the dataset package.
 ALLOWED_DATASET_IMPORTS = {"dataset.io", "dataset.endpoint", "dataset.env", "dataset.progress", "dataset.prompts",
                            "dataset.failures", "dataset.cli_parser", "dataset.cpt", "dataset.judge",
-                           "dataset.cut"}
+                           "dataset.cut", "dataset.responses", "dataset.authoring"}
 
 
 # Yields (file, module) for every import statement under a package directory.

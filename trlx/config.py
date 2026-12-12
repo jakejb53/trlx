@@ -125,13 +125,15 @@ class DatasetSpec:
     response_template: str | None = None
     # Remove rows preparation would truncate instead of truncating them (train.py applies it).
     exclude_truncated_rows: bool = False
-    # Loss weight of real tokens a loss mask excludes, above 0 and at most 1; None
-    # leaves them excluded (weighted_loss.py applies it, sft only).
+    # Loss weight of real tokens a loss mask excludes, above 0 and at most 1 (0 is valid
+    # as the start of a transition); None leaves them excluded (weighted_loss.py applies
+    # it, sft only).
     masked_loss_weight: float | None = None
-    # Decay of that weight during the run: it falls linearly from masked_loss_weight to
-    # this end value, 0 <= end < weight. None keeps the weight constant.
+    # Transition of that weight during the run: it moves linearly from masked_loss_weight
+    # to this end value, down or up, 0 <= end <= 1 and not the weight itself. None keeps
+    # the weight constant.
     masked_loss_weight_end_value: float | None = None
-    # Share of the run's optimizer steps the decay takes, 0 < fraction <= 1; the weight
+    # Share of the run's optimizer steps the transition takes, 0 < fraction <= 1; the weight
     # then stays at the end value. None with an end value is the whole run.
     masked_loss_weight_end_decay: float | None = None
 
@@ -202,8 +204,14 @@ class GenerationSpec:
     n: int | None
     # Longest completion after the cut, in estimated tokens (dataset.cpt.estimate_tokens);
     # always below sampler.max_tokens, so generation runs past the cut point. With
-    # `samples`, every non-blank completion read must reach it.
-    min_tokens: int
+    # `samples`, every non-blank completion read must reach it. None with `chat`.
+    min_tokens: int | None
+    # [sampling].chat (--sample-chat): sample through /chat/completions and build
+    # conversational rows with reasoning; no minimum length and no cut. False when absent.
+    chat: bool
+    # [sampling].context (--context-file): the messages sent before the user message of
+    # every chat sampling request, and nowhere else. None when the key is absent.
+    context: list | None
     # Optional temperature/top_p; only keys the operator set, so the server's
     # own defaults apply to the rest.
     sampling: dict
@@ -335,10 +343,14 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
         raise TrlxError(f"{path}: [sampling] is set but its data has not been generated; "
                         f"generated data is built by trlx {method_name}, which then records dataset_train and dataset_eval")
     dataset = _dataset(path, blocks["dataset"])
-    if dataset.include_reasoning and method_name != "sft":
-        raise TrlxError(f"{path}: include_reasoning is supported only for sft. "
-                        "Use trlx sft to train the supplied reasoning, or disable include_reasoning and "
+    if dataset.include_reasoning and method_name not in ("sft", "kto"):
+        raise TrlxError(f"{path}: include_reasoning is supported only for sft and kto. "
+                        "Use one of them to train the supplied reasoning, or disable include_reasoning and "
                         "reasoning_only_loss in this method's [dataset] settings.")
+    # kto maps reasoning into conversational rows only; it has no loss mask to narrow (SPEC 2.2).
+    if dataset.reasoning_only_loss and method_name != "sft":
+        raise TrlxError(f"{path}: reasoning_only_loss is supported only for sft. "
+                        "For kto, use --include-reasoning without --reasoning-only-loss.")
     if dataset.include_reasoning and dataset.synthetic_dataset_eval:
         raise TrlxError(f"{path}: include_reasoning cannot be combined with synthetic_dataset_eval. "
                         "Reasoning uses messages rows; synthetic evaluation uses raw text rows. "
@@ -357,7 +369,8 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
     args = _build_args(path, method, top, dataset.eval_enabled, fsdp, replay, objective)
     if objective:
         _empty_completion_settings(path, method_name, args, objective)
-    if dataset.include_reasoning and (args.dataset_kwargs or {}).get("skip_prepare_dataset"):
+    # Only sft has dataset_kwargs; kto always prepares its rows.
+    if dataset.include_reasoning and (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset"):
         raise TrlxError(f"{path}: include_reasoning requires preparation of raw messages rows. "
                         "Set skip_prepare_dataset = false in dataset_kwargs so trlx can insert reasoning "
                         "and validate its loss mask; supply messages plus a nonempty reasoning string per row.")
@@ -397,8 +410,18 @@ def from_document(doc, method_name, fsdp=None, path="run.toml"):
                 prompt_texts[f"reward_{index}"] = text
                 reward_entries[index] = dataclasses.replace(entry, prompt_text=text)
     generation = None if method.trains_on_rewards else _generation(path, blocks, reward_entries)
+    # Raw-completion sampling builds plain-text rows, which have no assistant message for the
+    # reasoning (SPEC 2.2). Refused here, from the settings alone, so the contradiction is
+    # not first found by data preparation after sampling and judging are paid for.
+    if generation is not None and not generation.chat and dataset.include_reasoning:
+        raise TrlxError(f"{path}: include_reasoning needs conversational rows, but [sampling] without chat builds "
+                        "plain-text rows. Add --sample-chat to sample chat replies with reasoning, or remove "
+                        "--include-reasoning.")
     if generation is not None and generation.judge_prompt is not None:
         prompt_texts["judge"] = generation.judge_prompt
+    if generation is not None and generation.context is not None:
+        # Carried with the prompt texts so the snapshot copies it into the run (train._write_snapshot).
+        prompt_texts["sampling_context"] = json.dumps(generation.context, ensure_ascii=False, indent=2) + "\n"
     model = model_spec(path, "model", blocks["model"])
     peft = _peft(path, method, blocks["peft"]) if "peft" in blocks else None
     if model.cpu_params:
@@ -466,6 +489,23 @@ def _read_response_template(config_path, name):
         raise TrlxError(f"{config_path}: response_template {target}: must be a JSON object, "
                         f"got {type(value).__name__}")
     return text
+
+
+# The messages of a [sampling].context file (SPEC 2.12). The path resolves like a
+# prompt path. The file form has one definition, shared with the dataset commands
+# that take --context-file; that module is imported only when the key is set.
+def _read_context(config_path, name):
+    from dataset import authoring
+
+    if not name.strip():
+        raise TrlxError(f"{config_path}: [sampling].context path must not be empty")
+    target = pathlib.Path(name)
+    if not target.is_absolute():
+        target = pathlib.Path(config_path).absolute().parent / target
+    try:
+        return authoring.read_context_file(target)
+    except DatasetError as error:
+        raise TrlxError(f"{config_path}: [sampling].context (--context-file): {error}") from error
 
 
 # Inactive features require no files; active features have no implicit path or text defaults.
@@ -593,7 +633,7 @@ SAMPLE_REQUEST_FLAGS = {
     "prompts": "--prompt-file", "endpoint": "--sample-endpoint", "model": "--sample-model",
     "n": "--n-samples-per-prompt", "max_tokens": "--sample-max-tokens", "concurrency": "--sample-concurrency",
     "timeout": "--sample-timeout", "retries": "--sample-retries", "temperature": "--sample-temperature",
-    "top_p": "--sample-top-p",
+    "top_p": "--sample-top-p", "context": "--context-file",
 }
 
 
@@ -1071,8 +1111,8 @@ def _masked_loss_weight_settings(path, method_name, args, replay):
     weighted_loss.check_hooks()
 
 
-# The decay settings of masked_loss_weight (SPEC 2.2): the end value turns the decay on,
-# and the fraction is the share of the run it takes. Each needs the setting it refines,
+# The decay settings of masked_loss_weight (SPEC 2.2): the end value turns on a linear
+# transition of the weight, down or up, and the fraction is the share of the run it takes. Each needs the setting it refines,
 # so a key without it is an error and never ignored. "None" is the CLI's reset of a
 # configured value. Returns (end, fraction), each None when absent.
 def _masked_loss_weight_decay(path, block, table, weight):
@@ -1083,12 +1123,17 @@ def _masked_loss_weight_decay(path, block, table, weight):
         end = float(_require(path, block, table, "masked_loss_weight_end_value", (int, float)))
         if weight is None:
             raise TrlxError(f"{path}: --masked-loss-weight-end-value / [dataset].masked_loss_weight_end_value requires "
-                            "masked_loss_weight: it is the value that weight decays to. Set --masked-loss-weight, "
+                            "masked_loss_weight: it is the value that weight moves to. Set --masked-loss-weight, "
                             "or remove --masked-loss-weight-end-value and the 'masked_loss_weight_end_value' config entry.")
-        if not 0 <= end < weight:
-            raise TrlxError(f"{path}: --masked-loss-weight-end-value / [dataset].masked_loss_weight_end_value must be at least 0 "
-                            f"and below masked_loss_weight ({weight}), got {end}. The weight decays from "
-                            "masked_loss_weight to this value; 0 ends the run with masked tokens excluded.")
+        if not 0 <= end <= 1:
+            raise TrlxError(f"{path}: --masked-loss-weight-end-value / [dataset].masked_loss_weight_end_value must be at "
+                            f"least 0 and at most 1, got {end}. The weight moves from masked_loss_weight to this "
+                            "value, down or up; 0 ends the run with masked tokens excluded.")
+        # Either direction is a transition; equal values are a constant weight spelled twice.
+        if end == weight:
+            raise TrlxError(f"{path}: --masked-loss-weight-end-value / [dataset].masked_loss_weight_end_value must "
+                            f"differ from masked_loss_weight ({weight}). Remove --masked-loss-weight-end-value and "
+                            "the 'masked_loss_weight_end_value' config entry for a constant weight.")
     fraction = table.get("masked_loss_weight_end_decay")
     if fraction == "None":
         fraction = None
@@ -1142,18 +1187,24 @@ def _dataset(path, table):
     shuffle =_require(path, block, table, "shuffle_eval_data", bool) if "shuffle_eval_data" in table else False
     exclude_truncated = (_require(path, block, table, "exclude_truncated_rows", bool)
                          if "exclude_truncated_rows" in table else False)
-    # "None" is the CLI's reset of a configured value. 0 is excluded as a constant weight
-    # because it is the mask itself; a decay may end at 0 (_masked_loss_weight_decay).
+    # "None" is the CLI's reset of a configured value.
     masked_loss_weight = table.get("masked_loss_weight")
     if masked_loss_weight == "None":
         masked_loss_weight = None
     if masked_loss_weight is not None:
         masked_loss_weight = float(_require(path, block, table, "masked_loss_weight", (int, float)))
-        if not 0 < masked_loss_weight <= 1:
-            raise TrlxError(f"{path}: --masked-loss-weight / [dataset].masked_loss_weight must be above 0 and at "
+        if not 0 <= masked_loss_weight <= 1:
+            raise TrlxError(f"{path}: --masked-loss-weight / [dataset].masked_loss_weight must be at least 0 and at "
                             f"most 1, got {masked_loss_weight}. It is the loss weight of tokens a loss mask "
-                            "excludes; 1 trains them as fully as other tokens. Remove it to keep them excluded.")
+                            "excludes; 1 trains them as fully as other tokens.")
     weight_end, weight_decay_fraction = _masked_loss_weight_decay(path, block, table, masked_loss_weight)
+    # A constant 0 is the mask itself and has a plain spelling: no weight. A weight that
+    # moves may start at 0, so the run starts as a plain masked run.
+    if masked_loss_weight == 0 and weight_end is None:
+        raise TrlxError(f"{path}: --masked-loss-weight 0 / [dataset].masked_loss_weight = 0 requires "
+                        "masked_loss_weight_end_value: a constant 0 is the loss mask itself. Set "
+                        "--masked-loss-weight-end-value for the weight to move to, or remove masked_loss_weight "
+                        "to keep masked tokens excluded.")
     if shuffle and not split:
         raise TrlxError(f"{path}: --shuffle-eval-data requires splitting one dataset; it selects which rows "
                         "are held out, rather than shuffling separate training/evaluation files. "
@@ -1329,7 +1380,14 @@ def _generation(path, blocks, rules):
     sampling = blocks["sampling"]
     _check_keys(path, "[sampling]", sampling, ("prompts", "endpoint", "model", "n", "max_tokens", "min_tokens",
                                                "concurrency", "timeout", "retries", "temperature", "top_p", "judge",
-                                               "samples"))
+                                               "samples", "chat", "context"))
+    # Optional like [sampling].judge: an absent key means the /completions route.
+    chat = _typed(path, "[sampling]", sampling, "chat", bool) if "chat" in sampling else False
+    # A Context is a list of chat messages, so only a chat request can carry one.
+    if "context" in sampling and not chat:
+        raise TrlxError(f"{path}: [sampling].context (--context-file) requires [sampling].chat (--sample-chat): "
+                        "a raw completion request has no messages to put the Context before. Add --sample-chat, "
+                        "or remove --context-file.")
     # Saved samples: no request is sent, so a request setting beside them is dead config.
     saved = "samples" in sampling
     if saved:
@@ -1393,8 +1451,13 @@ def _generation(path, blocks, rules):
     # Each completion is cut back to min_tokens at a sentence end, so generation
     # must continue past the minimum: a completion that only reaches it has no text
     # beyond the cut to confirm a boundary with (SPEC 2.12).
-    min_tokens = _positive(path, "[sampling]", sampling, "min_tokens", "--sample-min-tokens")
-    if sampler is not None and min_tokens >= sampler.max_tokens:
+    # A chat reply is kept as received: no minimum and no cut, so the key would be dead config.
+    if chat and "min_tokens" in sampling:
+        raise TrlxError(f"{path}: [sampling].min_tokens (--sample-min-tokens) is not used with [sampling].chat "
+                        "(--sample-chat): a chat reply is kept as received, without a minimum length or a cut. "
+                        "Remove --sample-min-tokens, or remove --sample-chat to sample raw completions.")
+    min_tokens = None if chat else _positive(path, "[sampling]", sampling, "min_tokens", "--sample-min-tokens")
+    if sampler is not None and min_tokens is not None and min_tokens >= sampler.max_tokens:
         raise TrlxError(f"{path}: [sampling].min_tokens (--sample-min-tokens) is {min_tokens}, but "
                         f"[sampling].max_tokens (--sample-max-tokens) is {sampler.max_tokens}; max_tokens must "
                         "exceed min_tokens, for example twice its value, so each completion runs past the cut.")
@@ -1406,6 +1469,11 @@ def _generation(path, blocks, rules):
         sampler=sampler,
         n=None if saved else _positive(path, "[sampling]", sampling, "n", "--n-samples-per-prompt"),
         min_tokens=min_tokens,
+        chat=chat,
+        # Read here so a missing or malformed file fails before any request. With saved
+        # samples the key was refused above.
+        context=(_read_context(path, _require(path, "[sampling]", sampling, "context", str))
+                 if "context" in sampling else None),
         sampling=optional,
         judge=_endpoint_spec(path, "[judge]", judge, "--judge") if judged else None,
         judge_prompt=_read_prompt(path, prompt_name, required=("text",), allowed=("text",)) if judged else None,
