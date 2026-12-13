@@ -1,68 +1,70 @@
-# Language Model Engineering Toolkit
+# trlx
 
-**Fine-tune language models from the command line without writing a Python training script.**
+**TRL training through an intuitive CLI, without bespoke Python training scripts.**
+`trlx` brings seven TRL trainers together with reusable configuration, LoRA and full
+fine-tuning, multi-GPU execution, evaluation, and live metrics. Its companion
+`dataset` CLI creates and manages the training and evaluation data those trainers need.
+Its [interactive web UI](#interactive-dataset-authoring) lets you compare responses
+from different endpoints, edit answers and reasoning, and save selected examples
+to a training dataset. The [stateless CLI](#stateless-cli-authoring) exposes generation
+and saving for scripts and agents. Its [reusable Context builder](#reusable-context-builder)
+incrementally assembles source-backed conversation histories—including fabricated
+tool calls and supplied results—directly in the format used for generation. The
+[agent-assisted authoring workflow](#agent-assisted-dataset-authoring) turns those
+pieces into a process: an agent builds a source-backed Context that teaches the
+target model a topic, generates on-policy reasoning and answers, repairs them under
+a strict editing contract with likelihood scoring and an adversarial review, and
+saves verified rows. The `authoring/` scripts implement each check.
 
-`trlx` runs [seven Hugging Face TRL trainers](#supported-training-methods) from a
-common configuration. After [setup](#start-here), a supervised fine-tune takes
-one command:
+## Why trlx exists
 
-```sh
-trlx sft --model MODEL --dataset examples.jsonl
-```
+Using TRL directly gives you Python trainer APIs; you assemble the surrounding workflow
+for loading models and datasets, configuring trainers, launching distributed jobs,
+recording results, and checking saved artifacts. trlx makes that workflow available
+through commands and a TOML configuration, so experiments do not each need a custom script.
 
-That command checks the examples, shows you which ones will be truncated,
-selects a training strategy for the available GPUs, and evaluates the starting
-model on held-out data before the first update. By default it trains a LoRA
-adapter and checks that the saved adapter loads back onto the base model.
+TRL supplies the trainers. trlx exposes their method-specific settings as CLI options
+and combines them with the tools needed before, during, and after training:
 
-The companion `dataset` command works independently of TRL. Use it to build
-examples from documents, [compare answers from different models](#interactive-dataset-authoring),
-or [sample and judge responses](#sampling-and-judging-saved-responses) without
-starting a training job.
+| Need | What trlx provides |
+| --- | --- |
+| Choose a training objective | SFT, DPO, KTO, reward modeling, GRPO, RLOO, and distillation, with trainer settings and per-run overrides. |
+| Fine-tune Qwen4 MoE models | SFT for `qwen4_moe` models, including training on reasoning and assistant-only loss: the model's 38 GiB n-gram table stays in CPU memory, and Qwen's response template is packaged as `qwen4-response.json`. See [QWEN4-MOE.md](QWEN4-MOE.md). |
+| Prepare suitable data | Format conversion, text chunking, reusable source-backed generation Contexts, endpoint-generated Q&A and evaluation summaries, preference pairs, filtering, splitting, mixing, sampling, repair, and statistics. |
+| Check a setup before committing to training | Full dataset inspection, a review of effective tuning settings, and preflight checks for model, adapter, dataset, and trainer compatibility. |
+| Use available GPUs | Hardware-aware initialization, automatic data-parallel or sharded launch, CPU placement of parameters that a model declares as not needing a GPU, a model-parallel strategy for models that do not fit when sharded, and explicit device/strategy overrides without a separate launcher configuration. |
+| See what training is doing | Live metric tables or a full-screen TUI, loss charts, measured progress, complete diagnostic logs, and saved metrics that can be viewed later. |
+| Measure results | Step-zero evaluation, held-out or synthetic evaluation data, and optional independent quality benchmarks with per-example evidence. |
+| Train on reasoning or preserve earlier behavior | Native reasoning inclusion, reasoning-only loss, response templates for models that ship none, and SFT replay with optional KL regularization. |
+| Weight prompt and response tokens differently | A loss weight between 0 and 1 for the tokens a loss mask excludes, for example prompts at 0.2 and responses at 1.0. TRL's loss masks are all or nothing. See [SFT reasoning supervision](#sft-reasoning-supervision). |
+| Build preference data from a model's own output | `trlx kto` samples completions for your prompts, labels them with rules and an optional judge, splits them by prompt, derives the class weights, and trains. It also keeps the completion tokens that TRL's tokenization can drop at the prompt boundary. See [generated KTO data](#tutorial-generated-kto-data). |
+| Define rewards without code | Built-in reward functions for GRPO and RLOO as command-line flags: reference match, regex, phrases, JSON validity, length window, an LLM judge, and a fluency gate. See [rewards](#tutorial-rewards). |
+| Adjust a run while it trains | `trlx set` changes the evaluation interval and the learning rate of a running job without a pause. `--discard-grad-norm-above` skips an update whose gradient norm is above a threshold. See [monitoring](#monitoring-cancellation-and-failures). |
+| Continue and export work | Run-owned configuration and prompt snapshots, checkpoint resume, artifact verification, and LoRA merging. |
+| Merge without losing precision | Float32 merged models, so adapters trained in stages stack on exact weights instead of weights rounded at every merge. |
+| Handle failures and replacement safely | Contextual errors, coordinated cancellation and distributed failure cleanup, explicit replacement permission, and staged output publication. |
 
-## Features
+You can keep shared defaults, specialize them by method, and change individual runs
+from the command line. The supported scope is the seven trainers below; some settings
+are managed by trlx or restricted when features conflict. Model classes come from
+model metadata, rather than a hardcoded model family. `dataset` also works independently
+of TRL, so its preparation tools are useful outside a trlx training run.
 
-### Preference training from a file of prompts
-
-You may have thousands of questions your users asked and no collection of
-good answers. [`trlx kto`](#tutorial-generated-kto-data) can sample several
-answers per question, apply rules you specify, and send the remaining answers
-to a judge. You can inspect every label, change the rules, and try again on
-the same answers. When you train, all answers to a question stay on the same
-side of the training/evaluation split.
-
-### Fine-tuning one skill while retaining another
-
-Suppose you're teaching a model to write SQL and want to keep its ability
-to explain code. [Replay](#preserving-behavior-replay) lets you record its
-explanations before training and mix them into the SQL examples. You can
-also penalize changes to the full next-token distribution, including the
-probabilities of alternatives the model didn't choose.
-
-### When the model fits but the first forward pass fails
-
-Sharding the 104.24 GiB of BF16 weights of [Qwen4-35B-A3B](#qwen4-moe-on-two-95-gib-gpus)
-across two 95 GiB GPUs left too little room to gather a single layer.
-Most of that layer was a lookup table. Running the lookup on the CPU left
-66.09 GiB of weights on each GPU, enough to train with two data-parallel
-workers without quantizing the model.
-
-## Contents
+## Guide
 
 - [Start here](#start-here) and [installing updates](#installing-updates)
-- [Supported training methods](#supported-training-methods) and [reinforcement learning with rewards](#reinforcement-learning-with-rewards)
-- [Concepts](#concepts): [preserving behavior](#preserving-behavior-replay), [what evaluation measures](#evaluation-what-each-option-measures), [the run lifecycle](#the-run-lifecycle)
+- [Fine-tune Qwen4 MoE models](QWEN4-MOE.md)
+- [Concepts](#concepts): [choosing a method](#choosing-a-method), [RL with rewards](#reinforcement-learning-with-rewards), [preserving behavior](#preserving-behavior-replay), [what evaluation measures](#evaluation-what-each-option-measures), [the run lifecycle](#the-run-lifecycle)
 - [Start the web UI and author datasets interactively](#interactive-dataset-authoring)
 - [Author through the CLI](#stateless-cli-authoring) and [author datasets with an agent](#agent-assisted-dataset-authoring)
-- [Prepare datasets](#dataset-cheat-sheet), [generate examples](#tutorial-endpoint-generation-and-credentials), or [sample and judge responses](#sampling-and-judging-saved-responses)
+- [Prepare datasets](#dataset-cheat-sheet) and [generate data through endpoints](#tutorial-endpoint-generation-and-credentials)
 - [Choose a trainer](#training-cheat-sheet) and [configure runs](#tutorial-temporary-and-persistent-settings)
-- [Train on reasoning](#sft-reasoning-supervision), [weight prompt and response tokens](#weighted-loss), [use rewards](#tutorial-rewards), [generate KTO data](#tutorial-generated-kto-data), and [mix replay data](#tutorial-sft-replay)
-- [Configure LoRA and GPUs](#tutorial-lora-memory-and-gpus) and [fine-tune Qwen4 MoE](#qwen4-moe-on-two-95-gib-gpus)
+- [Train on reasoning](#sft-reasoning-supervision), [use rewards](#tutorial-rewards), [generate KTO data](#tutorial-generated-kto-data), and [mix replay data](#tutorial-sft-replay)
+- [Configure LoRA and GPUs](#tutorial-lora-memory-and-gpus)
 - [Choose evaluation data](#tutorial-evaluation-and-data-sources) and [run quality checks](#settings-assessment-and-independent-quality-checks)
 - [Validate a setup](#validation-before-and-after-training) and [monitor or stop training](#monitoring-cancellation-and-failures)
 - [Resume, inspect, and merge results](#tutorial-checkpoints-resume-and-results)
 - [Customize prompt files](#prompt-files) and [control output replacement](#output-replacement-and-staging)
-- [Further reference and technical reports](#further-reference)
 
 ## Start here
 
@@ -92,11 +94,9 @@ runs one epoch by default, and saves each run in its own directory under `runs/M
 For example: `runs/sft/20260920-1--qwen-qwen3.8-27b--chunks/`. Training prints the actual
 directory at startup; use that path wherever `RUN_DIR` appears below.
 
-For a new run on an existing dataset, training first inspects the model metadata and tokenizer
-and scans every effective dataset row. It prints tuning settings and an assessment with
-supporting evidence. Press Enter to load weights and continue, or `q` to quit before run files
-change. [Generated KTO data](#tutorial-generated-kto-data) is saved before this review, so
-you can quit and keep the samples and labels. When the assessment reports rows that will lose tokens,
+Training first inspects model metadata/tokenizers and scans every effective dataset row. It then prints
+tuning settings and an assessment with supporting evidence. Press Enter to load weights and continue,
+or `q` to quit before run files change. When the assessment reports rows that will lose tokens,
 the prompt also offers `v` to list them and `v N` to print one in full with the truncation point
 marked. Metadata/data downloads and library cache writes can occur first.
 This review also applies to `--tui` and resume. EOF or failed review I/O stops startup with an error;
@@ -120,11 +120,7 @@ do; the sections after it are reference and optional tuning.
 
 ## Concepts
 
-### Supported training methods
-
-Hugging Face TRL supplies the trainers. Choose the method by the data you have and
-the feedback you can give the model. The same `run.toml` holds shared defaults and
-method-specific settings; command-line overrides apply to one run.
+### Choosing a method
 
 | Method | Learns from | Row columns | Producing the data |
 | --- | --- | --- | --- |
@@ -135,11 +131,11 @@ method-specific settings; command-line overrides apply to one run.
 | `grpo`, `rloo` | A score for each answer the model generates | `prompt`, plus any column a reward reads (e.g. `answer`) | Prompts only; `dataset sample` from a larger set, or `dataset pairs` on one input and keep the prompt |
 | `distillation` | A teacher model's token probabilities | `prompt` | Any prompt dataset, plus `--teacher` |
 
-**SFT** teaches the model to reproduce the target tokens in your examples.
-Choose it when you have the answers you want. You can [train on reasoning](#sft-reasoning-supervision)
-without training on the final answer, or [give prompts less weight](#weighted-loss)
-than responses. A narrow fine-tune can also change how the model answers unrelated
-prompts; see
+**SFT** teaches the model to reproduce the answers in the dataset. Every token of
+the target carries gradient, which makes it the most data-efficient method: a few
+hundred good rows over three to five epochs with LoRA is often enough to change
+behavior visibly. Choose it when you have the answers you want. Its cost is that
+the model moves everywhere, not only on the trained behavior; see
 [preserving behavior](#preserving-behavior-replay). Watch `loss`, `eval_loss`, and
 `mean_token_accuracy`.
 
@@ -157,21 +153,14 @@ undesirable rows, with `eval_rewards/chosen` and `eval_rewards/rejected`. The KT
 stays near half the class weights while the model is close to the reference, so it
 shows little.
 
-Read the two rewards separately. A widening margin can mean the model is less
-likely to give the rejected answer without being any more likely to give
-the preferred one. In one [Granite training phase](KTO-PIPELINE.md), the
-preferred continuations gained 5 nats per row while the rejected samples
-lost 44. To check what changed in practice, [sample the model](#sampling-and-judging-saved-responses)
-on prompts it didn't train on.
-
 **Reward** trains a scorer, not a chatbot: the model's sequence-classification head
 learns to give `chosen` a higher score than `rejected`. The checkpoint must provide
 that class. Use the result as a learned reward for `grpo`/`rloo` by passing its path to
 `--reward`, or to rank candidate answers.
 
 **GRPO and RLOO** improve the model against reward functions you choose, with no
-example answers. These trainers need a generation server throughout training.
-The next section explains how they work and what makes them succeed or stall.
+example answers. They are the only methods that need a generation server. The next
+section explains how they work and what makes them succeed or stall.
 
 **Distillation** is on-policy: the student generates completions to the prompts, and
 at every position is trained toward the teacher's next-token distribution rather than
@@ -197,13 +186,13 @@ One GRPO or RLOO step:
    suppresses those with negative advantage. `beta` adds a KL penalty toward the
    starting model (`0` for GRPO and `0.05` for RLOO in TRL's defaults).
 
-What follows from step 3 is the thing to design around: **the reward has to distinguish
-completions of the same prompt.** If all score alike, the group supplies no preference
-signal for that step. A separate KL penalty can still contribute to the gradient.
-Consequences:
+What follows from step 3 is the thing to design around: **only differences within a
+group train the model.** A prompt whose completions all score the same, because the
+task is too easy, too hard, or the reward cannot distinguish them, contributes zero
+gradient regardless of how many steps you run. Consequences:
 
-- Under the GRPO normalization above, multiplying every reward by the same positive
-  factor has little effect. The relative weights of different rewards matter.
+- A reward only needs to rank the completions of one prompt consistently. Its scale
+  does not matter in GRPO, and absolute values never enter the loss.
 - Build the prompt set from prompts near the model's current ability. Sample the base
   model with `trlx replay-build`, run your scoring offline, and keep prompts with
   mixed outcomes. For this purpose a hundred diverse prompts beats a thousand from one
@@ -221,9 +210,11 @@ Consequences:
     --reward-regex '(?i)\b(as an ai|it depends|great question)\b' --reward-weight -1.0
   ```
 
-- Budget for generation. Each step needs several completions per prompt and
-  gives one scalar reward per completion. SFT gets a target at each supervised
-  token. Even a short RL run can spend most of its time generating answers.
+- Expect roughly an order of magnitude more optimizer steps than an SFT run with a
+  similar goal, because each step carries one scalar per completion instead of a full
+  target sequence, and each step generates `num_generations` × batch completions, so
+  generation dominates wall time. Narrow format and style objectives usually show
+  within 50 to 300 steps; accuracy on verifiable tasks takes hundreds to thousands.
 - The model optimizes the literal function. If a reward can be satisfied by a shortcut
   (empty answers for a length window, keyword stuffing for `phrases`), the model will
   find it. Combine a quality reward with the constraint reward so groups keep variance
@@ -246,20 +237,11 @@ counters this with the model's own earlier answers:
    training so that the given share of each epoch is the model being trained toward
    what it already said. Replay rows must have the same columns as the training data
    and never enter evaluation.
-3. With ordinary replay, the target at each position is the token the model chose.
-   Suppose it originally gave two alternatives almost equal probability. It can
-   still produce the same answer after training while assigning almost no probability
-   to the alternative. A positive `--replay-kl-coef` penalizes that change too.
-
-The penalty is the exact forward KL divergence from the original model to the
-training model over the full vocabulary at each supervised assistant position
-in replay rows. The trainer logs it as `replay_kl`. With LoRA it gets the original
-distribution by disabling the adapters. A full fine-tune keeps a second, frozen,
-unsharded model on each rank.
-
-This requires logits. Omit `loss_type` so `trlx` can select `nll` instead of
-the default `chunked_nll`, and disable `use_liger_kernel`, `packing`, and
-`padding_free`. With a coefficient of zero, replay just mixes rows.
+3. `--replay-kl-coef` above zero adds an exact KL term on replay batches between the
+   training model and the original (the same PeftModel with adapters disabled, or a
+   frozen second copy for full fine-tunes), logged as `replay_kl`. This is a stronger
+   anchor than the SFT loss on replay rows, at the cost of requiring `loss_type = nll`
+   and disabling `use_liger_kernel`, `packing`, and `padding_free`.
 
 In `grpo`/`rloo`, `beta` plays the same role toward the starting model; there is no
 separate replay mechanism because RL already samples from the policy itself.
@@ -270,17 +252,17 @@ separate replay mechanism because RL already samples from the policy itself.
 | --- | --- | --- |
 | Held-out split (`eval_fraction`, default 10%) | Loss on rows of the same distribution the model did not train on | Default; you have one dataset and want to see generalization and over-fitting |
 | Separate file (`--dataset-eval`, built with `dataset split`) | Same, with a fixed file reused across runs and comparable between them | Comparing runs, or grouping by `--key` so near-duplicates do not leak |
-| `dataset eval-build` summaries | Loss on fixed, model-written summaries of the training chunks | Continued pretraining (`text` rows), when you want to train on every source document and evaluate on different wording |
+| `dataset eval-build` summaries | Loss on model-written summaries of the training chunks: whether the facts were absorbed, not whether unseen text is predictable | Continued pretraining (`text` rows), where holding out chunks hides the facts you want learned |
 | Synthetic evaluation (`--synthetic-dataset-eval`) | The same as `eval-build`, generated by the model being trained at run start and saved in the run directory | CPT without a separate endpoint step; costs generation time inside the run |
 | Independent quality checks (`[assessment]`) | Task scores on a separate benchmark: QA accuracy, classification, multiple choice, JSON validity, judged instruction following or writing | You need to know whether the model got better at a task, not only whether loss fell |
 | Checkpoint verification (`trlx verify`) | Artifact integrity: loads, adapter attached, chat template unchanged | Always; it is automatic after training |
 
 Every fresh run with evaluation enabled evaluates at step zero before any update, so
 every later number has a baseline. The line display shows each loss with its change
-from the previous row and from that baseline. Lower loss on a summary tells you
-the model assigns higher probability to that wording. To check whether it can
-answer questions about the source, use a separate QA benchmark. To inspect its
-answers on your own prompts, run `trlx replay-build` against the merged model.
+from the previous row and from that baseline. Loss tells you training is working;
+quality checks tell you whether the model improved at the task; neither replaces
+trying the model on your own prompts, which is what `trlx replay-build` against the
+merged model is for.
 
 ### The run lifecycle
 
@@ -290,14 +272,12 @@ the templates other commands read. It writes no model, dataset, or reward object
 Edit `run.toml` only for settings every future run on this host should share.
 
 A training command takes everything run-specific on the command line: model, dataset,
-rewards, teacher, and trainer overrides. For a supplied dataset, the settings review
-comes before run allocation. When KTO generates the dataset, it needs a place to
-save the samples and labels, so it allocates the directory first.
-
-Each run gets `runs/METHOD/YYYYMMDD-N--model--dataset/` with a resolved `config.toml`,
-including the chosen GPUs and strategy, and copies of the active prompt files.
-Workers read this snapshot, not your `run.toml`. Keep the referenced model and
-dataset available for resume.
+rewards, teacher, and any trainer override. Before loading weights it inspects the
+model metadata and every dataset row, prints the effective tuning settings and an
+assessment, and waits for Enter. It then allocates `runs/METHOD/YYYYMMDD-N--model--dataset/`
+and writes `config.toml`, the fully resolved snapshot including the chosen GPUs and
+strategy, plus copies of the active prompt files. Workers read that snapshot, never
+your `run.toml`, so the run directory alone reproduces the run.
 
 During training, rank zero appends one record per log step to `metrics.jsonl`, the
 only metric source; `log.txt` holds every diagnostic with its source rank; checkpoints
@@ -305,9 +285,8 @@ follow the evaluation schedule. `trlx show RUN_DIR` renders the same tables from
 files at any time, from any terminal.
 
 Resume with `--resume-from-checkpoint RUN_DIR/checkpoint-N`. It loads the saved
-snapshot and checks any CLI overrides for compatibility. **Resume automatically
-removes metrics, checkpoints, and quality rounds after the selected step.**
-See [checkpoints and resume](#tutorial-checkpoints-resume-and-results). After training,
+snapshot, applies any explicit CLI overrides, and rewinds metrics, later checkpoints,
+and quality rounds past that step, so the history stays consistent. After training,
 verification runs on the final checkpoint; `trlx merge` folds a LoRA adapter into
 the base when you need a standalone model.
 
@@ -370,9 +349,6 @@ dataset heal broken.jsonl --out repaired.jsonl
 dataset stats data.jsonl
 dataset stats pairs.jsonl --columns chosen,rejected --model MODEL
 
-# Sample four new replies per prompt. "dataset sample" selects rows that already exist.
-dataset responses prompts.jsonl --out replies.jsonl --endpoint ENDPOINT --n 4 --max-tokens 2048
-
 # Generate question/answer data from text: complete example in the endpoint tutorial.
 dataset chat --help
 dataset fields --help
@@ -412,12 +388,10 @@ dataset fields --help
   rules, a set number per rule, for a dataset of before/after pairs.
 - `scripts/clean_text.py` cleans a plain text corpus before `dataset cpt`: it repairs or
   removes prose defects and has a `--dry-run` that shows every change. See [CPT.md](CPT.md).
-- When building preference pairs, look for differences besides the one you intend to
-  teach. In the [Granite experiments](KTO-PIPELINE.md), curly quotes appeared in
-  30% of the model samples and never in the cleaned human text. A curly quote alone
-  identified the sample, regardless of the quality of the writing.
-  Four scripts control which differences reach training. Each has `--help`, reports
-  counts on stderr, and refuses to replace an output without `--force`.
+- Four scripts choose rows for a KTO dataset of pairs. Such a dataset teaches a model what
+  its desirable rows have more of than its undesirable rows, so each script controls one
+  kind of difference between the two. Each has `--help`, reports its counts on stderr, and
+  refuses to replace an output without `--force`.
   - `scripts/rule_gate.py` keeps the rows of a saved file that pass a set of reward rules
     and an optional `--reject` pattern: the rule gate of `trlx kto` for a file.
   - `scripts/balance_forms.py` reduces a prompt file so that reference rows (for example
@@ -428,7 +402,7 @@ dataset fields --help
     `--start`, in the kind of its first character.
   - `scripts/flaw_pairs.py` takes several samples per prompt and writes pairs of a sample
     with exactly one named flaw and a clean sample of the same prompt, a set number per
-    flaw. Both rows are the model's own text, so authorship cannot identify the label.
+    flaw. Both rows are the model's own text, so the flaw is the only consistent difference.
 
 ```sh
 # Pairs of a flawed and a clean sample: 128 per flaw, clean rows must also pass a rule.
@@ -442,7 +416,16 @@ dataset shuffle pairs.jsonl --key prompt --seed 1 --out train.jsonl
 ## Training cheat sheet
 
 Choose the method on the training command; there is no method-specific initialization.
-[Supported training methods](#supported-training-methods) lists the columns for each.
+
+| Method       | Use                           | Required data                                  |
+| ------------ | ----------------------------- | ---------------------------------------------- |
+| sft          | Supervised fine-tuning        | messages, text, or prompt + completion         |
+| dpo          | Learn from preference pairs   | chosen + rejected; prompt for explicit prompts |
+| kto          | Learn from individual ratings | prompt + completion + boolean label            |
+| reward       | Train a reward model          | Same preference pairs as DPO                   |
+| grpo         | Train a policy using rewards  | prompt + any reward-specific columns           |
+| rloo         | Train a policy using rewards  | prompt + any reward-specific columns           |
+| distillation | Learn from a teacher model    | prompt; also supply --teacher                  |
 
 Conversational columns contain lists of `{role, content}` messages. An SFT JSONL row:
 
@@ -456,10 +439,8 @@ DPO, KTO, GRPO, RLOO, and distillation. Its default training encoding adds no re
 explicit chat-template kwargs remain available for generation requests. `reward` additionally requires the
 selected checkpoint to provide a sequence-classification model class, which the base DeepSeek-V4-Flash-0731
 checkpoint does not provide. An explicit `chat_template_path` overrides automatic encoding.
-This encoder handles messages. The [DeepSeek quantization-aware training project](SPEC-deepseek.md)
-uses NeMo AutoModel and is separate from the `trlx` trainers.
 
-For prepared datasets:
+The normal command for SFT, DPO, KTO, or reward-model training is:
 
 ```sh
 trlx sft --model MODEL --dataset DATA
@@ -489,7 +470,7 @@ trlx merge --base BASE --adapter ADAPTER --out merged-model
 # Merge onto a base that needs its own model code.
 trlx merge --base BASE --adapter ADAPTER --out merged-model --trust-remote-code
 
-# Keep the float32 merge result for the next adapter.
+# Merge at full precision: an exact float32 model to stack further adapters on.
 trlx merge --base BASE --adapter ADAPTER --out merged-f32 --save-dtype float32
 
 # Last merge on a float32 model: write a 16-bit model to serve.
@@ -572,44 +553,35 @@ Explicit, nonempty boundaries must be verifiable from the template metadata;
 unsupported boundaries and tokens crossing into the answer are errors. The dataset format is unchanged;
 the final answer may be empty if the template supports it. The option defaults off and persists as
 `[dataset].reasoning_only_loss`; `--no-reasoning-only-loss` disables it. Explicitly disabling reasoning
-inclusion while enabling reasoning-only loss is an error. With `--assistant-only-loss`, the
-assistant mask must include the reasoning boundaries. For example, the [Qwen4 MoE
-encoder](QWEN4-MOE.md) excludes the opening `<think>`, so the two masks conflict.
+inclusion while enabling reasoning-only loss is an error. `--assistant-only-loss` can remain enabled.
 
 Reasoning inclusion is incompatible with synthetic CPT evaluation and skipped dataset
 preparation. The length limit must fit the native template structure and a reasoning token.
 
-### Weighted loss
-
-For a long prompt and a short answer, training on every token can give the prompt
-most of the weight. `--assistant-only-loss` takes it out of the loss altogether.
-To give it a smaller share instead:
+A loss mask is all or nothing by default. `--masked-loss-weight X`, with X above 0 and at most 1
+(0 is valid with an end value, below), trains every token a mask excludes at weight X and every other trained token at weight 1:
 
 ```sh
 trlx sft --model MODEL --dataset DATA --assistant-only-loss --masked-loss-weight 0.2
 ```
 
-With 100 prompt tokens at weight 0.2 and 20 answer tokens at weight 1, each group
-contributes half the total weight. The loss divides by 40, not by 120 or 20.
-`trlx` changes both TRL's chunked cross-entropy and the token count the trainer
-uses to normalize the loss. Training and evaluation use the same weights for
-loss, token accuracy, and entropy.
+Here assistant tokens count fully and prompt tokens count one fifth. The weight applies to the tokens
+that `--assistant-only-loss`, `--completion-only-loss`, `--reasoning-only-loss`, or your own `labels`
+exclude; padding stays excluded. Loss, token accuracy, and entropy are weighted the same way in
+training and evaluation, so they are not comparable with a run that uses another weight. The option
+needs the default `chunked_nll` loss and cannot be combined with `--packing`, `--eval-packing`, `--padding-free`, or
+replay with `kl_coef > 0`. It persists as `[dataset].masked_loss_weight`;
+`--masked-loss-weight None` removes a configured weight for one run.
 
-`--masked-loss-weight X` applies to real tokens excluded by `--assistant-only-loss`,
-`--completion-only-loss`, `--reasoning-only-loss`, or your own `labels`. Other targets
-keep weight 1. Padding never counts. A constant weight must be above 0 and at most
-1. A schedule can start at 0, the ordinary mask, or end there.
-
-Use the default `chunked_nll` loss. Packing (training or evaluation), `padding_free`,
-context or sequence parallelism, and replay with `kl_coef > 0` are incompatible.
-The setting persists as `[dataset].masked_loss_weight`; `--masked-loss-weight None`
-removes it for one run.
+With any weight above 0, every non-assistant token is in the loss. A higher weight makes each of
+those tokens count more. At 1, a non-assistant token counts as much as an assistant token. At 0.2,
+it counts one fifth as much. At 0, which is valid only with `--masked-loss-weight-end-value`, the non-assistant
+tokens are out of the loss. That is plain `--assistant-only-loss`.
 
 The weight can decay during a run:
 
-- `--masked-loss-weight-end-value Y`: change the weight linearly once per optimizer
-  step to a different value between 0 and 1 inclusive. A higher end value raises
-  the weight over time.
+- `--masked-loss-weight-end-value Y`: linearly decay the masked-token weight from `--masked-loss-weight`
+  to Y. A Y above the start weight is a reverse decay.
 - `--masked-loss-weight-end-decay F`: fraction of the total training steps used for that decay,
   starting at step 0. The weight is held at Y for the remaining steps. Default: 1.
 
@@ -712,16 +684,7 @@ and validation results. Inspect saved results with `trlx show RUN_DIR` or add `-
 `metrics.jsonl` is the authoritative metric history; `log.txt` retains full diagnostics
 with their sources. Display failure stops presentation while supervision continues.
 
-### Clipping and discarding updates
-
-During [LoRA training on Gemma 4 31B](GEMMA4-GRADIENT-SPIKES.md), four examples
-processed separately had gradient norms of 0.29, 0.27, 0.44, and 1.99. Together
-they gave **26.67**. The loss looked ordinary. With the same weights and examples,
-an FP32 reference gave **0.179** for the microbatch.
-
-Clipping shortens a gradient without changing its direction. Adam still uses it
-to update its moment estimates. To keep an update out of the optimizer entirely,
-set a threshold on the norm before clipping:
+To skip optimizer updates whose gradient norm spikes, pass a threshold for the run:
 
 ```sh
 trlx sft --model MODEL --dataset DATA --discard-grad-norm-above 2.0
@@ -731,13 +694,10 @@ An update whose pre-clip `grad_norm` is above the threshold, NaN, or infinite le
 the weights and optimizer state unchanged; the step still counts. Its `metrics.jsonl`
 record carries `"discarded": true` and its row is tagged `discarded`. The threshold is
 not saved in the run config, so pass it again on resume. It cannot be combined with
-`deepspeed`. The threshold cannot distinguish numerical error from a legitimate
-large gradient, and it does nothing about errors below the threshold.
+`deepspeed`.
 
-### Changing settings during a run
-
-Use `trlx set` in a second terminal. For interval changes, start the job with
-`--eval-strategy steps --eval-steps N`. The run does not pause:
+To change the evaluation interval or the learning rate of a run that is training, use
+`trlx set` in a second terminal. The run does not pause:
 
 ```sh
 trlx set RUN_DIR --eval-steps 100
@@ -750,13 +710,7 @@ command show the old and new values and the outcome. The trainer evaluates at st
 that are multiples of the interval, so the notice names the next evaluation step.
 Checkpoints follow the new interval unless the run set `save_steps` itself. A new learning
 rate replaces the scheduler's base rate; a warmup or decay factor continues to apply to it.
-With `load_best_model_at_end`, an explicit `save_steps` must be a multiple of the
-new interval. Rate changes need a common base rate across parameter groups and
-a scheduler that multiplies it by a factor. A combined request applies in full
-or not at all. The supervisor records applied changes in the run's `config.toml`;
-resume uses the values saved there.
-
-### Progress and cancellation
+An applied change is written to the run's `config.toml`, and a resume starts with it.
 
 Both tools report current operations, measured counts when available, retries, and
 final outcome with elapsed time. Opaque operations have no inferred percentage.
@@ -1159,33 +1113,6 @@ holds the output projection.
 sharded or model-parallel runs receive preflight during training. If moving the config to different
 hardware, review precision settings or run `init --out NEW_CONFIG` on that host.
 
-### Qwen4 MoE on two 95 GiB GPUs
-
-For Qwen4-35B-A3B, a data-parallel replica needed 104.24 GiB just for BF16
-weights. FSDP reduced that to 54.00 GiB of shards per GPU, but had to gather
-another 39.78 GiB for layer 2. The first forward pass ran out of memory.
-
-One tensor accounted for 38.15 GiB of that layer: an n-gram table. Each token
-position reads just 16 rows. With `--cpu-params`, each worker looked up those
-rows on the CPU and sent the result to its GPU. A lookup took about 10 ms for
-a 2,048-token sequence. That left 66.09 GiB of weights on each GPU at the
-cost of about 76 GiB of system memory for the two copies of the table.
-
-The two-worker LoRA run completed. In separate single-worker measurements at
-2,048 tokens, rank 16, `all-linear` targets, gradient checkpointing and
-`chunked_nll`, peak GPU memory was 75.36 GiB at batch 1 and 81.83 GiB at
-batch 2. Batch 4 ran out of memory.
-
-```sh
-trlx sft --model MODEL --dataset DATA --trust-remote-code --cpu-params \
-    --include-reasoning --response-template qwen4-response.json
-```
-
-This example uses the model's reference tokenizer and the supplied response
-template for reasoning data. **Do not use packing or padding-free training with
-this setup.** Later rows can see earlier rows as context. See [Qwen4 MoE](QWEN4-MOE.md)
-for the tokenizer, assistant masks, LoRA targets, and the measurements.
-
 ### Understanding failures
 
 Failures report the original cause, the operation in progress, and relevant evidence. Training errors
@@ -1288,28 +1215,28 @@ the exported model.
 
 ### Full-precision merges
 
-A LoRA update can be smaller than the distance between two adjacent 16-bit
-weights. Merging it directly into a 16-bit checkpoint can round it away.
-If you train and merge several adapters in succession, keep the intermediate
-checkpoints in float32 so you don't repeat that rounding at each stage.
+Most large models are stored in 16-bit weights. A merge adds a small adapter update to
+each weight, and a 16-bit weight cannot hold the sum exactly, so every merge rounds.
+When a second adapter is trained on a merged model and merged again, the second merge
+rounds weights that the first merge already rounded, and the error grows with each stage.
 
 `trlx merge` always computes the sum in float32. `--save-dtype` sets the dtype it is saved in:
 
 | Option | Saved model | Use it for |
 | --- | --- | --- |
 | none | The base checkpoint's dtype, whatever that is | A single merge on a 16-bit base |
-| `--save-dtype float32` | float32 merge result | A model that later adapters are trained on and merged into |
-| `--save-dtype bfloat16` | Merge result rounded to bfloat16 | The final model of a float32 chain, for 16-bit serving |
+| `--save-dtype float32` | float32: the exact sum | A model that later adapters are trained on and merged into |
+| `--save-dtype bfloat16` | bfloat16: the exact sum, rounded once | The final model of a float32 chain, for 16-bit serving |
 
 **The default follows the base, not the original model.** A merge without `--save-dtype`
 on a float32 base writes another float32 model, also when it is the last stage. That model
 is twice the size, and a 16-bit server reports a dtype mismatch for every tensor when it
 loads it. The last merge of a float32 chain needs `--save-dtype bfloat16`.
 
-For example, to stack two adapters:
+To stack adapters without accumulated rounding, keep every intermediate model in float32:
 
 ```sh
-# Stage 1: merge the first adapter and keep the float32 result.
+# Stage 1: merge the first adapter into the base and keep the exact result.
 trlx merge --base MODEL --adapter RUN_1/checkpoint-N --out merged-1 --save-dtype float32
 
 # Stage 2: train the next adapter on that model. Name the training dtype explicitly,
@@ -1323,9 +1250,9 @@ trlx merge --base merged-1 --adapter RUN_2/checkpoint-N --out merged-2
 trlx merge --base merged-1 --adapter RUN_2/checkpoint-N --out final --save-dtype bfloat16
 ```
 
-A 16-bit training run rounds the intermediate weights when it loads them.
-It does not change the float32 checkpoint on disk. Use that checkpoint as
-the base for the next merge.
+Each stage adds its update to an exact sum. The weights are rounded once, however many
+stages came before: by the final `--save-dtype bfloat16` merge, or when a 16-bit training
+run loads an intermediate float32 model.
 
 `--save-dtype float32` loads the base as float32, which needs twice the GPU memory of a
 16-bit model, and writes a model twice the size. A float32 model's
@@ -1356,9 +1283,9 @@ trlx rloo --model MODEL --dataset DATA --reward json_valid \
   --vllm-server-base-url http://localhost:8000
 ```
 
-The following built-in rewards take command-line arguments. Modifiers apply to the
-nearest preceding reward flag. Give several reward flags to combine rewards; any
-reward flag on the CLI replaces the configured list:
+Choose a reward suited to your task. Each built-in factory has its own flag, and a modifier
+flag applies to the nearest preceding reward flag. Give several reward flags to combine
+rewards; any reward flag on the CLI replaces the configured list:
 
 ```sh
 trlx grpo --model MODEL --dataset DATA \
@@ -1386,26 +1313,15 @@ contains authoring guidance and example rubrics; it is never loaded automaticall
 Give `--reward-judge RUBRIC_FILE` (config: `rubric_file`) your authored file, relative to
 the config directory (absolute paths also work). The former inline `rubric` argument is rejected.
 
-`--reward NAME` also accepts a `trl.rewards` function, reward model, or
+`--reward NAME` names a `trl.rewards` function, reward model, or
 `module:function` / `path.py:function`; `trl.rewards` factories that take arguments are
-config-only. `--reward-weight W` after a reward flag weights that reward (1.0 when
+config-only. `--reward-weight W` after any reward flag weights that reward (1.0 when
 omitted). Persist factories under the selected method; the `weight` key is optional:
 
 ```toml
 [methods.grpo.rewards]
 funcs = [{name = "reference_match", args = {column = "answer", mode = "equals"}, weight = 1.0}]
 ```
-
-Two other rewards handle cases where the score alone can be misleading:
-
-- `fluency` uses a frozen local chat model as a pass/fail test. It gives 0 when
-  the first answer token favors Yes over No and −1 otherwise. Supply `model`,
-  `dtype`, `batch_size`, and a `prompt_file` with `{text}` for the completion.
-  Each training rank loads a copy of the scorer.
-- `empty_completion` gives a blank answer the lowest weighted total of the
-  group's scorable nonblank answers, or 0 if there are none. It takes no weight.
-  Use it at most once. It is incompatible with RLOO when `beta` is nonzero and
-  GRPO with `multi_objective_aggregation = "normalize_then_sum"`.
 
 Add `--log-completions` to see generations at each log step, with each reward's score and
 the text a reward function flagged; `--num-completions-to-print N` limits the count.
@@ -1415,16 +1331,11 @@ numbers, URLs, and similar), loaded as `--reward ./rewards.py:NAME`. See [RL.md]
 
 ## Tutorial: generated KTO data
 
-`trlx kto` can build a preference dataset from prompts, or use responses you
-already have. Sampling and labelling finish before training starts. At the review,
-inspect the examples and labels, then press Enter to train or `q` to keep the
-data without training.
-
-### Raw text completions
-
-Give `--prompt-file` instead of `--dataset` and point `--sample-endpoint` at an
-OpenAI-compatible `/v1/completions` endpoint serving the model. The trainer
-does not need the server once sampling is complete.
+`trlx kto` can build its own dataset from a file of prompts. Give `--prompt-file`
+instead of `--dataset`, and it samples completions from the model, labels each one, and
+trains on the result. No generation server is tied to the trainer: sampling happens
+once, before training, against any OpenAI-compatible `/v1/completions` endpoint serving
+the model.
 
 ```sh
 trlx kto --model MODEL --prompt-file prompts.jsonl --eval-fraction 0.1 --max-length 2048 \
@@ -1440,7 +1351,7 @@ trlx kto --model MODEL --prompt-file prompts.jsonl --eval-fraction 0.1 --max-len
 `prompts.jsonl` holds one string column, `prompt`. Each prompt is sent as raw text,
 without a chat template.
 
-To reduce length differences between the two classes, the sampler applies a common length window:
+Every completion is brought to about the same length, so a label cannot follow length:
 
 - `--sample-min-tokens` is the minimum length of each sampled completion, in estimated
   tokens (characters / 3.5). A completion that stops before it is retried.
@@ -1467,42 +1378,11 @@ that "will lose tokens", and it appears only after sampling and judging are fini
 `--sample-model` and `--judge-model` are optional. Without one, the request names no
 model and the endpoint answers with the model it serves.
 
-### Chat responses
-
-Use `--sample-chat` for `/chat/completions`. Omit `--sample-min-tokens`: chat
-answers are not cut, and a blank answer is rejected. An optional `--context-file`
-supplies a JSON array of messages before each user prompt during sampling only.
-The judge and the training data do not get those messages.
-
-For example, suppose you want support replies to include a concrete action.
-[Sample the replies once](#sampling-and-judging-saved-responses) and save this
-question in `actionable.prompt`:
-
-```text
-Does this reply give the reader a specific action they can take?
-Answer Yes or No.
-
-{text}
-```
-
-```sh
-trlx kto --model MODEL --sample-chat --samples-file replies.jsonl --eval-fraction 0.1 \
-  --judge --judge-endpoint JUDGE_ENDPOINT --judge-prompt actionable.prompt \
-  --n-judges-per-sample 3 --judge-max-tokens 256 \
-  --judge-concurrency 4 --judge-timeout 120 --judge-retries 2
-```
-
-The judge sees the answer, not the user's request. It can assess whether the reply
-proposes an action, not whether that action solves the problem. Change the question
-and rerun against the same file to see which labels change.
-
-### Labels and class weights
-
 A completion is labelled desirable only when it passes the gates you configure:
 
-1. **Rules.** A score below zero from any rule makes the completion undesirable
-   without consulting the judge. Rules are optional when the judge is on. KTO
-   does not accept reward weights, reward-model paths, `fluency`, or `empty_completion`.
+1. **Rules.** Each `--reward` names a reward function, exactly as for `grpo`. A
+   completion that any of them scores below zero is undesirable and is not judged.
+   The rules are optional when the judge is on.
 2. **Judge.** Off unless you give `--judge`, which requires the `--judge-*` options;
    those options without `--judge` are an error. Without a judge, a non-blank completion
    that no rule flags is desirable, and at least one `--reward` is required.
@@ -1530,8 +1410,8 @@ model the endpoint serves. Without `--judge-model` the request names no model, s
 server that still holds the sampled model answers as the judge. `q` stops the run
 and keeps `kto-samples.jsonl`. The pause is skipped when no completion remains to judge.
 
-For saved raw completions, give `--samples-file` in place of the prompt file and
-sampling request options. Keep `--sample-min-tokens`:
+Saved samples can be labelled again without sampling. Give `--samples-file` in place of
+`--prompt-file` and the other `--sample-*` options, and keep `--sample-min-tokens`:
 
 ```bash
 trlx kto --samples-file RUN_DIR/kto-samples.jsonl --sample-min-tokens 512 --no-judge \
@@ -1543,9 +1423,8 @@ directory, with the judge on or off and with any judge prompt. The file is a
 `kto-samples.jsonl` or a `kto-samples.jsonl.partial.jsonl` from a stopped run. A non-blank
 completion shorter than `--sample-min-tokens` stops the run.
 
-Blank raw completions are undesirable. The split keeps all completions of a prompt
-together, then shuffles each side. Both splits must be nonempty and the training
-split must contain both classes.
+A blank completion is undesirable. The labelled rows are then split by prompt, so every
+completion of a prompt is on one side, and shuffled.
 
 The settings review appears after labelling, with a summary above it: how many
 completions each rule flagged, how many the judge refused, the label counts on each
@@ -1557,14 +1436,9 @@ stop; either way the run directory keeps the data:
 | File | Contents |
 | --- | --- |
 | `kto-samples.jsonl` | `prompt`, `completion` as received, `finish_reason` for every accepted sample |
-| `kto-labelled.jsonl` | The same rows, after cutting raw text only, with `ended`, `label`, `rules` (those that fired), `judge`, `judge_reply`, and `judge_reasoning`. With `--n-judges-per-sample` above 1: `judge_votes` (each verdict), `judge_yes` (share of Yes verdicts, 0 to 1), `judge_reply` and `judge_reasoning` as lists, and for mixed verdicts `judge` "Split" with a null `label` |
+| `kto-labelled.jsonl` | The same rows, cut to the minimum length, with `ended`, `label`, `rules` (those that fired), `judge`, `judge_reply`, and `judge_reasoning`. With `--n-judges-per-sample` above 1: `judge_votes` (each verdict), `judge_yes` (share of Yes verdicts, 0 to 1), `judge_reply` and `judge_reasoning` as lists, and for mixed verdicts `judge` "Split" with a null `label` |
 | `kto-labelled.txt` | The labelled rows for reading: prompt beside completion, flagged text between `⟦ ⟧`, then the label, the fired rules, and the judge's full reasoning and reply |
 | `kto-train.jsonl`, `kto-eval.jsonl` | `prompt`, `completion`, `label`, `ended` (false when the completion was cut, so training adds no end-of-text token to it) |
-
-For chat, all four JSONL files also include `reasoning`. The train and evaluation
-files hold `prompt` and `completion` as user and assistant message lists. Use
-`--include-reasoning` to train on separately recorded reasoning. Rules and the
-judge score only the answer.
 
 `kto-labelled.txt` grows while the run labels: each completion is appended when its label
 is decided, so `tail -f RUN_DIR/kto-labelled.txt` follows the rule gate and the judge live.
@@ -1579,41 +1453,13 @@ stopped or failed stage it remains: the labelled one is a usable labelled datase
 A `kto` run leaves out any dataset row whose `label` is null and reports the count at
 startup, so a dataset built from rows with mixed verdicts still trains.
 
-### Completion boundaries
-
-The first and last tokens of a completion carry information that the text alone
-can obscure.
-
-**The first token.** A tokenizer can encode the end of a prompt and the beginning
-of its continuation as one token. In TRL 1.13, counting the prompt's tokens in
-isolation and removing that many from the joint encoding can drop the beginning
-of the answer. `trlx kto` instead tokenizes the two strings separately and joins
-the IDs, for supplied as well as generated plain-text data. TRL's mismatch warning
-can still appear before `trlx` replaces the tokens.
-
-In a [Granite prose experiment](KTO-PIPELINE.md), prompts often ended in the
-middle of a word. Before training, the model finished the word in 66% of
-samples. After training on human continuations, that fell to 44%.
-
-The missing letters were in the training file. The token boundary problem
-affected 71% of the human continuations but only 1.5% of the model's own
-samples. The model had generated those samples one token at a time after
-the prompt was already encoded. With the two strings tokenized separately,
-the repeated training phase reached 91% on the same measure.
-
-**The last token.** A passage cut at a sentence boundary can look complete even
-when the model would have continued. Adding an end-of-text token teaches it to
-stop there. In one [early Granite run](KTO-PIPELINE.md), 112 of 701 samples
-were blank. The generated dataset now records how each response ended:
-
-- Raw text: `ended` is true for blanks and for uncut completions the endpoint
-  reported as stopped. Chat: it is true when `finish_reason` is `stop`.
-- With `ended=false`, the trainer removes TRL's appended end-of-text token from
-  plain text or omits the assistant turn terminator in chat. If the processor
-  cannot render an unfinished assistant turn, training stops.
-- A true or null value, or no `ended` column, keeps the normal ending.
-
-### Reusing a labelled dataset
+A `kto` run trains every plain-text row on the tokens of its prompt followed by the tokens
+of its completion text, each tokenized alone. A prompt may therefore end inside a word or
+with a space: the completion keeps its first tokens, and the model learns to continue from
+exactly the tokens it is given at inference. TRL by itself takes the completion from the
+joint tokenization and loses those tokens when a token spans the boundary; its warning
+"Mismatch between tokenized prompt and the start of tokenized prompt+completion" still
+appears in the log, and `trlx` replaces the tokens afterwards.
 
 To train again on data already generated, with different settings or after editing
 labels, name the files instead of the prompt file:
@@ -1631,10 +1477,9 @@ completion; the summary counts the drops.
 
 ## Tutorial: SFT replay
 
-Replay mixes the base model's own answers into training to limit changes in
-behavior you want to keep. [Preserving behavior](#preserving-behavior-replay)
-explains the two objectives. Generate `replay.jsonl` with `replay-build` on
-representative prompts, then supply:
+Replay mixes the base model's own answers into training so a narrow fine-tune does not
+shift behavior you want kept; [Preserving behavior](#preserving-behavior-replay) explains
+why that works. Generate `replay.jsonl` with `replay-build` on representative prompts, then supply:
 
 ```sh
 trlx sft --model MODEL --dataset DATA \
@@ -1925,29 +1770,7 @@ row number, without publishing an incomplete dataset. Separate reasoning is excl
 inline reasoning follows the same `--strip-reasoning-tags` policy as `chat`.
 Existing outputs require `--force`; `--no-staging` controls publication only.
 
-### Sampling and judging saved responses
-
-`dataset sample` selects existing rows. `dataset responses` generates new answers.
-Put one nonempty string `prompt` per row in `prompts.jsonl`. To collect four
-chat replies per prompt from the model served at `ENDPOINT`:
-
-```sh
-dataset responses prompts.jsonl --out replies.jsonl --endpoint ENDPOINT --n 4 --max-tokens 2048
-```
-
-Each request sends one user message to `/chat/completions` without naming a model.
-Use `--context-file FILE` to prepend a JSON array of messages. The token budget
-covers reasoning and answer together. The output groups replies by prompt and
-contains only `prompt`, `completion`, `reasoning` (empty string if absent), and
-`finish_reason` (null if absent). You can [use the file for KTO](#chat-responses)
-or evaluate the replies without training.
-
-Blank answers are rejected. A dropped request produces no row; if every request
-is dropped, the command fails. During generation, `replies.jsonl.partial.jsonl`
-holds completed replies in completion order. It survives interruption or failure
-and is removed on success. Replacing an existing partial file requires `--force`.
-
-To apply a second, stricter test to previously accepted KTO examples, without resampling:
+To judge the rows of a saved dataset again, without sampling:
 
 ```sh
 dataset filter kto-labelled.jsonl --where 'label == True' --out candidates.jsonl
@@ -1963,24 +1786,20 @@ differ), `strict_yes` (the share of Yes verdicts, 0 to 1), and `strict_votes`,
 `strict_reply`, `strict_reasoning` (lists in request order). It changes no existing
 column, so the selection is a separate `filter` step. `--model` is optional.
 
-In one [Granite experiment](KTO-PIPELINE.md), about a third of the negative
-single judgments at sampling temperature 1.0 were on passages the judge usually
-accepted. Repeating the judgment measures agreement, not the severity of a defect.
-
 While it runs, stderr shows a tally such as
 `judged 480 of 2,069 rows: 171 all Yes (35.6%), 96 all No, 213 split; Yes verdicts 61.2%`,
 and each completed row is appended at once to `judged.jsonl.partial.jsonl`. Stop the run
 when the ratio is clearly off: the partial file keeps the verdicts received so far. It is
 removed when the run finishes and the complete output is written.
 
-`dataset chat`, `dataset eval-build`, `dataset judge`, and `dataset responses` share optional request settings:
+`dataset chat`, `dataset eval-build`, and `dataset judge` share optional request settings:
 `--concurrency` defaults to 4 (positive integer), `--timeout` to 120 seconds (finite and
-positive), and `--retries` to 2 (nonnegative integer). All accept `--api-key ENVVAR`.
+positive), and `--retries` to 2 (nonnegative integer). All three accept `--api-key ENVVAR`.
 Retries apply per request to transport failures, retryable HTTP statuses, and malformed
 response encoding, JSON, or message fields. Successful requests remain in memory and
 are not repeated. Retry notices name the failed request, cause, attempt, and backoff.
 A request that exhausts the retry budget is dropped: the command continues, leaves that
-item out of its output, and reports it. Partial files retain completed rows, not a request queue.
+item out of its output, and reports it. Results are not saved for a later run.
 Explicit incomplete-generation results remain errors rather than automatic retries.
 Waiting notices identify every active request by number, elapsed request/attempt time,
 retry attempt, and whether it is awaiting the endpoint or backing off. They report queued
@@ -2047,11 +1866,5 @@ Run `trlx COMMAND --help` or `dataset COMMAND --help` for complete option refere
 With dependencies installed, you can use the checkout directly:
 `python -m trlx.cli` and `python -m dataset.cli` replace the installed command names.
 
-[SPEC.md](SPEC.md) describes the command and training contracts.
-[PLAN.md](PLAN.md#second-pass-review-of-phases-4-and-5) tracks known issues,
-including reward scoring, distillation memory estimates, and display limitations.
-
-- [Qwen4 MoE](QWEN4-MOE.md): memory measurements, native message encoding, and limits on packing.
-- [Granite KTO experiments](KTO-PIPELINE.md): training data, checkpoint lineage, judge agreement, and unintended changes in the model's prose.
-- [Gemma 4 gradient spikes](GEMMA4-GRADIENT-SPIKES.md): checkpoint replay, precision comparisons, and instructions for recreating the diagnostic probes.
-- [DeepSeek-V4-Flash quantization-aware training](SPEC-deepseek.md): a separate NeMo AutoModel project. Its specification requires the training and publication paths to use the same FP4 and FP8 quantizers and the exported checkpoint to preserve the source layout.
+[SPEC.md](SPEC.md) describes the behavior; [PLAN.md](PLAN.md#second-pass-review-of-phases-4-and-5)
+tracks known issues, including reward scoring, distillation memory estimates, and display limitations.
